@@ -224,6 +224,7 @@ public:
         std::none_of(goal.nominal_activation.begin(), goal.nominal_activation.begin() + 6,
         [](bool value) {return value;});
       for (int i = 0; i < 6; ++i) {band_(i) = std::max(1e-4, 0.25 * goal.path_tolerance[static_cast<size_t>(i)]);}
+      ramp_ = facing::rampFromMessage(goal.facing_path);
       duration = goal.facing_duration;
       free_start = false;
     } else {
@@ -400,6 +401,18 @@ private:
   {
     return facing_ ? facing::restToRestProgress(time, duration_) : path_.timedProgress(time);
   }
+  // Accepted primary task error at a knot time. Facing pointing and roll follow the ramp.
+  Vector6 band(double time) const
+  {
+    if (!facing_) {return band_;}
+    const double s = progress_at(time);
+    const double distance = facing_path_.sample(s).distance;
+    Vector6 out = band_;
+    for (int i = 0; i < 5; ++i) {
+      out(i) = std::max(1e-4, 0.25 * ramp_.apply(goal_.path_tolerance[static_cast<size_t>(i)], distance, s));
+    }
+    return out;
+  }
   // Primary task error (desired - measured) and Jacobian in coordinates. False when the facing
   // geometry is undefined (tools too close or roll undefined).
   bool primary(const WholeBodyState & s, const V & x, double time, StpikSnapshot & probe,
@@ -509,9 +522,10 @@ private:
       if (!primary(s, x[k], times_[k], probe, knot.tip_e, knot.tip_j)) {
         violate(1.0, "facing geometry undefined " + at);
       }
+      const Vector6 accepted = band(times_[k]);
       for (int i = 0; i < 6; ++i) {
-        violate((std::abs(knot.tip_e(i)) - band_(i)) / band_(i), (facing_ ? "facing path " : "tool path ") + at);
-        out.cost += 1e3 * w * std::pow(knot.tip_e(i) / band_(i), 2) * (std::abs(knot.tip_e(i)) > band_(i));
+        violate((std::abs(knot.tip_e(i)) - accepted(i)) / accepted(i), (facing_ ? "facing path " : "tool path ") + at);
+        out.cost += 1e3 * w * std::pow(knot.tip_e(i) / accepted(i), 2) * (std::abs(knot.tip_e(i)) > accepted(i));
       }
       // Higher tasks.
       for (const auto & [index, hard] : considered_) {
@@ -706,11 +720,12 @@ private:
         if (high < buffer) {cost.square({{var(k, 6 + j), 1.0 / buffer}}, (buffer - high) / buffer, posture_.joints * w);}
       }
       // Tool path: never worse than now, pulled strongly into the band.
+      const Vector6 accepted = band(times_[static_cast<size_t>(k)]);
       for (int i = 0; i < 6; ++i) {
         const Eigen::RowVectorXd j = knot.tip_j.row(i);
-        const double err = knot.tip_e(i), lo = std::min(-band_(i), err), hi = std::max(band_(i), err);
+        const double err = knot.tip_e(i), lo = std::min(-accepted(i), err), hi = std::max(accepted(i), err);
         rows.row(terms_of(j, 1.0), err - hi, err - lo);
-        cost.square(terms_of(j, -1.0 / band_(i)), err / band_(i), 1e3 * w);
+        cost.square(terms_of(j, -1.0 / accepted(i)), err / accepted(i), 1e3 * w);
       }
       for (const auto & row : knot.hard) {
         const double lo = std::min(row.lo, row.e), hi = std::max(row.hi, row.e);
@@ -862,7 +877,7 @@ private:
       bool converged = true;
       for (int i = 0; i < 6; ++i) {
         rows.push_back(tip_j.row(i)); errors.push_back(tip(i));
-        converged = converged && std::abs(tip(i)) <= band_(i);
+        converged = converged && std::abs(tip(i)) <= band(time)(i);
       }
       for (const auto & [index, hard] : considered_) {
         auto & task = *probe.tasks[static_cast<size_t>(index)];
@@ -1127,6 +1142,7 @@ private:
   V lower_, upper_, velocity_, scale_;
   Eigen::Vector2d tilt_lower_, tilt_upper_;
   Vector6 band_;
+  facing::ToleranceRamp ramp_;
   std::vector<double> times_;
   double dt_ = 0.0, total_ = 0.0, last_cost_ = 0.0;
   std::vector<std::pair<int, bool>> considered_;  // task index, hard

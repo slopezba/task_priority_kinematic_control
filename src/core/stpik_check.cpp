@@ -212,7 +212,10 @@ StpikAction::Result run_facing(
     if (validate_tasks) {validate_tasks(computations);}
     if (observe) {observe(state, time);}
     if (!tracking.allFinite()) {return fail("NONFINITE_TRACKING", "Invalid facing tracking error");}
-    if (time == 0.0 && !within(tracking, path_tolerance, options.numerical_tolerance)) {
+    const auto ramp = facing::rampFromMessage(goal.facing_path);
+    const double distance = path.sample(s).distance;
+    const Vector6 path_band = ramp.apply(path_tolerance, distance, s, 5);
+    if (time == 0.0 && !within(tracking, path_band, options.numerical_tolerance)) {
       return fail("INITIAL_STATE_MISMATCH", "Facing path start does not match the controller snapshot");
     }
     HierarchySolver::Diagnostic diagnostic;
@@ -239,12 +242,14 @@ StpikAction::Result run_facing(
         return fail("VELOCITY_LIMIT", "Final command exceeds validation/controller velocity cap");
       }
     }
-    if (time <= duration && !within(tracking, path_tolerance, options.numerical_tolerance)) {
+    if (time <= duration && !within(tracking, path_band, options.numerical_tolerance)) {
       out.task_id = goal.task_id;
       return fail(rank_deficient ? "TRACKING_SINGULARITY" : "PATH_TRACKING",
         "Facing path tolerance exceeded");
     }
-    if (time >= duration && within(tracking, goal_tolerance, options.numerical_tolerance)) {
+    if (time >= duration &&
+      within(tracking, ramp.apply(goal_tolerance, distance, s, 5), options.numerical_tolerance))
+    {
       out.outcome = StpikAction::Result::SUCCESS; out.code = "SUCCESS";
       out.message = "Offline Task Priority simulation reached the facing goal within all constraints";
       recordState(out, state); return out;
