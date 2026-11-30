@@ -46,6 +46,19 @@ public:
   bool set_facing_target(const msg::FacingTarget & target, std::string & message);
   bool set_facing_reference(
     const sura_manipulation_actions::msg::FacingReference & reference, std::string & message);
+  struct ReferenceCommand
+  {
+    sura_manipulation_actions::facing::PureAxis left_goal, right_goal;
+    sura_manipulation_actions::facing::Reference reference;
+    sura_manipulation_actions::facing::ReferenceRate rate;
+  };
+  static bool validate_facing_reference(
+    const sura_manipulation_actions::msg::FacingReference & reference,
+    ReferenceCommand & command, std::string & message);
+  bool accepts_facing_reference(std::chrono::steady_clock::time_point received) const
+  {return received > reference_cutoff_;}
+  void apply_facing_reference(
+    const ReferenceCommand & command, std::chrono::steady_clock::time_point received);
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
   bool set_enabled(bool enabled) override;
   void reset() override;
@@ -83,6 +96,8 @@ private:
   Eigen::Vector3d right_reference_axis_ = Eigen::Vector3d::UnitZ();
   Eigen::Matrix<double, 6, 1> feedforward_ = Eigen::Matrix<double, 6, 1>::Zero();
   std::chrono::steady_clock::time_point feedforward_time_;
+  // Pending references must arrive after the last activation, reset or target change.
+  std::chrono::steady_clock::time_point reference_cutoff_;
   double feedforward_timeout_ = 0.5;
   double target_roll_ = 0.0;
   double target_distance_ = 0.0;

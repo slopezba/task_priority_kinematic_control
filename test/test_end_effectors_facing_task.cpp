@@ -1,3 +1,4 @@
+#include "task_priority_kinematic_control/core/facing_reference_io.hpp"
 #include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
 
 #include <gtest/gtest.h>
@@ -470,6 +471,102 @@ TEST(EndEffectorsFacingTask, RejectsInvalidReferences)
   message = reference_msg(0.25);
   message.roll_rate = std::numeric_limits<double>::quiet_NaN();
   EXPECT_FALSE(task.set_facing_reference(message, error));
+}
+
+TEST(FacingReferenceMailbox, ConsumesOnlyTheLatestValidReference)
+{
+  using namespace std::chrono_literals;
+  const auto start = FacingReferenceMailbox::Clock::time_point{} + 10s;
+  FacingReferenceMailbox mailbox;
+  mailbox.set_active(true, start);
+  std::string reason;
+  ASSERT_TRUE(mailbox.receive(reference_msg(0.3), start + 1ms, reason)) << reason;
+  ASSERT_TRUE(mailbox.receive(reference_msg(0.4), start + 2ms, reason)) << reason;
+  EXPECT_FALSE(mailbox.receive(reference_msg(0.0), start + 3ms, reason));
+  EXPECT_FALSE(reason.empty());
+
+  const auto * sample = mailbox.consume();
+  ASSERT_NE(sample, nullptr);
+  EXPECT_DOUBLE_EQ(sample->command.reference.distance, 0.4);
+  EXPECT_EQ(sample->received, start + 2ms);
+  EXPECT_EQ(mailbox.consume(), nullptr);
+}
+
+TEST(FacingReferenceMailbox, DiscardsPendingAndInactiveReceiptsAcrossActivation)
+{
+  using namespace std::chrono_literals;
+  const auto start = FacingReferenceMailbox::Clock::time_point{} + 10s;
+  FacingReferenceMailbox mailbox;
+  mailbox.set_active(true, start);
+  std::string reason;
+  ASSERT_TRUE(mailbox.receive(reference_msg(0.3), start + 1ms, reason)) << reason;
+  mailbox.set_active(false, start + 2ms);
+  ASSERT_TRUE(mailbox.receive(reference_msg(0.4), start + 3ms, reason)) << reason;
+  mailbox.set_active(true, start + 4ms);
+  ASSERT_TRUE(mailbox.receive(reference_msg(0.5), start + 3ms, reason)) << reason;
+  EXPECT_EQ(mailbox.consume(), nullptr);
+  ASSERT_TRUE(mailbox.receive(reference_msg(0.6), start + 5ms, reason)) << reason;
+  const auto * sample = mailbox.consume();
+  ASSERT_NE(sample, nullptr);
+  EXPECT_DOUBLE_EQ(sample->command.reference.distance, 0.6);
+}
+
+TEST(EndEffectorsFacingTask, PendingReferenceMustFollowEnableResetAndTargetChange)
+{
+  using namespace std::chrono_literals;
+  auto now = FacingReferenceMailbox::Clock::time_point{} + 10s;
+  EndEffectorsFacingTask task;
+  TaskContext context{model()};
+  context.steady_now = [&now]() {return now;};
+  task.configure("EndEffectors_Facing", "task_priority_kinematic_control/EndEffectorsFacingTask",
+    parameters(), context);
+
+  task.set_enabled(false);
+  const auto before_enable = now + 1ms;
+  now += 2ms;
+  task.set_enabled(true);
+  EXPECT_FALSE(task.accepts_facing_reference(before_enable));
+  EXPECT_TRUE(task.accepts_facing_reference(now + 1ms));
+
+  const auto before_reset = now + 1ms;
+  now += 2ms;
+  task.reset();
+  EXPECT_FALSE(task.accepts_facing_reference(before_reset));
+  EXPECT_TRUE(task.accepts_facing_reference(now + 1ms));
+
+  const auto before_target = now + 1ms;
+  now += 2ms;
+  send_target(task, 0.0, 0.35);
+  EXPECT_FALSE(task.accepts_facing_reference(before_target));
+  EXPECT_TRUE(task.accepts_facing_reference(now + 1ms));
+}
+
+TEST(EndEffectorsFacingTask, PendingFeedforwardExpiresFromReceipt)
+{
+  using namespace std::chrono_literals;
+  auto now = FacingReferenceMailbox::Clock::time_point{} + 10s;
+  EndEffectorsFacingTask task;
+  TaskContext context{model()};
+  context.steady_now = [&now]() {return now;};
+  task.configure("EndEffectors_Facing", "task_priority_kinematic_control/EndEffectorsFacingTask",
+    parameters(), context);
+  FacingReferenceMailbox mailbox;
+  mailbox.set_active(true, now);
+
+  auto reference = reference_msg(0.3);
+  reference.distance_rate = 0.02;
+  now += 1ms;
+  std::string reason;
+  ASSERT_TRUE(mailbox.receive(reference, now, reason)) << reason;
+  now += 1s;
+  const auto * sample = mailbox.consume();
+  ASSERT_NE(sample, nullptr);
+  ASSERT_TRUE(task.accepts_facing_reference(sample->received));
+  task.apply_facing_reference(sample->command, sample->received);
+  const auto output = task.update(WholeBodyState{}, facing_backend(0.25));
+  ASSERT_TRUE(output.active);
+  EXPECT_NEAR(output.desired_velocity(5), 0.05, 1e-9);
+  EXPECT_NEAR(output.feedforward.norm(), 0.0, 1e-12);
 }
 
 }  // namespace task_priority_kinematic_control

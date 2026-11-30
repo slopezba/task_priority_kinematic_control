@@ -430,9 +430,10 @@ void RuntimeNode::configure_subscribers()
   manual_task_io_.configure(this, task_manager_->tasks(), task_mutex_,
     [this](const std::string & task, std::string & message) {return task_manager_->allow_mutation(task, message);});
   manual_task_io_.set_active(true);
+  facing_reference_io_.configure(this, task_manager_->tasks());
+  facing_reference_io_.set_active(true);
   task_joint_target_subs_.clear();
   task_facing_target_subs_.clear();
-  task_facing_reference_subs_.clear();
   task_joint_trajectory_subs_.clear();
   task_joint_trajectory_action_servers_.clear();
   for (const auto & task : task_manager_->tasks()) {
@@ -463,25 +464,6 @@ void RuntimeNode::configure_subscribers()
           });
       } else if (std::dynamic_pointer_cast<EndEffectorsFacingTask>(task)) {
         const auto task_id = task->id();
-        task_facing_reference_subs_[task_id] =
-          this->create_subscription<sura_manipulation_actions::msg::FacingReference>(
-          "task_priority/tasks/" + task_id + "/facing_reference",
-          rclcpp::QoS(1).reliable(),
-          [this, task_id](const sura_manipulation_actions::msg::FacingReference::SharedPtr msg) {
-            if (!msg) {
-              return;
-            }
-
-            std::string message;
-            std::scoped_lock lock(task_mutex_);
-            if (!task_manager_->set_task_facing_reference(task_id, *msg, message)) {
-              RCLCPP_WARN_THROTTLE(
-                this->get_logger(), *this->get_clock(), 1000,
-                "Rejected facing reference for task '%s': %s",
-                task_id.c_str(),
-                message.c_str());
-            }
-          });
         task_facing_target_subs_[task_id] = this->create_subscription<msg::FacingTarget>(
           "task_priority/tasks/" + task_id + "/facing_target",
           10,
@@ -805,6 +787,7 @@ void RuntimeNode::joint_state_callback(const sensor_msgs::msg::JointState::Share
 void RuntimeNode::timer_callback()
 {
   std::scoped_lock lock(task_mutex_);
+  facing_reference_io_.apply_pending(*task_manager_);
   const int64_t now_ns = now().nanoseconds();
   const int64_t navigation_age = now_ns - navigator_received_ns_;
   const int64_t joints_age = now_ns - joints_received_ns_;

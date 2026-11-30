@@ -488,6 +488,7 @@ controller_interface::CallbackReturn TaskPriorityController::on_configure(
   {
     std::scoped_lock lock(task_mutex_);
     pose_task_io_.set_active(false);
+    facing_reference_io_.set_active(false);
     manual_task_io_.set_active(false);
   }
   const auto base_mode = get_node()->get_parameter("base_command_mode").as_string();
@@ -1056,9 +1057,9 @@ void TaskPriorityController::configure_external_interfaces()
     });
   manual_task_io_.configure(get_node().get(), task_manager_->tasks(), task_mutex_,
     [this](const std::string & task, std::string & message) {return task_manager_->allow_mutation(task, message);});
+  facing_reference_io_.configure(get_node().get(), task_manager_->tasks());
   task_joint_target_subs_.clear();
   task_facing_target_subs_.clear();
-  task_facing_reference_subs_.clear();
   task_joint_trajectory_subs_.clear();
   task_joint_trajectory_action_servers_.clear();
   task_state_pubs_.clear();
@@ -1091,25 +1092,6 @@ void TaskPriorityController::configure_external_interfaces()
           rclcpp::SystemDefaultsQoS(),
           joint_target_callback);
       } else if (std::dynamic_pointer_cast<EndEffectorsFacingTask>(task)) {
-        task_facing_reference_subs_[task_id] =
-          get_node()->create_subscription<sura_manipulation_actions::msg::FacingReference>(
-          "task_priority/tasks/" + task_id + "/facing_reference",
-          rclcpp::QoS(1).reliable(),
-          [this, task_id](const sura_manipulation_actions::msg::FacingReference::SharedPtr msg)
-          {
-            if (!msg) {
-              return;
-            }
-            std::string message;
-            std::scoped_lock lock(task_mutex_);
-            if (!task_manager_->set_task_facing_reference(task_id, *msg, message)) {
-              RCLCPP_WARN_THROTTLE(
-                get_node()->get_logger(), *get_node()->get_clock(), 1000,
-                "Rejected facing reference for task '%s': %s",
-                task_id.c_str(),
-                message.c_str());
-            }
-          });
         task_facing_target_subs_[task_id] = get_node()->create_subscription<msg::FacingTarget>(
           "task_priority/tasks/" + task_id + "/facing_target",
           rclcpp::SystemDefaultsQoS(),
@@ -1350,6 +1332,7 @@ controller_interface::CallbackReturn TaskPriorityController::on_activate(
   {
     std::scoped_lock lock(task_mutex_);
     pose_task_io_.set_active(true);
+    facing_reference_io_.set_active(true);
     manual_task_io_.set_active(true);
   }
   reset_commands();
@@ -1373,6 +1356,7 @@ controller_interface::CallbackReturn TaskPriorityController::on_deactivate(
   {
     std::scoped_lock lock(task_mutex_);
     pose_task_io_.set_active(false);
+    facing_reference_io_.set_active(false);
     manual_task_io_.set_active(false);
   }
   if (active_pub_) {active_pub_->publish(std_msgs::msg::Bool{});}
@@ -1394,6 +1378,7 @@ controller_interface::CallbackReturn TaskPriorityController::on_cleanup(
   {
     std::scoped_lock lock(task_mutex_);
     pose_task_io_.set_active(false);
+    facing_reference_io_.set_active(false);
     manual_task_io_.set_active(false);
   }
   if (active_pub_) {active_pub_->publish(std_msgs::msg::Bool{});}
@@ -1416,6 +1401,7 @@ controller_interface::CallbackReturn TaskPriorityController::on_shutdown(
   {
     std::scoped_lock lock(task_mutex_);
     pose_task_io_.set_active(false);
+    facing_reference_io_.set_active(false);
     manual_task_io_.set_active(false);
   }
   if (active_pub_) {active_pub_->publish(std_msgs::msg::Bool{});}
@@ -1598,6 +1584,7 @@ controller_interface::return_type TaskPriorityController::update(
   // callbacks enter with the parameter mutex held and may acquire task_mutex_.
   // Reporting uses the configured model and solver instead of get_parameter().
   std::unique_lock<std::mutex> state_lock(task_mutex_);
+  facing_reference_io_.apply_pending(*task_manager_);
 
   navigation_sample_ = *navigator_buffer_.readFromRT();
   // Take monotonic now AFTER reading the snapshot. A callback may receive a

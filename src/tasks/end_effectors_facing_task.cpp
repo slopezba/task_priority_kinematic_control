@@ -87,15 +87,21 @@ facing::Reference EndEffectorsFacingTask::reference() const
 bool EndEffectorsFacingTask::set_enabled(bool enabled)
 {
   feedforward_.setZero();
+  const bool activating = enabled && !enabled_;
+  const bool result = TaskBaseCommon::set_enabled(enabled);
   // A target received before this activation must not move the arms.
-  if (enabled && !enabled_) {awaiting_target_ = true;}
-  return TaskBaseCommon::set_enabled(enabled);
+  if (activating) {
+    awaiting_target_ = true;
+    reference_cutoff_ = steady_now();
+  }
+  return result;
 }
 
 void EndEffectorsFacingTask::reset()
 {
   restore_goal_reference();
   awaiting_target_ = true;
+  reference_cutoff_ = steady_now();
 }
 
 void EndEffectorsFacingTask::configure(
@@ -156,6 +162,7 @@ void EndEffectorsFacingTask::configure(
       capture_distance_pending_ = false;
     }
   }
+  reference_cutoff_ = steady_now();
 }
 
 EndEffectorsFacingTask::Measurement EndEffectorsFacingTask::measure(
@@ -319,6 +326,7 @@ bool EndEffectorsFacingTask::set_facing_target(
     capture_roll_pending_ = false;
   }
   awaiting_target_ = false;
+  reference_cutoff_ = steady_now();
   message = "Facing target updated";
   return true;
 }
@@ -326,19 +334,30 @@ bool EndEffectorsFacingTask::set_facing_target(
 bool EndEffectorsFacingTask::set_facing_reference(
   const sura_manipulation_actions::msg::FacingReference & message_in, std::string & message)
 {
+  ReferenceCommand command;
+  if (!validate_facing_reference(message_in, command, message)) {return false;}
+  reference_cutoff_ = steady_now();
+  apply_facing_reference(command, reference_cutoff_);
+  message = "Facing reference updated";
+  return true;
+}
+
+bool EndEffectorsFacingTask::validate_facing_reference(
+  const sura_manipulation_actions::msg::FacingReference & message_in,
+  ReferenceCommand & command, std::string & message)
+{
   const auto vector = [](const geometry_msgs::msg::Vector3 & value) {
       return Eigen::Vector3d(value.x, value.y, value.z);
     };
-  facing::PureAxis left_goal, right_goal;
-  if (!facing::pureAxis(vector(message_in.left_goal_axis), left_goal, message) ||
-    !facing::pureAxis(vector(message_in.right_goal_axis), right_goal, message))
+  if (!facing::pureAxis(vector(message_in.left_goal_axis), command.left_goal, message) ||
+    !facing::pureAxis(vector(message_in.right_goal_axis), command.right_goal, message))
   {return false;}
-  facing::Reference next;
+  auto & next = command.reference;
   next.left_axis = vector(message_in.left_pointing_axis);
   next.right_axis = vector(message_in.right_pointing_axis);
   next.roll = message_in.roll_angle;
   next.distance = message_in.distance;
-  facing::ReferenceRate rate;
+  auto & rate = command.rate;
   rate.left_axis = vector(message_in.left_pointing_rate);
   rate.right_axis = vector(message_in.right_pointing_rate);
   rate.roll = message_in.roll_rate;
@@ -358,8 +377,15 @@ bool EndEffectorsFacingTask::set_facing_reference(
   }
   next.left_axis.normalize();
   next.right_axis.normalize();
-  left_goal_ = left_goal;
-  right_goal_ = right_goal;
+  return true;
+}
+
+void EndEffectorsFacingTask::apply_facing_reference(
+  const ReferenceCommand & command, std::chrono::steady_clock::time_point received)
+{
+  const auto & next = command.reference;
+  left_goal_ = command.left_goal;
+  right_goal_ = command.right_goal;
   left_reference_axis_ = next.left_axis;
   right_reference_axis_ = next.right_axis;
   target_roll_ = wrapAngle(next.roll);
@@ -367,11 +393,9 @@ bool EndEffectorsFacingTask::set_facing_reference(
   capture_roll_pending_ = false;
   capture_distance_pending_ = false;
   feedforward_ = enabled_ ?
-    facing::feedforwardRows(next, rate) : Eigen::Matrix<double, 6, 1>::Zero();
-  feedforward_time_ = steady_now();
+    facing::feedforwardRows(next, command.rate) : Eigen::Matrix<double, 6, 1>::Zero();
+  feedforward_time_ = received;
   awaiting_target_ = false;
-  message = "Facing reference updated";
-  return true;
 }
 
 void EndEffectorsFacingTask::capture_measured_target(const KinematicsBackend & backend)
@@ -390,6 +414,7 @@ void EndEffectorsFacingTask::capture_measured_target(const KinematicsBackend & b
   } else {
     capture_roll_pending_ = true;
   }
+  reference_cutoff_ = steady_now();
 }
 
 bool EndEffectorsFacingTask::set_gain(const std::vector<double> & gain, std::string & message)
