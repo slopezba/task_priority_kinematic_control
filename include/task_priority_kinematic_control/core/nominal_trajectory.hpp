@@ -1,5 +1,6 @@
 #pragma once
 #include "task_priority_kinematic_control/core/initial_posture.hpp"
+#include "sura_manipulation_actions/msg/facing_path.hpp"
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
 #include <trajectory_msgs/msg/multi_dof_joint_trajectory.hpp>
 #include <functional>
@@ -31,6 +32,7 @@ struct NominalOptions
   double trust_joint = 0.3;
   double smooth_weight = 1.0;
   double soft_task_weight = 50.0;
+  double phase_weight = 1e4;
   // Per equality row, in task units: metres for position, radians for angles.
   double equality_tolerance = 0.02;
   double velocity_fraction = 0.8;
@@ -49,6 +51,7 @@ struct NominalPlan
   std::vector<Eigen::VectorXd> knots;
   trajectory_msgs::msg::JointTrajectory joints;
   trajectory_msgs::msg::MultiDOFJointTrajectory base;
+  sura_manipulation_actions::msg::FacingPath facing_path;
   std::string method;
   double cost = 0.0;
   double preventive_cost = 0.0;  // Higher priority than cost; normalized squared deficits.
@@ -63,6 +66,7 @@ using NominalFeedback = std::function<void(const std::string &)>;
 // move fits posture.duration, and the repositioning is simulated before validating the
 // path from that posture (knots[0] is the proposal). Otherwise the path starts at the
 // snapshot state. `warm` (optional, implies a fixed start) is a previous plan to refine.
+// Facing requests can carry a local joint seed in `goal`, indexed by geometric progress.
 NominalPlan optimize_nominal_trajectory(
   const StpikSnapshot & start, const Preparation::Goal & goal, const StpikOptions & simulation,
   const PostureOptions & posture, const NominalOptions & options,

@@ -28,7 +28,8 @@ PostureAction::PostureAction(
   for (const auto & pair:std::vector<std::pair<std::string, double>>{
       {"budget", 30}, {"knot_dt", 0.25}, {"max_knots", 60}, {"iterations", 8},
       {"trust_position", 0.08}, {"trust_angle", 0.15}, {"trust_joint", 0.3},
-      {"smooth_weight", 1}, {"soft_task_weight", 50}, {"equality_tolerance", 0.02}, {"velocity_fraction", 0.8},
+      {"smooth_weight", 1}, {"soft_task_weight", 50}, {"phase_weight", 1e4},
+      {"equality_tolerance", 0.02}, {"velocity_fraction", 0.8},
       {"global_layers", 16}, {"global_samples", 32}, {"global_seed", 7}})
   {
     auto name = "posture.nominal." + pair.first;
@@ -149,6 +150,7 @@ NominalOptions PostureAction::nominal_settings() const
   options.trust_position = value("trust_position"); options.trust_angle = value("trust_angle");
   options.trust_joint = value("trust_joint"); options.smooth_weight = value("smooth_weight");
   options.soft_task_weight = value("soft_task_weight");
+  options.phase_weight = value("phase_weight");
   options.equality_tolerance = value("equality_tolerance");
   options.velocity_fraction = value("velocity_fraction");
   options.global_layers = value("global_layers"); options.global_samples = value("global_samples");
@@ -163,6 +165,7 @@ void PostureAction::fill_nominal(const NominalPlan & plan, Preparation::Result &
   result.nominal_joints = plan.joints;
   result.nominal_base = plan.base;
   result.nominal_progress = plan.progress;
+  result.facing_path = plan.facing_path;
   result.nominal_method = plan.method;
   result.nominal_cost = plan.cost;
 }
@@ -191,7 +194,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h)
         [&](const std::string & stage) {
           auto f = std::make_shared<Preparation::Feedback>(); f->stage = stage;
           h->publish_feedback(f);
-        }, nullptr, false);
+        });
       fill_nominal(nominal, *r);
       r->proposal.cost = nominal.cost;
       r->proposal.minimum_clearance = nominal.validation.minimum_clearance;

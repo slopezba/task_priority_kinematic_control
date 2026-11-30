@@ -142,13 +142,15 @@ struct Row
 {
   Eigen::RowVectorXd j;
   double e = 0.0, lo = 0.0, hi = 0.0;
+  double scale = 1.0;  // Normalization of secondary phase penalties.
+  double residual() const {return e - std::clamp(e, lo, hi);}
 };
 
 struct Knot
 {
   M tip_j;
   Vector6 tip_e = Vector6::Zero();
-  std::vector<Row> hard, soft;
+  std::vector<Row> hard, soft, phase;
   std::vector<PreventiveMargin> preventive;
   double clearance = std::numeric_limits<double>::infinity();
   V clearance_gradient;
@@ -225,6 +227,30 @@ public:
         [](bool value) {return value;});
       for (int i = 0; i < 6; ++i) {band_(i) = std::max(1e-4, 0.25 * goal.path_tolerance[static_cast<size_t>(i)]);}
       ramp_ = facing::rampFromMessage(goal.facing_path);
+      phase_goal_ = facing_path_.knots().back().reference;
+      phase_goal_.left_axis = left_goal_.vector();
+      phase_goal_.right_axis = right_goal_.vector();
+      const auto & phases = goal.facing_phases;
+      if (!std::isfinite(phases.stage) || phases.stage > 1.0) {
+        throw std::runtime_error("Invalid facing phase stage: expected finite progress at most 1");
+      }
+      if (phases.stage > 0.0) {
+        for (double limit : {phases.min_distance, phases.max_distance,
+          phases.left_angle, phases.right_angle, phases.roll_half})
+        {
+          if (!std::isfinite(limit) || limit < 0.0) {
+            throw std::runtime_error("Facing phase limits must be finite and nonnegative");
+          }
+        }
+        if (phases.min_distance > phases.max_distance || !std::isfinite(phases.roll_center)) {
+          throw std::runtime_error("Invalid facing phase distance interval or roll center");
+        }
+        for (double tolerance : goal.goal_tolerance) {
+          if (!std::isfinite(tolerance) || tolerance < 0.0) {
+            throw std::runtime_error("Facing goal tolerances must be finite and nonnegative");
+          }
+        }
+      }
       duration = goal.facing_duration;
       free_start = false;
     } else {
@@ -287,13 +313,15 @@ public:
     if (warm && !warm->knots.empty()) {
       seed = from_warm(*warm); seed_method = "warm_start";
     } else if (facing_) {
-      // Successive projection onto the facing path from the measured posture; the SQP
-      // and the layered search improve it with the whole hierarchy.
-      report("Nominal: facing path projection seed");
-      seed_method = "facing_projection";
-      seed.assign(times_.size(), V());
-      seed[0] = current_;
-      if (!repair(seed)) {seed.clear();}
+      seed = from_local_plan();
+      seed_method = "local_plan";
+      if (seed.empty()) {
+        report("Nominal: facing path projection seed");
+        seed_method = "facing_projection";
+        seed.assign(times_.size(), V());
+        seed[0] = current_;
+        if (!repair(seed)) {seed.clear();}
+      }
     } else if (options_.rollout_seed) {
       report("Nominal: STPIK rollout seed");
       seed_method = "stpik_rollout";
@@ -434,6 +462,46 @@ private:
     lock_base(jacobian);
     return rows.valid && rows.roll_valid;
   }
+  bool joint_phase_at(double progress) const
+  {
+    return facing_ && goal_.facing_phases.joint_phase && progress < goal_.facing_phases.stage;
+  }
+
+  // Orientation limits use the final axes and roll throughout both phases.
+  bool phase_rows(const V & x, double progress, StpikSnapshot & probe, std::vector<Row> & out) const
+  {
+    const auto left = probe.backend->get_frame_state(left_frame_);
+    const auto right = probe.backend->get_frame_state(right_frame_);
+    const auto rows = facing::evaluate(left.pose, right.pose, left.jacobian, right.jacobian,
+      left_goal_, right_goal_, phase_goal_, min_distance_);
+    if (!rows.valid || !rows.roll_valid) {return false;}
+    M j = rows.jacobian.size() ? to_coordinates(rows.jacobian, x) : M::Zero(6, n_);
+    lock_base(j);
+    const auto & phases = goal_.facing_phases;
+    if (progress < phases.stage) {
+      // Project each pair of pointing rows onto the angular error direction.
+      const auto pointing = [&](int row, double angle, double limit) {
+          Eigen::RowVectorXd gradient = Eigen::RowVectorXd::Zero(n_);
+          if (angle > facing::kAlignedEpsilon) {
+            gradient = rows.error.segment<2>(row).transpose() * j.middleRows(row, 2) / angle;
+          }
+          out.push_back({std::move(gradient), angle, 0.0, limit, std::max(kHardTolerance, limit)});
+        };
+      out.push_back({-j.row(5), rows.distance, phases.min_distance, phases.max_distance,
+        std::max(kHardTolerance, phases.max_distance - phases.min_distance)});
+      pointing(0, rows.left_angle, phases.left_angle);
+      pointing(2, rows.right_angle, phases.right_angle);
+      out.push_back({j.row(4), facing::wrapAngle(rows.error(4) - phases.roll_center),
+        -phases.roll_half, phases.roll_half, std::max(kHardTolerance, phases.roll_half)});
+    } else {
+      const double distance = facing_path_.sample(progress).distance;
+      for (int i = 0; i < 5; ++i) {
+        const double limit = ramp_.apply(goal_.goal_tolerance[static_cast<size_t>(i)], distance, progress);
+        out.push_back({j.row(i), rows.error(i), -limit, limit, std::max(kHardTolerance, limit)});
+      }
+    }
+    return true;
+  }
   // With a held base the base columns cannot contribute.
   void lock_base(M & j) const {if (base_locked_ && j.cols() == n_) {j.leftCols(6).setZero();}}
   Vector6 tip_error(const Eigen::Isometry3d & desired, const Eigen::Isometry3d & measured) const
@@ -482,6 +550,48 @@ private:
     out.front() = start;
     return out;
   }
+  std::vector<V> from_local_plan() const
+  {
+    const auto & warm = goal_.warm_nominal_joints;
+    const auto & progress = goal_.warm_nominal_progress;
+    if (warm.points.empty() && progress.empty() && warm.joint_names.empty()) {return {};}
+    if (warm.points.empty() || warm.points.size() != progress.size()) {
+      throw std::runtime_error("Facing warm nominal needs joint points and one progress value per point");
+    }
+    const auto names = start_.model->all_joint_names();
+    if (warm.joint_names.size() != names.size()) {
+      throw std::runtime_error("Facing warm nominal must name every model arm joint exactly once");
+    }
+    std::vector<size_t> indices;
+    for (const auto & name : names) {
+      const auto found = std::find(warm.joint_names.begin(), warm.joint_names.end(), name);
+      if (found == warm.joint_names.end()) {
+        throw std::runtime_error("Facing warm nominal is missing model arm joint " + name);
+      }
+      indices.push_back(static_cast<size_t>(found - warm.joint_names.begin()));
+    }
+    std::vector<V> knots;
+    for (size_t k = 0; k < progress.size(); ++k) {
+      if (!std::isfinite(progress[k]) || progress[k] < 0.0 || progress[k] > 1.0 ||
+        (k > 0 && progress[k] <= progress[k - 1]))
+      {throw std::runtime_error("Facing warm nominal progress must be strictly increasing in [0, 1]");}
+      const auto & positions = warm.points[k].positions;
+      if (positions.size() != names.size() ||
+        !std::all_of(positions.begin(), positions.end(), [](double q) {return std::isfinite(q);}))
+      {throw std::runtime_error("Facing warm nominal point needs finite positions for every joint");}
+      V x = current_;
+      for (int j = 0; j < joints_; ++j) {x(6 + j) = positions[indices[static_cast<size_t>(j)]];}
+      knots.push_back(std::move(x));
+    }
+    std::vector<V> out;
+    const V offset = current_ - interpolate(progress, knots, 0.0);
+    for (double t : times_) {
+      const double fade = std::clamp(1.0 - t / std::max(0.25 * total_, 1e-6), 0.0, 1.0);
+      out.push_back(interpolate(progress, knots, progress_at(t)) + fade * offset);
+    }
+    out.front() = current_;
+    return out;
+  }
   static V interpolate(const std::vector<double> & times, const std::vector<V> & knots, double t)
   {
     if (t <= times.front()) {return knots.front();}
@@ -515,17 +625,33 @@ private:
         const auto & task = probe.tasks[static_cast<size_t>(index)];
         if (task->enabled()) {computations[static_cast<size_t>(index)] = task->update(s, *probe.backend);}
       }
-      if (k == 0 && !free_start_) {continue;}  // Fixed start: only initialize latches with it.
       const double w = dt_ / total_;
       const auto at = "t=" + std::to_string(times_[k]) + " s";
-      // Primary task on its path (tool pose, or end-effectors facing).
-      if (!primary(s, x[k], times_[k], probe, knot.tip_e, knot.tip_j)) {
-        violate(1.0, "facing geometry undefined " + at);
+      const double progress = facing_ ? progress_at(times_[k]) : 0.0;
+      const bool phase_limits = joint_phase_at(progress);
+      const bool phase_cost = k > 0 && facing_ && goal_.facing_phases.stage > 0.0 && options_.phase_weight > 0.0;
+      if (phase_limits || phase_cost) {
+        if (!phase_rows(x[k], progress, probe, knot.phase) && phase_limits) {
+          violate(1.0, "facing geometry undefined " + at);
+        }
+        for (const auto & row : knot.phase) {
+          if (phase_limits) {
+            add_hard(knot, out, row.j, row.e, row.lo, row.hi, "facing orientation-phase limit " + at, violate);
+          }
+          if (phase_cost) {out.cost += options_.phase_weight * w * std::pow(row.residual() / row.scale, 2);}
+        }
       }
-      const Vector6 accepted = band(times_[k]);
-      for (int i = 0; i < 6; ++i) {
-        violate((std::abs(knot.tip_e(i)) - accepted(i)) / accepted(i), (facing_ ? "facing path " : "tool path ") + at);
-        out.cost += 1e3 * w * std::pow(knot.tip_e(i) / accepted(i), 2) * (std::abs(knot.tip_e(i)) > accepted(i));
+      if (k == 0 && !free_start_) {continue;}
+      // Outside a joint-space phase, follow the tool pose or facing path.
+      if (!phase_limits) {
+        if (!primary(s, x[k], times_[k], probe, knot.tip_e, knot.tip_j)) {
+          violate(1.0, "facing geometry undefined " + at);
+        }
+        const Vector6 accepted = band(times_[k]);
+        for (int i = 0; i < 6; ++i) {
+          violate((std::abs(knot.tip_e(i)) - accepted(i)) / accepted(i), (facing_ ? "facing path " : "tool path ") + at);
+          out.cost += 1e3 * w * std::pow(knot.tip_e(i) / accepted(i), 2) * (std::abs(knot.tip_e(i)) > accepted(i));
+        }
       }
       // Higher tasks.
       for (const auto & [index, hard] : considered_) {
@@ -720,21 +846,29 @@ private:
         if (high < buffer) {cost.square({{var(k, 6 + j), 1.0 / buffer}}, (buffer - high) / buffer, posture_.joints * w);}
       }
       // Tool path: never worse than now, pulled strongly into the band.
-      const Vector6 accepted = band(times_[static_cast<size_t>(k)]);
-      for (int i = 0; i < 6; ++i) {
-        const Eigen::RowVectorXd j = knot.tip_j.row(i);
-        const double err = knot.tip_e(i), lo = std::min(-accepted(i), err), hi = std::max(accepted(i), err);
-        rows.row(terms_of(j, 1.0), err - hi, err - lo);
-        cost.square(terms_of(j, -1.0 / accepted(i)), err / accepted(i), 1e3 * w);
+      if (knot.tip_j.size()) {
+        const Vector6 accepted = band(times_[static_cast<size_t>(k)]);
+        for (int i = 0; i < 6; ++i) {
+          const Eigen::RowVectorXd j = knot.tip_j.row(i);
+          const double err = knot.tip_e(i), lo = std::min(-accepted(i), err), hi = std::max(accepted(i), err);
+          rows.row(terms_of(j, 1.0), err - hi, err - lo);
+          cost.square(terms_of(j, -1.0 / accepted(i)), err / accepted(i), 1e3 * w);
+        }
       }
       for (const auto & row : knot.hard) {
         const double lo = std::min(row.lo, row.e), hi = std::max(row.hi, row.e);
         rows.row(terms_of(row.j, 1.0), row.e - hi, row.e - lo);
-        const double target = row.e - std::clamp(row.e, row.lo, row.hi);
+        const double target = row.residual();
         if (target != 0.0) {cost.square(terms_of(row.j, 1.0 / kHardTolerance), -target / kHardTolerance, 1e3 * w);}
       }
       for (const auto & row : knot.soft) {
         cost.square(terms_of(row.j, -1.0 / kSoftScale), row.e / kSoftScale, options_.soft_task_weight * w);
+      }
+      for (const auto & row : knot.phase) {
+        const double residual = row.residual();
+        if (residual != 0.0) {
+          cost.square(terms_of(row.j, -1.0 / row.scale), residual / row.scale, options_.phase_weight * w);
+        }
       }
       if (knot.clearance_gradient.size() == n_ && knot.clearance < posture_.collision_buffer) {
         const Eigen::RowVectorXd g = knot.clearance_gradient.transpose();
@@ -871,13 +1005,26 @@ private:
       probe.backend->update(s);
       std::vector<Eigen::RowVectorXd> rows;
       std::vector<double> errors;
-      Vector6 tip;
-      M tip_j;
-      if (!primary(s, x, time, probe, tip, tip_j)) {return false;}
       bool converged = true;
-      for (int i = 0; i < 6; ++i) {
-        rows.push_back(tip_j.row(i)); errors.push_back(tip(i));
-        converged = converged && std::abs(tip(i)) <= band(time)(i);
+      const double progress = facing_ ? progress_at(time) : 0.0;
+      if (joint_phase_at(progress)) {
+        std::vector<Row> limits;
+        if (!phase_rows(x, progress, probe, limits)) {return false;}
+        for (const auto & row : limits) {
+          const double residual = row.residual();
+          if (std::abs(residual) <= 1e-7) {continue;}
+          rows.push_back(row.j); errors.push_back(residual);
+          converged = false;
+        }
+      } else {
+        Vector6 tip;
+        M tip_j;
+        if (!primary(s, x, time, probe, tip, tip_j)) {return false;}
+        const Vector6 accepted = band(time);
+        for (int i = 0; i < 6; ++i) {
+          rows.push_back(tip_j.row(i)); errors.push_back(tip(i));
+          converged = converged && std::abs(tip(i)) <= accepted(i);
+        }
       }
       for (const auto & [index, hard] : considered_) {
         auto & task = *probe.tasks[static_cast<size_t>(index)];
@@ -918,7 +1065,7 @@ private:
     }
     return false;
   }
-  double node_cost(const V & x, StpikSnapshot & probe, bool & safe, double & prevention)
+  double node_cost(const V & x, double time, StpikSnapshot & probe, bool & safe, double & prevention)
   {
     const auto s = state(x);
     safe = true;
@@ -945,6 +1092,13 @@ private:
     if (clearance < posture_.collision_buffer) {
       cost += posture_.clearance * std::pow((posture_.collision_buffer - clearance) / posture_.collision_buffer, 2);
     }
+    if (facing_ && goal_.facing_phases.stage > 0.0 && options_.phase_weight > 0.0) {
+      std::vector<Row> phase;
+      if (!phase_rows(x, progress_at(time), probe, phase)) {safe = false; return 0.0;}
+      for (const auto & row : phase) {
+        cost += options_.phase_weight * std::pow(row.residual() / row.scale, 2);
+      }
+    }
     return cost;
   }
   std::vector<V> layered(const std::vector<V> & seed, std::string & failure)
@@ -965,7 +1119,7 @@ private:
     if (free_start_) {
       bool safe = false;
       double prevention;
-      const double cost = node_cost(current_, probe, safe, prevention);
+      const double cost = node_cost(current_, 0.0, probe, safe, prevention);
       if (safe) {
         graph[0].front().cost = cost * dt_ / total_;
         graph[0].front().prevention = prevention * dt_ / total_;
@@ -982,7 +1136,7 @@ private:
         if ((move.cwiseAbs().array() > max_move_.array()).any()) {continue;}
         bool safe = false;
         double prevention;
-        const double cost = node_cost(x, probe, safe, prevention);
+        const double cost = node_cost(x, 0.0, probe, safe, prevention);
         if (safe) {graph[0].push_back({x, posture_.movement * move.cwiseProduct(move_scale_).squaredNorm() + cost * dt_ / total_, -1, prevention * dt_ / total_});}
       }
     }
@@ -1018,7 +1172,7 @@ private:
       for (const auto & x : candidates) {
         bool safe = false;
         double prevention;
-        const double cost = node_cost(x, probe, safe, prevention);
+        const double cost = node_cost(x, tau[static_cast<size_t>(l)], probe, safe, prevention);
         if (!safe) {continue;}
         double best_prevention = std::numeric_limits<double>::infinity();
         double best = std::numeric_limits<double>::infinity();
@@ -1075,6 +1229,10 @@ private:
       start_.model->world_frame(), plan.joints, plan.base, error))
     {failure = error; return std::nullopt;}
     const auto evaluation = evaluate(x, false);
+    if (joint_phase_at(0.0) && evaluation.violation > 1e-3) {
+      failure = method + " left a constraint violation (" + evaluation.worst + ")";
+      return std::nullopt;
+    }
     plan.cost = evaluation.cost;
     plan.preventive_cost = evaluation.prevention;
     StpikSnapshot sim;
@@ -1099,6 +1257,30 @@ private:
       }
     } else {
       sim = clone();
+    }
+    if (facing_) {
+      plan.facing_path = goal_.facing_path;
+      if (joint_phase_at(0.0)) {
+        // Follow the optimized posture in the joint-space phase, then the input reference.
+        std::vector<facing::Knot> prefix;
+        for (size_t k = 0; k < x.size() && joint_phase_at(plan.progress[k]); ++k) {
+          sim.backend->update(state(x[k]));
+          const auto left = sim.backend->get_frame_state(left_frame_).pose;
+          const auto right = sim.backend->get_frame_state(right_frame_).pose;
+          const auto rows = facing::evaluate(left, right, {}, {}, left_goal_, right_goal_, phase_goal_, min_distance_);
+          facing::Reference reference;
+          reference.left_axis = (left.rotation().transpose() * rows.direction).normalized();
+          reference.right_axis = (right.rotation().transpose() * -rows.direction).normalized();
+          reference.roll = rows.roll;
+          reference.distance = rows.distance;
+          prefix.push_back({plan.progress[k], reference});
+        }
+        auto path = facing::toMessage(left_goal_, right_goal_, prefix, ramp_);
+        for (const auto & point : goal_.facing_path.points) {
+          if (point.progress >= goal_.facing_phases.stage) {path.points.push_back(point);}
+        }
+        plan.facing_path = std::move(path);
+      }
     }
     report("Nominal: STPIK validation (" + method + ")");
     auto validate_tasks = validate_posture_hierarchy(
@@ -1131,6 +1313,7 @@ private:
   bool facing_ = false;
   bool base_locked_ = false;
   facing::Path facing_path_;
+  facing::Reference phase_goal_;
   facing::PureAxis left_goal_, right_goal_;
   std::string left_frame_, right_frame_;
   double min_distance_ = 0.02;
@@ -1160,7 +1343,7 @@ bool NominalOptions::valid(std::string & reason) const
   for (double positive : {budget, knot_dt, trust_position, trust_angle, trust_joint, velocity_fraction}) {
     if (!std::isfinite(positive) || positive <= 0.0) {reason = "Nominal budget, knot step, trust region and velocity fraction must be positive"; return false;}
   }
-  for (double nonnegative : {smooth_weight, soft_task_weight}) {
+  for (double nonnegative : {smooth_weight, soft_task_weight, phase_weight}) {
     if (!std::isfinite(nonnegative) || nonnegative < 0.0) {reason = "Nominal weights must be finite and nonnegative"; return false;}
   }
   if (velocity_fraction > 1.0) {reason = "Nominal velocity fraction cannot exceed 1"; return false;}
@@ -1210,7 +1393,7 @@ StpikAction::Goal nominal_tracking_goal(const Preparation::Goal & goal, const No
     StpikAction::Goal out;
     out.trajectory.header.frame_id = plan.base.header.frame_id;
     out.task_id = goal.task_id;
-    out.facing_path = goal.facing_path;
+    out.facing_path = plan.facing_path.points.empty() ? goal.facing_path : plan.facing_path;
     out.nominal_joints = plan.joints;
     out.nominal_base = plan.base;
     out.nominal_progress = plan.progress;
