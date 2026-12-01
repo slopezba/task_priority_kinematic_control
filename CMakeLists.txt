@@ -80,6 +80,7 @@ add_library(${core_target} SHARED
   src/kinematics/kdl_kinematics_backend.cpp
   src/kinematics/pinocchio_kinematics_backend.cpp
   src/tasks/task_base.cpp
+  src/tasks/controlled_offset.cpp
   src/tasks/pose_task_common.cpp
   src/tasks/end_effector_position_task.cpp
   src/tasks/end_effector_orientation_task.cpp
@@ -329,10 +330,11 @@ if(BUILD_TESTING)
     ament_target_dependencies(test_end_effectors_relative_pose_task rclcpp)
   endif()
 
-  ament_add_gtest(test_end_effectors_facing_task test/test_end_effectors_facing_task.cpp)
+  ament_add_gtest(test_end_effectors_facing_task
+    test/test_end_effectors_facing_task.cpp test/test_facing_offset_io.cpp)
   if(TARGET test_end_effectors_facing_task)
     target_link_libraries(test_end_effectors_facing_task ${core_target})
-    ament_target_dependencies(test_end_effectors_facing_task rclcpp)
+    ament_target_dependencies(test_end_effectors_facing_task rclcpp tf2_ros std_msgs)
   endif()
 
   ament_add_gtest(test_end_effector_plan_relative_pose_task test/test_end_effector_plan_relative_pose_task.cpp)

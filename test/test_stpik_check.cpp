@@ -251,6 +251,58 @@ TEST_F(FacingStpikTest, SimulatesTheFacingPathWithTheMaskedRobotNominal)
   EXPECT_FALSE(nominal->has_live_reference());
 }
 
+TEST_F(FacingStpikTest, ValidatesTheDistanceBetweenTheControlledPoints)
+{
+  using Side = EndEffectorsFacingTask::Side;
+  const auto raw = facing_goal();
+  auto shifted = raw;
+  for (auto & sample : shifted.facing_path.points) {sample.distance -= 0.02;}
+  Eigen::Isometry3d tip = Eigen::Isometry3d::Identity();
+  tip.translation().x() = 0.02;
+  std::string reason;
+  ASSERT_TRUE(facing->offset(Side::Left).set(tip));
+  ASSERT_TRUE(facing->offset(Side::Left).set_use(true, reason));
+  ASSERT_EQ(run(raw).code, "INITIAL_STATE_MISMATCH");
+  const auto result = run(shifted);
+  EXPECT_EQ(result.outcome, result.SUCCESS) << result.code << " " << result.message;
+}
+
+TEST_F(FacingStpikTest, SnapshotChecksEachUsedOffsetAgainstTranslationRotationAndAge)
+{
+  using Side = EndEffectorsFacingTask::Side;
+  std::string reason;
+  options.snapshot_position_tolerance = 0.005;
+  options.snapshot_orientation_tolerance = 0.01;
+  ASSERT_TRUE(facing->set_offset_option("offset_timeout", rclcpp::Parameter("offset_timeout", 0.0), reason));
+  for (Side side : {Side::Left, Side::Right}) {
+    auto & offset = facing->offset(side);
+    Eigen::Isometry3d point = Eigen::Isometry3d::Identity();
+    ASSERT_TRUE(offset.set(point));
+    ASSERT_TRUE(offset.set_use(true, reason));
+    const auto saved = snapshot();
+    const auto compatible = [&]() {
+        return StpikTaskAccess::compatible(saved, state, *model, backend.get(), solver, tasks, options, reason);
+      };
+    ASSERT_TRUE(compatible()) << reason;
+    point.translation().x() = 0.004;
+    ASSERT_TRUE(offset.set(point));
+    EXPECT_TRUE(compatible()) << reason;
+    point.translation().x() = 0.006;
+    ASSERT_TRUE(offset.set(point));
+    EXPECT_FALSE(compatible());
+    point.translation().setZero();
+    point.linear() = Eigen::AngleAxisd(0.011, Eigen::Vector3d::UnitX()).toRotationMatrix();
+    ASSERT_TRUE(offset.set(point));
+    EXPECT_FALSE(compatible());
+    ASSERT_TRUE(offset.set(Eigen::Isometry3d::Identity()));
+    ASSERT_TRUE(offset.set_timeout(1e-12));
+    EXPECT_FALSE(compatible());
+    ASSERT_TRUE(offset.set_timeout(0.0));
+    ASSERT_TRUE(offset.set_use(false, reason));
+    EXPECT_FALSE(compatible());
+  }
+}
+
 TEST_F(FacingStpikTest, RejectsUnreachableOrIncompleteHierarchies)
 {
   auto request = facing_goal();

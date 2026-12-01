@@ -100,13 +100,22 @@ bool TaskManager::arm_motion_stopped() const
 bool TaskManager::set_task_pose_feedforward_option(const std::string & task_id,
   const std::string & field, const rclcpp::Parameter & parameter, std::string & message)
 {
+  return set_task_tracking_option(task_id, field, parameter, message);
+}
+
+bool TaskManager::set_task_tracking_option(const std::string & task_id,
+  const std::string & field, const rclcpp::Parameter & parameter, std::string & message)
+{
   if (!allow_mutation(task_id, message)) {return false;}
   for (const auto & task : tasks_) {
     if (task->id() != task_id) {continue;}
     if (auto pose = std::dynamic_pointer_cast<PoseTaskCommon>(task)) {
       return pose->set_feedforward_option(field, parameter, message);
     }
-    message = "Task does not accept pose feedforward options";
+    if (auto facing = std::dynamic_pointer_cast<EndEffectorsFacingTask>(task)) {
+      return facing->set_offset_option(field, parameter, message);
+    }
+    message = "Task does not accept tracking options";
     return false;
   }
   message = "Task not found";

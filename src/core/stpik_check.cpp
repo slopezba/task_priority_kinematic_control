@@ -196,8 +196,8 @@ StpikAction::Result run_facing(
     if (!computations[primary_index].active)
     {return fail("FACING_TASK_INACTIVE", "Facing task cannot be evaluated: " + computations[primary_index].status_message);}
     const auto rows = facing::evaluate(
-      snapshot.backend->get_frame_state(primary->left_frame()).pose,
-      snapshot.backend->get_frame_state(primary->right_frame()).pose, {}, {},
+      primary->side_state(*snapshot.backend, EndEffectorsFacingTask::Side::Left).pose,
+      primary->side_state(*snapshot.backend, EndEffectorsFacingTask::Side::Right).pose, {}, {},
       left_goal, right_goal, path.sample(s), primary->min_distance());
     if (!rows.valid || !rows.roll_valid)
     {return fail("FACING_UNDEFINED", "Tools too close or facing roll undefined");}

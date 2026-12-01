@@ -735,6 +735,36 @@ TEST_F(FacingNominalTest, FacingNominalFollowsTheFacingPathWithTheBaseHeld)
   EXPECT_EQ(tasks, original);
 }
 
+TEST_F(FacingNominalTest, JointPhaseAndPrimaryPathUseTheControlledPoints)
+{
+  using Side = EndEffectorsFacingTask::Side;
+  Eigen::Isometry3d left = Eigen::Isometry3d::Identity(), right = Eigen::Isometry3d::Identity();
+  left.translation().x() = 0.01;
+  right.translation().x() = 0.03;
+  std::string reason;
+  ASSERT_TRUE(facing_task->offset(Side::Left).set(left));
+  ASSERT_TRUE(facing_task->offset(Side::Right).set(right));
+  ASSERT_TRUE(facing_task->offset(Side::Left).set_use(true, reason));
+  ASSERT_TRUE(facing_task->offset(Side::Right).set_use(true, reason));
+
+  const double shift = right.translation().x() - left.translation().x();
+  from.distance += shift;
+  to.distance += shift;
+  set_phases(true);
+  goal.facing_phases.min_distance += shift;
+  goal.facing_phases.max_distance += shift;
+  set_warm({0.0, 0.5, 1.0}, {0.0, 0.0, 0.03});
+  facing_task->set_enabled(false);  // Planning precedes activation.
+  const auto plan = optimize();
+  ASSERT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
+  ASSERT_FALSE(plan.knots.empty());
+  for (size_t k = 0; k < plan.knots.size() && plan.progress[k] < goal.facing_phases.stage; ++k) {
+    ASSERT_LT(k, plan.facing_path.points.size());
+    EXPECT_NEAR(plan.facing_path.points[k].distance, distance(plan.knots[k]) + shift, 1e-9);
+  }
+  EXPECT_NEAR(distance(plan.knots.back()) + shift, to.distance, 0.003);
+}
+
 TEST_F(FacingNominalTest, FacingNominalUsesTheLocalSeedByProgress)
 {
   set_warm({0.0, 0.15, 1.0}, {0.001, 0.0045, 0.03});

@@ -378,11 +378,9 @@ private:
     }
     if (selected_ < 0) {throw std::runtime_error("Selected tool task is unavailable: " + goal_.task_id);}
     if (facing_) {
-      const auto task = std::dynamic_pointer_cast<EndEffectorsFacingTask>(probe.tasks[static_cast<size_t>(selected_)]);
-      if (!task) {throw std::runtime_error("Facing planning needs an EndEffectorsFacingTask: " + goal_.task_id);}
-      left_frame_ = task->left_frame();
-      right_frame_ = task->right_frame();
-      min_distance_ = task->min_distance();
+      facing_task_ = std::dynamic_pointer_cast<EndEffectorsFacingTask>(probe.tasks[static_cast<size_t>(selected_)]);
+      if (!facing_task_) {throw std::runtime_error("Facing planning needs an EndEffectorsFacingTask: " + goal_.task_id);}
+      min_distance_ = facing_task_->min_distance();
     }
     if (nominal_ < 0) {throw std::runtime_error("No RobotNominalTask (robot_nominal) is configured");}
     const auto robot = std::dynamic_pointer_cast<RobotNominalTask>(probe.tasks[static_cast<size_t>(nominal_)]);
@@ -453,8 +451,8 @@ private:
       error = tip_error(path_.sample(time), frame.pose);
       return true;
     }
-    const auto left = probe.backend->get_frame_state(left_frame_);
-    const auto right = probe.backend->get_frame_state(right_frame_);
+    const auto left = facing_task_->side_state(*probe.backend, Side::Left);
+    const auto right = facing_task_->side_state(*probe.backend, Side::Right);
     const auto rows = facing::evaluate(left.pose, right.pose, left.jacobian, right.jacobian,
       left_goal_, right_goal_, facing_path_.sample(progress_at(time)), min_distance_);
     error = rows.error;
@@ -470,8 +468,8 @@ private:
   // Orientation limits use the final axes and roll throughout both phases.
   bool phase_rows(const V & x, double progress, StpikSnapshot & probe, std::vector<Row> & out) const
   {
-    const auto left = probe.backend->get_frame_state(left_frame_);
-    const auto right = probe.backend->get_frame_state(right_frame_);
+    const auto left = facing_task_->side_state(*probe.backend, Side::Left);
+    const auto right = facing_task_->side_state(*probe.backend, Side::Right);
     const auto rows = facing::evaluate(left.pose, right.pose, left.jacobian, right.jacobian,
       left_goal_, right_goal_, phase_goal_, min_distance_);
     if (!rows.valid || !rows.roll_valid) {return false;}
@@ -1265,8 +1263,8 @@ private:
         std::vector<facing::Knot> prefix;
         for (size_t k = 0; k < x.size() && joint_phase_at(plan.progress[k]); ++k) {
           sim.backend->update(state(x[k]));
-          const auto left = sim.backend->get_frame_state(left_frame_).pose;
-          const auto right = sim.backend->get_frame_state(right_frame_).pose;
+          const auto left = facing_task_->side_state(*sim.backend, Side::Left).pose;
+          const auto right = facing_task_->side_state(*sim.backend, Side::Right).pose;
           const auto rows = facing::evaluate(left, right, {}, {}, left_goal_, right_goal_, phase_goal_, min_distance_);
           facing::Reference reference;
           reference.left_axis = (left.rotation().transpose() * rows.direction).normalized();
@@ -1315,7 +1313,8 @@ private:
   facing::Path facing_path_;
   facing::Reference phase_goal_;
   facing::PureAxis left_goal_, right_goal_;
-  std::string left_frame_, right_frame_;
+  using Side = EndEffectorsFacingTask::Side;
+  std::shared_ptr<const EndEffectorsFacingTask> facing_task_;
   double min_distance_ = 0.02;
   double duration_ = 0.0;
   bool free_start_ = false;

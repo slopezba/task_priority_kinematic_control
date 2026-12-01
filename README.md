@@ -688,7 +688,31 @@ postura (`posture_action`, `initial_posture`, `nominal_trajectory`) usan el mism
 la tarea con el offset **congelado** tal como estaba al capturar la instantánea, porque simulan durante mucho más
 que `offset_timeout`.
 
-Límites actuales: no afecta a las tareas de límites ni de manipulabilidad, a las relativas entre brazos, a los
+La tarea bimanual `EndEffectorsFacingTask` tiene dos puntos controlados independientes de
+`left_pose` y `right_pose`. Bajo `tasks.<id>`, los parámetros `use_left_offset` y `use_right_offset`
+son booleanos y valen `false` por defecto. Ambos lados comparten `offset_timeout` (0.5 s por defecto,
+0 sin caducidad). Los tres parámetros se pueden cambiar en caliente.
+
+| Lado | Entrada bajo `task_priority/tasks/<id>/` | Frame del offset | Estado bajo el mismo prefijo |
+| --- | --- | --- | --- |
+| Izquierdo | `left_offset` | `left_frame` | `left_use_offset` |
+| Derecho | `right_offset` | `right_frame` | `right_use_offset` |
+
+Cada entrada recibe `geometry_msgs/msg/PoseStamped` con profundidad 1. Se acepta el frame indicado
+o vacío, con posición finita y cuaternión normalizable. Los estados son `std_msgs/msg/Bool`,
+fiables con durabilidad `transient_local`, y se publican inicialmente y al cambiar. Activar un lado
+en caliente requiere un offset reciente. Si se activa desde YAML, espera el primer dato.
+Mientras falte o caduque un offset en uso, toda la tarea queda inactiva. Al conmutar un lado,
+el siguiente cálculo válido recaptura los ejes de apuntamiento, el roll y la distancia medidos.
+La pose relativa publicada es `T_izquierda⁻¹ · T_derecha` entre los puntos controlados.
+La planificación nominal y la comprobación STPIK usan estos mismos puntos con los offsets congelados.
+
+Para insertar la punta de la brida (derecha) en la ranura (izquierda), ambas poses publicadas
+usan +Z en la dirección de inserción y X a través de la tira. Con ambos offsets activos, usar
+`left_pointing_axis: [0, 0, -1]` para que la ranura mire hacia la punta, y
+`right_pointing_axis: [0, 0, 1]` para que la punta apunte hacia la ranura.
+
+Los offsets no afectan a las tareas de límites, de manipulabilidad o de pose relativa entre brazos, a los
 backends `controller`/`task` del planificador (MoveIt) ni al coordinador `FollowCartesianTrajectory`, que siguen
 usando el frame del tool.
 

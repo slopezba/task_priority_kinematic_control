@@ -318,6 +318,12 @@ void TaskPriorityController::declare_task_parameters()
     auto_declare_if_missing(this, prefix + "enabled", true);
     auto_declare_if_missing(this, prefix + "auto_update_target_pose", true);
     auto_declare_if_missing(this, prefix + "use_offset", false);
+    if (get_node()->get_parameter(prefix + "plugin").as_string() ==
+      "task_priority_kinematic_control/EndEffectorsFacingTask")
+    {
+      auto_declare_if_missing(this, prefix + "use_left_offset", false);
+      auto_declare_if_missing(this, prefix + "use_right_offset", false);
+    }
     auto_declare_if_missing(this, prefix + "offset_timeout", 0.5);
     auto_declare_if_missing(this, prefix + "roll_pitch_control", false);
     auto_declare_if_missing(this, prefix + "allow_roll_pitch", false);
@@ -874,9 +880,10 @@ rcl_interfaces::msg::SetParametersResult TaskPriorityController::on_parameters_s
 
       std::string message;
       if (field == "auto_update_target_pose" || field == "feedforward_velocity_threshold" ||
-        field == "use_offset" || field == "offset_timeout")
+        field == "use_offset" || field == "use_left_offset" || field == "use_right_offset" ||
+        field == "offset_timeout")
       {
-        if (!task_manager_->set_task_pose_feedforward_option(task_id, field, parameter, message)) {
+        if (!task_manager_->set_task_tracking_option(task_id, field, parameter, message)) {
           result.successful = false;
           result.reason = message;
           return result;

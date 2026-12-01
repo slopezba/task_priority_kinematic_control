@@ -272,6 +272,12 @@ std::string StpikTaskAccess::key(const TaskBase & task, bool streamed)
   out << std::setprecision(17);
   append(out, task.id()); append(out, task.plugin_name()); append(out, task.priority());
   append(out, task.enabled()); append(out, task.group());
+  if (const auto * facing = dynamic_cast<const EndEffectorsFacingTask *>(&task);
+    facing && (task.enabled() || streamed))
+  {
+    append(out, facing->left_offset_.use());
+    append(out, facing->right_offset_.use());
+  }
   // Disabled tasks do not contribute to the hierarchy; enabling one changes this key.
   if (!task.enabled()) {return out.str();}
   const auto * frame = dynamic_cast<const FramePoseTask *>(&task);
@@ -580,6 +586,13 @@ bool StpikTaskAccess::compatible(const StpikSnapshot & snapshot, const WholeBody
   if (snapshot.configuration != configuration(model, solver, tasks, snapshot.streamed_pose)) {
     reason = "Effective task hierarchy, targets, gains, safety latches or solver changed"; return false;
   }
+  const auto same_offset = [&](const std::optional<Eigen::Isometry3d> & before,
+      const std::optional<Eigen::Isometry3d> & now) {
+      return before && now &&
+        (before->translation() - now->translation()).norm() <= options.snapshot_position_tolerance &&
+        Eigen::AngleAxisd(before->rotation() * now->rotation().transpose()).angle() <=
+        options.snapshot_orientation_tolerance;
+    };
   if (!snapshot.streamed_pose.empty()) {
     const auto offset = [&](const auto & list) -> std::optional<Eigen::Isometry3d> {
       for (const auto & t : list) {
@@ -591,10 +604,26 @@ bool StpikTaskAccess::compatible(const StpikSnapshot & snapshot, const WholeBody
       }
       return {};
     };
-    const auto before = offset(snapshot.tasks), now = offset(tasks);
-    if (!before || !now || (before->translation()-now->translation()).norm() > options.snapshot_position_tolerance ||
-      Eigen::AngleAxisd(before->rotation()*now->rotation().transpose()).angle() > options.snapshot_orientation_tolerance)
-    {reason = "Controlled-point offset stale or changed"; return false;}
+    if (!same_offset(offset(snapshot.tasks), offset(tasks))) {
+      reason = "Controlled-point offset stale or changed";
+      return false;
+    }
+  }
+  for (const auto & task : tasks) {
+    const auto * facing = dynamic_cast<const EndEffectorsFacingTask *>(task.get());
+    if (!facing || (!task->enabled() && task->id() != snapshot.streamed_pose)) {continue;}
+    using Side = EndEffectorsFacingTask::Side;
+    for (Side side : {Side::Left, Side::Right}) {
+      if (!facing->offset(side).use()) {continue;}
+      const auto saved = std::find_if(snapshot.tasks.begin(), snapshot.tasks.end(),
+        [&](const auto & t) {return t->id() == task->id();});
+      const auto * frozen = saved == snapshot.tasks.end() ? nullptr :
+        dynamic_cast<const EndEffectorsFacingTask *>(saved->get());
+      if (!frozen || !same_offset(frozen->offset(side).active(), facing->offset(side).active())) {
+        reason = task->id() + (side == Side::Left ? ": left" : ": right") + " offset stale or changed";
+        return false;
+      }
+    }
   }
   const auto nominal = find_robot_nominal_task(tasks);
   // A finite external input lifetime cannot be shifted by time spent checking.

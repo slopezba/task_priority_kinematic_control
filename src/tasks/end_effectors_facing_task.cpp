@@ -113,6 +113,11 @@ void EndEffectorsFacingTask::configure(
   configure_common(id, plugin_name, parameters, context);
   left_frame_ = get_string_param(parameters, "left_frame", context.model->left_tip_frame());
   right_frame_ = get_string_param(parameters, "right_frame", context.model->right_tip_frame());
+  const double timeout = get_double_param(parameters, "offset_timeout", 0.5);
+  left_offset_.configure(left_frame_, true, get_bool_param(parameters, "use_left_offset", false),
+    timeout, context.steady_now);
+  right_offset_.configure(right_frame_, true, get_bool_param(parameters, "use_right_offset", false),
+    timeout, context.steady_now);
   min_distance_ = get_double_param(parameters, "min_distance", 0.02);
 
   const auto gains = get_double_array_param(parameters, "gain", {0.5, 0.5, 0.5, 0.5, 0.5, 0.5});
@@ -165,12 +170,57 @@ void EndEffectorsFacingTask::configure(
   reference_cutoff_ = steady_now();
 }
 
+bool EndEffectorsFacingTask::set_offset_option(const std::string & field,
+  const rclcpp::Parameter & parameter, std::string & message)
+{
+  if ((field == "use_left_offset" || field == "use_right_offset") &&
+    parameter.get_type() == rclcpp::ParameterType::PARAMETER_BOOL)
+  {
+    return offset(field == "use_left_offset" ? Side::Left : Side::Right).set_use(
+      parameter.as_bool(), message);
+  }
+  if (field == "offset_timeout" && parameter.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE &&
+    left_offset_.set_timeout(parameter.as_double()))
+  {
+    right_offset_.set_timeout(parameter.as_double());
+    message = "Offset timeout changed";
+    return true;
+  }
+  message = "Expected a boolean side switch or a finite non-negative offset_timeout";
+  return false;
+}
+
+bool EndEffectorsFacingTask::side_state(const KinematicsBackend & backend, Side side,
+  FrameState & state, std::string & message) const
+{
+  state = backend.get_frame_state(side == Side::Left ? left_frame_ : right_frame_);
+  if (offset(side).apply(state, message)) {return true;}
+  message = (side == Side::Left ? "left: " : "right: ") + message;
+  return false;
+}
+
+FrameState EndEffectorsFacingTask::side_state(const KinematicsBackend & backend, Side side) const
+{
+  FrameState state;
+  std::string message;
+  if (!side_state(backend, side, state, message)) {throw std::runtime_error(message);}
+  return state;
+}
+
 EndEffectorsFacingTask::Measurement EndEffectorsFacingTask::measure(
   const KinematicsBackend & backend) const
 {
+  FrameState left, right;
+  std::string message;
+  if (!side_state(backend, Side::Left, left, message) ||
+    !side_state(backend, Side::Right, right, message)) {return {};}
+  return measure(left, right);
+}
+
+EndEffectorsFacingTask::Measurement EndEffectorsFacingTask::measure(
+  const FrameState & left, const FrameState & right) const
+{
   Measurement out;
-  const FrameState left = backend.get_frame_state(left_frame_);
-  const FrameState right = backend.get_frame_state(right_frame_);
   const Eigen::Vector3d delta = right.pose.translation() - left.pose.translation();
   out.distance = delta.norm();
   out.valid = out.distance >= min_distance_ && out.distance > 0.0;
@@ -198,11 +248,31 @@ TaskComputation EndEffectorsFacingTask::update(
     return computation;
   }
 
-  const FrameState left = backend.get_frame_state(left_frame_);
-  const FrameState right = backend.get_frame_state(right_frame_);
+  FrameState left, right;
+  if (!side_state(backend, Side::Left, left, computation.status_message) ||
+    !side_state(backend, Side::Right, right, computation.status_message))
+  {
+    computation.active = false;
+    return computation;
+  }
   computation.has_frame_pose = true;
   computation.frame_id = right_frame_;
   computation.frame_pose = left.pose.inverse() * right.pose;
+  const Eigen::Vector3d delta = right.pose.translation() - left.pose.translation();
+  const double r = delta.norm();
+  if (r >= min_distance_ && r > 0.0) {
+    const bool left_changed = left_offset_.take_capture_request();
+    const bool right_changed = right_offset_.take_capture_request();
+    if (left_changed || right_changed) {
+      // Capture even when awaiting the first command: a subsequent target must take effect.
+      const Eigen::Vector3d direction = delta / r;
+      left_reference_axis_ = (left.pose.rotation().transpose() * direction).normalized();
+      right_reference_axis_ = (right.pose.rotation().transpose() * -direction).normalized();
+      capture_roll_distance(measure(left, right));
+      feedforward_.setZero();
+      reference_cutoff_ = steady_now();
+    }
+  }
   if (awaiting_target_) {
     computation.active = false;
     computation.status_message = "waiting for first target";
@@ -216,8 +286,6 @@ TaskComputation EndEffectorsFacingTask::update(
     return computation;
   }
 
-  const Eigen::Vector3d delta = right.pose.translation() - left.pose.translation();
-  const double r = delta.norm();
   measured_distance_ = r;
   if (r < min_distance_ || r <= 0.0) {
     computation.active = false;
@@ -401,7 +469,12 @@ void EndEffectorsFacingTask::apply_facing_reference(
 void EndEffectorsFacingTask::capture_measured_target(const KinematicsBackend & backend)
 {
   restore_goal_reference();
-  const auto measured = measure(backend);
+  capture_roll_distance(measure(backend));
+  reference_cutoff_ = steady_now();
+}
+
+void EndEffectorsFacingTask::capture_roll_distance(const Measurement & measured)
+{
   if (measured.valid) {
     target_distance_ = measured.distance;
     capture_distance_pending_ = false;
@@ -414,7 +487,6 @@ void EndEffectorsFacingTask::capture_measured_target(const KinematicsBackend & b
   } else {
     capture_roll_pending_ = true;
   }
-  reference_cutoff_ = steady_now();
 }
 
 bool EndEffectorsFacingTask::set_gain(const std::vector<double> & gain, std::string & message)

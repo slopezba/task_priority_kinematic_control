@@ -36,19 +36,6 @@ Eigen::MatrixXd base_jacobian_for_model(const WholeBodyModel & model)
   return jacobian;
 }
 
-void apply_tool_offset(FrameState & frame, const Eigen::Isometry3d & offset)
-{
-  const Eigen::Vector3d p = frame.pose.rotation() * offset.translation();
-  Eigen::Matrix3d skew;
-  skew << 0.0, -p.z(), p.y(),
-    p.z(), 0.0, -p.x(),
-    -p.y(), p.x(), 0.0;
-  if (frame.jacobian.rows() >= 6) {
-    frame.jacobian.topRows(3) -= skew * frame.jacobian.bottomRows(3);
-  }
-  frame.pose = frame.pose * offset;
-}
-
 FrameState compute_tip_state(const KinematicsBackend & backend, const WholeBodyState & state,
   const std::string & frame, const TaskBase * task)
 {
@@ -61,21 +48,8 @@ FrameState compute_tip_state(const KinematicsBackend & backend, const WholeBodyS
 }  // namespace pose_math
 
 PoseTaskCommon::PoseTaskCommon(const PoseTaskCommon & other)
-: TaskBaseCommon(other)
+: TaskBaseCommon(other), controlled_offset_(other.controlled_offset_)
 {
-  {
-    std::scoped_lock offset_lock(other.offset_mutex_);
-    offset_supported_ = other.offset_supported_;
-    use_offset_ = other.use_offset_;
-    offset_ = other.offset_;
-    offset_frame_ = other.offset_frame_;
-    // Copies run offline (STPIK probes, with their own clock and for far longer than offset_timeout):
-    // the offset is frozen as it was at copy time, valid only if it was fresh then.
-    offset_valid_ = other.offset_fresh_locked();
-    offset_time_ = other.offset_time_;
-    offset_timeout_ = 0.0;
-    force_capture_target_ = other.force_capture_target_;
-  }
   std::scoped_lock lock(other.feedforward_mutex_);
   feedforward_ = other.feedforward_;
   feedforward_epoch_ = other.feedforward_epoch_;
@@ -110,102 +84,34 @@ void PoseTaskCommon::configure_offset(
 {
   const bool use = get_bool_param(parameters, "use_offset", false);
   const double timeout = get_double_param(parameters, "offset_timeout", 0.5);
-  if (!std::isfinite(timeout) || timeout < 0.0) {
-    throw std::invalid_argument("offset_timeout must be finite and non-negative");
-  }
-  if (use && !supported) {
-    throw std::invalid_argument("use_offset is not supported for the base frame");
-  }
-  std::scoped_lock lock(offset_mutex_);
-  offset_supported_ = supported;
-  offset_frame_ = frame_id;
-  offset_timeout_ = timeout;
-  offset_valid_ = false;
-  // Enabled from the YAML: the task waits (inactive) until an offset arrives; it never falls back to
-  // the plain frame.
-  use_offset_ = use;
-  force_capture_target_ = false;
+  controlled_offset_.configure(frame_id, supported, use, timeout, context_.steady_now);
 }
 
-bool PoseTaskCommon::offset_fresh_locked() const
-{
-  return offset_valid_ && (offset_timeout_ <= 0.0 ||
-    std::chrono::duration<double>(steady_now() - offset_time_).count() <= offset_timeout_);
-}
-
-bool PoseTaskCommon::use_offset() const
-{
-  std::scoped_lock lock(offset_mutex_);
-  return use_offset_;
-}
-
-bool PoseTaskCommon::offset_ready() const
-{
-  std::scoped_lock lock(offset_mutex_);
-  return offset_fresh_locked();
-}
-
-std::string PoseTaskCommon::offset_frame() const
-{
-  std::scoped_lock lock(offset_mutex_);
-  return offset_frame_;
-}
+bool PoseTaskCommon::use_offset() const {return controlled_offset_.use();}
+bool PoseTaskCommon::offset_ready() const {return controlled_offset_.ready();}
+std::string PoseTaskCommon::offset_frame() const {return controlled_offset_.frame();}
 
 bool PoseTaskCommon::set_offset(const Eigen::Isometry3d & offset)
 {
-  if (!offset.matrix().allFinite()) {return false;}
-  std::scoped_lock lock(offset_mutex_);
-  offset_ = offset;
-  offset_time_ = steady_now();
-  offset_valid_ = true;
-  return true;
+  return controlled_offset_.set(offset);
 }
 
 bool PoseTaskCommon::set_use_offset(bool use, std::string & message)
 {
-  {
-    std::scoped_lock lock(offset_mutex_);
-    if (!offset_supported_) {
-      message = "This task cannot control an offset point";
-      return false;
-    }
-    if (use == use_offset_) {
-      message = "Offset use unchanged";
-      return true;
-    }
-    if (use && !offset_fresh_locked()) {
-      message = "No fresh offset received; cannot enable use_offset";
-      return false;
-    }
-    use_offset_ = use;
-    force_capture_target_ = true;
-  }
-  clear_feedforward();
-  message = use ? "Controlling the offset point" : "Controlling the task frame";
-  return true;
+  bool changed = false;
+  const bool accepted = controlled_offset_.set_use(use, message, &changed);
+  if (changed) {clear_feedforward();}
+  return accepted;
 }
 
 std::optional<Eigen::Isometry3d> PoseTaskCommon::active_offset() const
 {
-  std::scoped_lock lock(offset_mutex_);
-  if (!use_offset_ || !offset_fresh_locked()) {return std::nullopt;}
-  return offset_;
+  return controlled_offset_.active();
 }
 
 bool PoseTaskCommon::apply_controlled_offset(FrameState & frame, std::string & message) const
 {
-  Eigen::Isometry3d offset;
-  {
-    std::scoped_lock lock(offset_mutex_);
-    if (!use_offset_) {return true;}
-    if (!offset_fresh_locked()) {
-      message = offset_valid_ ? "offset stale" : "waiting for offset";
-      return false;
-    }
-    offset = offset_;
-  }
-  pose_math::apply_tool_offset(frame, offset);
-  return true;
+  return controlled_offset_.apply(frame, message);
 }
 
 bool PoseTaskCommon::set_feedforward_option(
@@ -215,10 +121,7 @@ bool PoseTaskCommon::set_feedforward_option(
     return set_use_offset(parameter.as_bool(), message);
   }
   if (field == "offset_timeout" && parameter.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE) {
-    const double timeout = parameter.as_double();
-    if (std::isfinite(timeout) && timeout >= 0.0) {
-      std::scoped_lock lock(offset_mutex_);
-      offset_timeout_ = timeout;
+    if (controlled_offset_.set_timeout(parameter.as_double())) {
       message = "Offset timeout changed";
       return true;
     }
@@ -303,12 +206,7 @@ void PoseTaskCommon::update_pose_target(
   const PoseVelocity & activation)
 {
   computation.feedforward = pose_feedforward().cwiseProduct(activation);
-  bool force_capture = false;
-  {
-    std::scoped_lock lock(offset_mutex_);
-    force_capture = force_capture_target_;
-    force_capture_target_ = false;
-  }
+  const bool force_capture = controlled_offset_.take_capture_request();
   if ((auto_update_target_pose_ || force_capture) &&
     (initialize_target_ || force_capture ||
     computation.feedforward.norm() > feedforward_velocity_threshold_))

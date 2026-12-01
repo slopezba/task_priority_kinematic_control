@@ -170,6 +170,12 @@ void RuntimeNode::declare_parameters()
     declare_if_missing<bool>(*this, prefix + "enabled", true);
     declare_if_missing<bool>(*this, prefix + "auto_update_target_pose", true);
     declare_if_missing<bool>(*this, prefix + "use_offset", false);
+    if (this->get_parameter(prefix + "plugin").as_string() ==
+      "task_priority_kinematic_control/EndEffectorsFacingTask")
+    {
+      declare_if_missing<bool>(*this, prefix + "use_left_offset", false);
+      declare_if_missing<bool>(*this, prefix + "use_right_offset", false);
+    }
     declare_if_missing<double>(*this, prefix + "offset_timeout", 0.5);
     declare_if_missing<bool>(*this, prefix + "roll_pitch_control", false);
     declare_if_missing<bool>(*this, prefix + "allow_roll_pitch", false);
@@ -970,9 +976,10 @@ rcl_interfaces::msg::SetParametersResult RuntimeNode::on_parameters_set(
 
       std::string message;
       if (field == "auto_update_target_pose" || field == "feedforward_velocity_threshold" ||
-        field == "use_offset" || field == "offset_timeout")
+        field == "use_offset" || field == "use_left_offset" || field == "use_right_offset" ||
+        field == "offset_timeout")
       {
-        if (!task_manager_->set_task_pose_feedforward_option(task_id, field, parameter, message)) {
+        if (!task_manager_->set_task_tracking_option(task_id, field, parameter, message)) {
           result.successful = false;
           result.reason = message;
           return result;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "task_priority_kinematic_control/tasks/task_base.hpp"
+#include "task_priority_kinematic_control/tasks/controlled_offset.hpp"
 #include <cstdint>
 #include <mutex>
 #include <chrono>
@@ -19,9 +20,6 @@ Eigen::Vector3d quaternion_error(const Eigen::Quaterniond & target, const Eigen:
 Eigen::Isometry3d base_pose_from_state(const WholeBodyState & state);
 // 6 x total_dofs Jacobian selecting the active base DoFs.
 Eigen::MatrixXd base_jacobian_for_model(const WholeBodyModel & model);
-// Moves a frame state to the controlled point `frame * offset` (rigid offset in the frame's own
-// axes): pose becomes pose * offset, J_lin -= skew(R * t_offset) * J_ang and J_ang is unchanged.
-void apply_tool_offset(FrameState & frame, const Eigen::Isometry3d & offset);
 // Frame state of `frame` as `task` controls it: shifted to the offset point when `task` is a pose task
 // with an active (enabled and fresh) offset, the plain frame state otherwise. Used where a frame of a
 // planned/checked pose path must be compared with the task's own controlled point.
@@ -33,6 +31,7 @@ FrameState compute_tip_state(const KinematicsBackend & backend, const WholeBodyS
 class PoseTaskCommon : public TaskBaseCommon
 {
   friend class StpikTaskAccess;
+  friend class PoseTaskIO;
 public:
   PoseTaskCommon() = default;
   PoseTaskCommon(const PoseTaskCommon & other);
@@ -87,17 +86,6 @@ private:
   double feedforward_timeout_ = 0.0;
   std::chrono::steady_clock::time_point feedforward_time_;
 
-  bool offset_fresh_locked() const;
-  mutable std::mutex offset_mutex_;
-  bool offset_supported_ = false;
-  bool use_offset_ = false;
-  bool offset_valid_ = false;
-  Eigen::Isometry3d offset_ = Eigen::Isometry3d::Identity();
-  std::chrono::steady_clock::time_point offset_time_;
-  double offset_timeout_ = 0.5;
-  std::string offset_frame_;
-  // Set when the controlled point changes: the target is recaptured from the new point, even with
-  // auto_update_target_pose off, so the arm does not jump by the offset.
-  bool force_capture_target_ = false;
+  ControlledOffset controlled_offset_;
 };
 }  // namespace task_priority_kinematic_control

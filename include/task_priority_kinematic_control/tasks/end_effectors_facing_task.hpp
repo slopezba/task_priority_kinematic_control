@@ -3,6 +3,7 @@
 #include "sura_manipulation_actions/facing_geometry.hpp"
 #include "sura_manipulation_actions/msg/facing_reference.hpp"
 #include "task_priority_kinematic_control/msg/facing_target.hpp"
+#include "task_priority_kinematic_control/tasks/controlled_offset.hpp"
 #include "task_priority_kinematic_control/tasks/task_base.hpp"
 
 #include <chrono>
@@ -64,6 +65,16 @@ public:
   void reset() override;
   const std::string & left_frame() const {return left_frame_;}
   const std::string & right_frame() const {return right_frame_;}
+  enum class Side {Left, Right};
+  ControlledOffset & offset(Side side) {return side == Side::Left ? left_offset_ : right_offset_;}
+  const ControlledOffset & offset(Side side) const
+  {return side == Side::Left ? left_offset_ : right_offset_;}
+  bool set_offset_option(const std::string & field, const rclcpp::Parameter & parameter,
+    std::string & message);
+  // A requested but unavailable controlled point has no frame state.
+  bool side_state(const KinematicsBackend & backend, Side side, FrameState & state,
+    std::string & message) const;
+  FrameState side_state(const KinematicsBackend & backend, Side side) const;
   double min_distance() const {return min_distance_;}
   msg::TaskStatus build_status() const override;
   std::vector<double> current_target() const override;
@@ -72,7 +83,7 @@ public:
 
   struct Measurement
   {
-    bool valid = false;           // false when the EE are closer than min_distance
+    bool valid = false;           // false for an unavailable offset or distance below min_distance
     double distance = 0.0;
     bool roll_valid = false;      // false when a roll reference is (almost) parallel to d
     double roll = 0.0;
@@ -84,9 +95,12 @@ public:
     const Eigen::Vector3d & axis, int & index, double & sign, std::string & message);
 
 private:
+  Measurement measure(const FrameState & left, const FrameState & right) const;
+  void capture_roll_distance(const Measurement & measured);
   void restore_goal_reference();
   sura_manipulation_actions::facing::Reference reference() const;
 
+  ControlledOffset left_offset_, right_offset_;
   std::string left_frame_;
   std::string right_frame_;
   sura_manipulation_actions::facing::PureAxis left_goal_;

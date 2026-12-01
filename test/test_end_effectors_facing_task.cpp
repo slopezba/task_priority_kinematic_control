@@ -569,4 +569,150 @@ TEST(EndEffectorsFacingTask, PendingFeedforwardExpiresFromReceipt)
   EXPECT_NEAR(output.feedforward.norm(), 0.0, 1e-12);
 }
 
+TEST(EndEffectorsFacingTask, PerSideOffsetsShiftTheMeasuredPosesAndJacobian)
+{
+  using Side = EndEffectorsFacingTask::Side;
+  auto backend = facing_backend(0.35);
+  backend.left.linear() = rotation_from_vector({0.1, 0.3, -0.2});
+  Eigen::Isometry3d left = Eigen::Isometry3d::Identity(), right = Eigen::Isometry3d::Identity();
+  left.translation() = Eigen::Vector3d(0.04, -0.01, 0.08);
+  right.translation() = Eigen::Vector3d(-0.02, 0.05, 0.03);
+  left.linear() = rotation_from_vector({-0.2, 0.1, 0.5});
+  right.linear() = rotation_from_vector({0.4, -0.2, 0.1});
+
+  for (bool use_left : {false, true}) {
+    for (bool use_right : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "left=" << use_left << " right=" << use_right);
+      auto task = make_task();
+      std::string reason;
+      ASSERT_TRUE(task.offset(Side::Left).set(left));
+      ASSERT_TRUE(task.offset(Side::Right).set(right));
+      ASSERT_TRUE(task.offset(Side::Left).set_use(use_left, reason));
+      ASSERT_TRUE(task.offset(Side::Right).set_use(use_right, reason));
+      const auto expected_left = use_left ? backend.left * left : backend.left;
+      const auto expected_right = use_right ? backend.right * right : backend.right;
+      EXPECT_TRUE(task.side_state(backend, Side::Left).pose.isApprox(expected_left));
+      EXPECT_TRUE(task.side_state(backend, Side::Right).pose.isApprox(expected_right));
+      const auto measured = task.measure(backend);
+      ASSERT_TRUE(measured.valid);
+      EXPECT_NEAR(measured.distance, (expected_right.translation() - expected_left.translation()).norm(), 1e-12);
+      const auto out = task.update({}, backend);
+      ASSERT_TRUE(out.active);
+      EXPECT_TRUE(out.frame_pose.isApprox(expected_left.inverse() * expected_right));
+      for (Side side : {Side::Left, Side::Right}) {
+        const auto frame = task.side_state(backend, side);
+        constexpr double h = 1e-6;
+        for (int col = 0; col < 12; ++col) {
+          auto plus = backend, minus = backend;
+          const auto step = Eigen::VectorXd::Unit(12, col);
+          plus.apply(step, h);
+          minus.apply(step, -h);
+          const auto p = task.side_state(plus, side).pose;
+          const auto m = task.side_state(minus, side).pose;
+          const Eigen::Vector3d linear = (p.translation() - m.translation()) / (2 * h);
+          const Eigen::AngleAxisd rotation(p.rotation() * m.rotation().transpose());
+          const Eigen::Vector3d angular = rotation.axis() * (rotation.angle() / (2 * h));
+          EXPECT_LT((frame.jacobian.col(col).head<3>() - linear).norm(), 1e-8);
+          EXPECT_LT((frame.jacobian.col(col).tail<3>() - angular).norm(), 1e-8);
+        }
+      }
+      // Roll and distance rows are exact even away from pointing alignment.
+      expect_jacobian_matches(task, backend, {4, 5}, 1e-6);
+    }
+  }
+}
+
+TEST(EndEffectorsFacingTask, BothOffsetsMustBeFreshAndCopiesFreezeAtCapture)
+{
+  using namespace std::chrono_literals;
+  using Side = EndEffectorsFacingTask::Side;
+  auto now = ControlledOffset::Clock::time_point{} + 10s;
+  TaskContext context{model()};
+  context.steady_now = [&now]() {return now;};
+  auto params = parameters();
+  params.emplace("use_left_offset", rclcpp::Parameter("use_left_offset", true));
+  EndEffectorsFacingTask task;
+  task.configure("facing", "plugin", params, context);
+  auto backend = facing_backend(0.3);
+  send_target(task, 0, 0.3);
+  std::string reason;
+  EXPECT_FALSE(task.set_offset_option("use_right_offset", rclcpp::Parameter("use_right_offset", true), reason));
+  EXPECT_FALSE(task.offset(Side::Right).use());
+  EXPECT_FALSE(task.measure(backend).valid);
+  EXPECT_EQ(task.update({}, backend).status_message, "left: waiting for offset");
+  Eigen::Isometry3d point = Eigen::Isometry3d::Identity();
+  point.translation().z() = 0.02;
+  ASSERT_TRUE(task.offset(Side::Left).set(point));
+  ASSERT_TRUE(task.update({}, backend).active);
+  now += 300ms;
+  ASSERT_TRUE(task.offset(Side::Right).set(point));
+  ASSERT_TRUE(task.set_offset_option("use_right_offset", rclcpp::Parameter("use_right_offset", true), reason));
+  EndEffectorsFacingTask frozen(task);
+  now += 300ms;
+  EXPECT_FALSE(task.update({}, backend).active);
+  EXPECT_EQ(task.update({}, backend).status_message, "left: offset stale");
+  EndEffectorsFacingTask late(task);
+  ASSERT_TRUE(task.offset(Side::Left).set(point));
+  ASSERT_TRUE(task.update({}, backend).active);
+  now += 300ms;
+  EXPECT_EQ(task.update({}, backend).status_message, "right: offset stale");
+  now += 30s;
+  ASSERT_TRUE(frozen.update({}, backend).active);
+  EXPECT_NEAR(frozen.measure(backend).distance, 0.26, 1e-12);
+  EXPECT_FALSE(late.update({}, backend).active);
+  ASSERT_TRUE(task.set_offset_option("offset_timeout", rclcpp::Parameter("offset_timeout", 0.0), reason));
+  EXPECT_TRUE(task.update({}, backend).active);
+}
+
+TEST(EndEffectorsFacingTask, ToggleWhileWaitingStillHonorsTheFirstTarget)
+{
+  using Side = EndEffectorsFacingTask::Side;
+  EndEffectorsFacingTask task;
+  task.configure("facing", "plugin", parameters(), TaskContext{model()});
+  auto backend = facing_backend(0.3);
+  std::string reason;
+  Eigen::Isometry3d point = Eigen::Isometry3d::Identity();
+  point.translation().z() = 0.02;
+  ASSERT_TRUE(task.offset(Side::Left).set(point));
+  ASSERT_TRUE(task.offset(Side::Left).set_use(true, reason));
+  EXPECT_FALSE(task.update({}, backend).active);
+  EXPECT_NEAR(task.current_target().back(), 0.28, 1e-12);
+  send_target(task, 0.0, 0.25);
+  const auto tracking = task.update({}, backend);
+  ASSERT_TRUE(tracking.active);
+  EXPECT_NEAR(tracking.error(5), -0.03, 1e-12);
+}
+
+TEST(EndEffectorsFacingTask, TogglingEitherSideCapturesAllRowsAndClearsStreamedRates)
+{
+  using Side = EndEffectorsFacingTask::Side;
+  auto task = make_task();
+  auto backend = facing_backend(0.3);
+  std::string reason;
+  Eigen::Isometry3d point = Eigen::Isometry3d::Identity();
+  point.linear() = rotation_from_vector({0.2, -0.4, 0.3});
+  point.translation() = Eigen::Vector3d(0.04, -0.03, 0.02);
+  for (Side side : {Side::Left, Side::Right}) {
+    ASSERT_TRUE(task.offset(side).set(point));
+    for (bool use : {true, false}) {
+      auto ref = reference_msg(0.12);
+      ref.distance_rate = 0.1;
+      ASSERT_TRUE(task.set_facing_reference(ref, reason));
+      ASSERT_TRUE(task.offset(side).set_use(use, reason));
+      const auto hold = task.update({}, backend);
+      ASSERT_TRUE(hold.active);
+      EXPECT_LT(hold.desired_velocity.norm(), 1e-12);
+      EXPECT_LT(task.update({}, backend).error.norm(), 1e-12);
+      if (use) {
+        auto shifted = point;
+        shifted.translation().x() += 0.03;
+        ASSERT_TRUE(task.offset(side).set(shifted));
+        EXPECT_GT(task.update({}, backend).error.norm(), 0.01);
+        task.capture_measured_target(backend);
+        EXPECT_NEAR(task.current_target().back(), task.measure(backend).distance, 1e-12);
+      }
+    }
+  }
+}
+
 }  // namespace task_priority_kinematic_control
