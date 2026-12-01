@@ -823,8 +823,17 @@ rcl_interfaces::msg::SetParametersResult TaskPriorityController::on_parameters_s
   }
 
   // ROS holds its parameter mutex while invoking this callback. Never wait
-  // for the control loop (or another task owner) with that mutex held.
+  // indefinitely for the control loop (or another task owner) with that mutex held.
+  // The control loop holds task_mutex_ for a whole cycle, so a single try_lock almost never wins when the
+  // cycle uses most of its period. Retry for a bounded time instead of blocking: the loop never touches
+  // ROS parameters while holding task_mutex_, so this cannot deadlock with the parameter mutex.
   std::unique_lock<std::mutex> lock(task_mutex_, std::try_to_lock);
+  for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    !lock.owns_lock() && std::chrono::steady_clock::now() < deadline;)
+  {
+    std::this_thread::yield();
+    lock.try_lock();
+  }
   if (!lock.owns_lock()) {
     result.successful = false;
     result.reason = "Task priority is busy; retry the parameter update";

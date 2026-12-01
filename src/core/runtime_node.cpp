@@ -922,7 +922,16 @@ rcl_interfaces::msg::SetParametersResult RuntimeNode::on_parameters_set(
   rcl_interfaces::msg::SetParametersResult result;
   result.successful = true;
   result.reason = "accepted";
+  // The control loop holds task_mutex_ for a whole cycle, so a single try_lock almost never wins when the
+  // cycle uses most of its period. Retry for a bounded time instead of blocking: the loop never touches
+  // ROS parameters while holding task_mutex_, so this cannot deadlock with the parameter mutex.
   std::unique_lock<std::mutex> task_lock(task_mutex_, std::try_to_lock);
+  for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    !task_lock.owns_lock() && std::chrono::steady_clock::now() < deadline;)
+  {
+    std::this_thread::yield();
+    task_lock.try_lock();
+  }
   if (!task_lock.owns_lock()) {
     result.successful = false;
     result.reason = "A controller update is in progress; retry the parameter change";
