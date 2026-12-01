@@ -338,6 +338,27 @@ TEST_F(FacingStpikTest, ReadinessChecksEnabledTasksFramesAndPriorities)
   EXPECT_FALSE(StpikCheckIO::facing_ready(tasks, request, message));
 }
 
+TEST_F(FacingStpikTest, ReadinessChecksBothOffsetFlags)
+{
+  using Side = EndEffectorsFacingTask::Side;
+  sura_manipulation_actions::srv::CheckFacingExecution::Request request;
+  request.facing_task = "facing"; request.nominal_task = "robot_nominal";
+  request.left_frame = "left"; request.right_frame = "right";
+  request.min_distance = 0.02;
+  std::string message;
+  ASSERT_TRUE(facing->offset(Side::Left).set(Eigen::Isometry3d::Identity()));
+  ASSERT_TRUE(facing->offset(Side::Left).set_use(true, message)) << message;
+  EXPECT_FALSE(StpikCheckIO::facing_ready(tasks, request, message));
+  EXPECT_NE(message.find("use_left_offset"), std::string::npos);
+  request.use_left_offset = true;
+  request.use_right_offset = true;
+  EXPECT_FALSE(StpikCheckIO::facing_ready(tasks, request, message));
+  EXPECT_NE(message.find("use_right_offset"), std::string::npos);
+  ASSERT_TRUE(facing->offset(Side::Right).set(Eigen::Isometry3d::Identity()));
+  ASSERT_TRUE(facing->offset(Side::Right).set_use(true, message)) << message;
+  EXPECT_TRUE(StpikCheckIO::facing_ready(tasks, request, message)) << message;
+}
+
 TEST_F(StpikTest, LocalFrozenNominalIsRetained)
 {
   auto request = local_goal(false);

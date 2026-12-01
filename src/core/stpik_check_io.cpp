@@ -30,6 +30,13 @@ bool StpikCheckIO::facing_ready(
   if (facing->left_frame() != request.left_frame || facing->right_frame() != request.right_frame) {
     message = "Facing task frames must be the planner left/right tool frames"; return false;
   }
+  using Side = EndEffectorsFacingTask::Side;
+  if (facing->offset(Side::Left).use() != request.use_left_offset) {
+    message = "Facing task use_left_offset differs from the planned value"; return false;
+  }
+  if (facing->offset(Side::Right).use() != request.use_right_offset) {
+    message = "Facing task use_right_offset differs from the planned value"; return false;
+  }
   if (facing->min_distance() > request.min_distance + 1e-9) {
     message = "Facing task min_distance exceeds the planner minimum distance"; return false;
   }
