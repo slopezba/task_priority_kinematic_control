@@ -15,7 +15,8 @@ struct PostureOptions
   double position_tolerance = 0.01, orientation_tolerance = 0.035, joint_tolerance = 0.035;
   double stabilize = 1, self_collision = 1, active_penalty = 100;
   double obstacle_activation_distance = 0.02;
-  // Nominal planning overrides this with posture.nominal.equality_tolerance.
+  // Verification only: posture search checks equality tasks with this; the optimizer keeps them exact.
+  // Set from posture.equality_tolerance; nominal planning overrides it with posture.nominal.equality_tolerance.
   double equality_tolerance = 1e-3;
 };
 struct PosturePlan

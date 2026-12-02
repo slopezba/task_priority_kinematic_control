@@ -22,6 +22,8 @@ task_priority_runtime:
     # Offline STPIK gate for Cartesian Pose execution; runtime task gains stay unchanged.
     # Nominal equality margin per row: 2 cm for positions, 0.02 rad for angles.
     posture.nominal.equality_tolerance: 0.02
+    # initial posture check only, per equality row: m / rad
+    posture.equality_tolerance: 0.02
     stpik.dt: 0.01
     # Cartesian path/goal tolerances come exclusively from the action goal.
     stpik.stall_window: 1.0

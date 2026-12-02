@@ -19,6 +19,7 @@ PostureAction::PostureAction(
       {"tilt_weight", 1}, {"joint_weight", 1}, {"clearance_weight", 1}, {"joint_buffer", 0.20},
       {"collision_buffer", 0.06}, {"position_tolerance", 0.01},
       {"orientation_tolerance", 0.035}, {"joint_tolerance", 0.035},
+      {"equality_tolerance", 0.02},
       {"stabilize_weight", 1}, {"self_collision_weight", 1}, {"activation_penalty", 100},
       {"obstacle_activation_distance", 0.02}})
   {
@@ -78,6 +79,7 @@ PostureOptions PostureAction::settings() const
     value("position_tolerance"), value("orientation_tolerance"), value("joint_tolerance"),
     value("stabilize_weight", true), value("self_collision_weight", true),
     value("activation_penalty"), value("obstacle_activation_distance")};
+  options.equality_tolerance = value("equality_tolerance");
   if (options.active_penalty <= 1 || options.obstacle_activation_distance >= options.collision_buffer) {
     throw std::runtime_error(
       "posture.activation_penalty must exceed 1 and obstacle_activation_distance must be below collision_buffer");
