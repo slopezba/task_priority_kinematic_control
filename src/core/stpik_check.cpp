@@ -149,21 +149,26 @@ StpikAction::Result run_facing(
       primary = std::dynamic_pointer_cast<EndEffectorsFacingTask>(snapshot.tasks[i]); primary_index = i;
     }
   }
-  if (!primary || !primary->enabled())
-  {return fail("FACING_TASK_UNAVAILABLE", "Selected task must be an enabled EndEffectorsFacingTask");}
   const auto secondary = find_robot_nominal_task(snapshot.tasks);
-  if (!secondary || !secondary->enabled() || secondary->priority() <= primary->priority())
-  {return fail("NOMINAL_TASK_UNAVAILABLE", "An enabled RobotNominalTask below the facing task is required");}
   auto simulated_time = std::make_shared<std::chrono::steady_clock::time_point>(snapshot.captured);
   // Both references expire on the simulated monotonic time.
   TaskContext context{snapshot.model, snapshot.backend, {}, [simulated_time]() {return *simulated_time;}};
   for (auto & task : snapshot.tasks) {StpikTaskAccess::bind(*task, context);}
+  if (goal.simulate_tasks_enabled) {
+    if (primary && !primary->enabled()) {primary->set_enabled(true);}
+    if (secondary && !secondary->enabled()) {secondary->set_enabled(true);}
+  }
+  if (!primary || !primary->enabled())
+  {return fail("FACING_TASK_UNAVAILABLE", "Selected task must be an enabled EndEffectorsFacingTask");}
+  if (!secondary || !secondary->enabled() || secondary->priority() <= primary->priority())
+  {return fail("NOMINAL_TASK_UNAVAILABLE", "An enabled RobotNominalTask below the facing task is required");}
   std::vector<TaskComputation> computations(snapshot.tasks.size());
   for (size_t i = 0; i < snapshot.tasks.size(); ++i) {snapshot.tasks[i]->prepare_computation(computations[i]);}
   const auto wall_start = std::chrono::steady_clock::now();
   const int64_t initial_ns = state.ros_time_valid ? state.ros_time_ns : 1000000000LL;
   const double duration = times.back();
   const double end = duration + goal.goal_time_tolerance;
+  const auto ramp = facing::rampFromMessage(goal.facing_path);
   double time = 0.0;
   while (true) {
     out.time_from_start = time;
@@ -212,7 +217,6 @@ StpikAction::Result run_facing(
     if (validate_tasks) {validate_tasks(computations);}
     if (observe) {observe(state, time);}
     if (!tracking.allFinite()) {return fail("NONFINITE_TRACKING", "Invalid facing tracking error");}
-    const auto ramp = facing::rampFromMessage(goal.facing_path);
     const double distance = path.sample(s).distance;
     const Vector6 path_band = ramp.apply(path_tolerance, distance, s, 5);
     if (time == 0.0 && !within(tracking, path_band, options.numerical_tolerance)) {

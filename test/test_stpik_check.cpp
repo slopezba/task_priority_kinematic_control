@@ -200,7 +200,7 @@ protected:
       TaskContext{model, backend});
     tasks = {facing, nominal};
   }
-  StpikAction::Goal facing_goal()
+  StpikAction::Goal facing_goal(int duration = 2)
   {
     StpikAction::Goal out;
     out.trajectory.header.frame_id = "world";
@@ -220,7 +220,7 @@ protected:
       out.facing_path.points.push_back(point);
       trajectory_msgs::msg::JointTrajectoryPoint joint;
       joint.positions = {-0.03 * i, 0.0};
-      joint.time_from_start.sec = 2 * i;
+      joint.time_from_start.sec = duration * i;
       out.nominal_joints.points.push_back(joint);
       // A base pose far from the measured one: the mask must keep it from moving the base.
       sura_manipulation_actions::BaseCoordinates base = sura_manipulation_actions::BaseCoordinates::Zero();
@@ -265,6 +265,42 @@ TEST_F(FacingStpikTest, ValidatesTheDistanceBetweenTheControlledPoints)
   ASSERT_EQ(run(raw).code, "INITIAL_STATE_MISMATCH");
   const auto result = run(shifted);
   EXPECT_EQ(result.outcome, result.SUCCESS) << result.code << " " << result.message;
+}
+
+TEST_F(FacingStpikTest, CanEnableFacingAndNominalInTheSimulation)
+{
+  facing->set_enabled(false);
+  nominal->set_enabled(false);
+  auto request = facing_goal();
+  EXPECT_EQ(run(request).code, "FACING_TASK_UNAVAILABLE");
+  request.simulate_tasks_enabled = true;
+  const auto result = run(request);
+  EXPECT_EQ(result.outcome, result.SUCCESS) << result.code << " " << result.message;
+  EXPECT_FALSE(facing->enabled());
+  EXPECT_FALSE(nominal->enabled());
+}
+
+TEST_F(FacingStpikTest, KeepsTheCapturedOffsetAfterItsLiveTimeout)
+{
+  using Side = EndEffectorsFacingTask::Side;
+  auto elapsed = std::make_shared<double>(0.0);
+  const auto start = ControlledOffset::Clock::now();
+  auto & offset = facing->offset(Side::Left);
+  offset.configure("left", true, true, 0.5, [start, elapsed]() {
+    return start + std::chrono::duration_cast<ControlledOffset::Clock::duration>(
+      std::chrono::duration<double>(*elapsed));
+  });
+  Eigen::Isometry3d tip = Eigen::Isometry3d::Identity();
+  tip.translation().x() = 0.02;
+  ASSERT_TRUE(offset.set(tip));
+  auto request = facing_goal(120);
+  for (auto & sample : request.facing_path.points) {sample.distance -= 0.02;}
+  options.dt = 0.1;
+  const auto result = StpikCheck::run(snapshot(), request, options, {},
+    [elapsed](double time, double) {*elapsed = time;});
+  EXPECT_EQ(result.outcome, result.SUCCESS) << result.code << " " << result.message;
+  EXPECT_GE(result.time_from_start, 120.0);
+  EXPECT_FALSE(offset.ready());
 }
 
 TEST_F(FacingStpikTest, SnapshotChecksEachUsedOffsetAgainstTranslationRotationAndAge)
