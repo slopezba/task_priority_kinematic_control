@@ -331,6 +331,55 @@ TEST_F(SplitFacingStpikTest, SimulatesTheSplitHierarchyUsingShiftedTrackingAndPh
   for (const auto & task : tasks) {EXPECT_FALSE(task->enabled());}
 }
 
+TEST_F(SplitFacingStpikTest, SimulatesGeometricTimingWithRobotNominalDisabled)
+{
+  auto request = split_goal();
+  request.nominal_joints = trajectory_msgs::msg::JointTrajectory();
+  request.nominal_base = trajectory_msgs::msg::MultiDOFJointTrajectory();
+  request.nominal_progress.clear();
+  request.nominal_activation.clear();
+  auto & phase = request.facing_timing.emplace_back();
+  phase.end_progress = 1.0;
+  phase.duration = 2.0;
+  phase.acceleration_time = 0.5;
+  nominal->set_enabled(false);
+  max_distance->set_enabled(false);
+  request.simulate_tasks_enabled = true;
+  // The maximum-distance guard is detected by its plugin and mode. The roll
+  // task here exercises an explicitly named guard.
+  request.facing_guard_tasks = {roll->id()};
+  roll->update(state, *backend);  // Resolve its pending offset capture before taking the snapshot.
+  auto simulation = snapshot();
+  const auto simulated_guard = simulation.tasks.at(1);
+  const auto simulated_roll = simulation.tasks.at(3);
+  const auto guard_target = simulated_guard->current_target();
+  const auto roll_target = simulated_roll->current_target();
+  const auto checked = StpikCheck::run(std::move(simulation), request, options);
+  ASSERT_EQ(checked.outcome, checked.SUCCESS) << checked.code << " " << checked.message;
+  EXPECT_TRUE(simulated_guard->enabled());
+  EXPECT_EQ(simulated_guard->current_target(), guard_target);
+  EXPECT_EQ(simulated_roll->current_target(), roll_target);
+  EXPECT_FALSE(max_distance->enabled());
+  EXPECT_GE(checked.time_from_start, phase.duration);
+  ASSERT_EQ(checked.joint_positions.size(), 2U);
+  EXPECT_NEAR(checked.joint_positions[0], -0.03, 0.002);
+  EXPECT_FALSE(nominal->has_live_reference());
+
+  sura_manipulation_actions::srv::CheckFacingExecution::Request ready;
+  ready.facing_task = pointing->id();
+  ready.left_frame = "left";
+  ready.right_frame = "right";
+  ready.use_right_offset = true;
+  ready.min_distance = 0.02;
+  std::string message;
+  EXPECT_TRUE(StpikCheckIO::facing_ready(tasks, ready, message)) << message;
+
+  state.joint_positions(0) = -0.06;
+  const auto limited = run(request);
+  EXPECT_EQ(limited.code, "FACING_DISTANCE_LIMIT");
+  EXPECT_EQ(limited.task_id, max_distance->id());
+}
+
 TEST_F(SplitFacingStpikTest, UsesTheRollBandOnlyWhileAligned)
 {
   auto request = split_goal();

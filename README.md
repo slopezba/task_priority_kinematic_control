@@ -506,19 +506,35 @@ antigüedad. Los markers caducan tras `max(2, 3/publish_marker_rate)` segundos
 como respaldo ante una interrupción del publicador (2 s a 2 Hz). La
 visualización no habilita la tarea ni cambia las restricciones o prioridades.
 
-La jerarquía de la configuración dual es: `joint_limits` (0),
-`self_collision_avoidance` (1), `stabilize_limits` (2), `stabilize` (3),
-`right_pose` (4), `left_pose` (5), `base_pose` (6), `left_joint_trajectory` (7),
-`right_joint_trajectory` (8), `bimanual_joint_trajectory` (9),
-`left_arm_nominal` (10), `right_arm_nominal` (11), `EndEffectors_Relative_pose`
-(12), `ee_plan_relative_pose` (13), `base_yaw` (14), `EndEffectors_Facing` (23),
-manipulabilidad (24, 25) y `robot_nominal` (26), secundaria del backend de facing.
+En las configuraciones duales Alpha y Bravo, `Facing_max_distance` (3)
+limita la separación euclídea antes de las tareas de seguimiento. Activa a
+0.45 m, regula a 0.43 m y fija el límite duro en 0.50 m. `Facing_pointing`
+(24) alinea los dos ejes de apuntado. `Facing_roll` (25) aplica una banda
+de roll cuando ambos ejes están alineados. `Facing_distance` (26) regula
+la distancia firmada. Les siguen las tareas de manipulabilidad (27, 28)
+y `robot_nominal` (29).
+
+Los dos YAML genéricos usan prioridad 12 para `Facing_max_distance`,
+después de los límites articulares que ya ocupan la prioridad 3. En esos
+perfiles, `left_arm_nominal` y `right_arm_nominal` deben ceder los grados de
+libertad de los brazos durante el seguimiento de facing.
+
+El backend bimanual `facing` genera un camino geométrico con fases
+temporizadas de orientación y distancia. Puede comprobarlo con STPIK antes
+de publicar la misma referencia en las tres tareas de seguimiento. STPIK
+recibe el perfil de tiempo y comprueba la jerarquía completa, incluido el
+límite de `Facing_max_distance`. Los límites de separación euclídea en
+modo `set_based` conservan sus valores y quedan fuera del flujo de
+referencias. `robot_nominal` recibe referencias del planificador cuando el
+plan incluye una nominal articular, como en la optimización de postura
+inicial. La optimización de toda la trayectoria requiere el plugin
+combinado `EndEffectorsFacingTask`.
 
 `RobotNominalReference.activation` (opcional, 6 filas de base más las
 articulaciones) anula filas mientras la referencia está viva; con la base anulada
 las tareas de mantenimiento de la base no se reapuntan.
 
-`EndEffectorsFacingTask` acepta además `sura_manipulation_actions/msg/FacingReference`
+Los plugins de facing aceptan `sura_manipulation_actions/msg/FacingReference`
 en `<prefijo de tareas>/<id>/facing_reference`: ejes de referencia unitarios, roll,
 distancia y sus derivadas como feedforward, que caduca tras `feedforward_timeout`
 (0.5 s). Al configurarse, reiniciarse o habilitarse, la tarea no manda velocidades hasta recibir su primer `facing_target` o `facing_reference` (estado `waiting for first target`). `facing_target` sigue funcionando y devuelve la referencia a los ejes puros.
@@ -720,7 +736,7 @@ postura (`posture_action`, `initial_posture`, `nominal_trajectory`) usan el mism
 la tarea con el offset **congelado** tal como estaba al capturar la instantánea, porque simulan durante mucho más
 que `offset_timeout`.
 
-La tarea bimanual `EndEffectorsFacingTask` tiene dos puntos controlados independientes de
+Cada tarea bimanual de facing tiene dos puntos controlados independientes de
 `left_pose` y `right_pose`. Bajo `tasks.<id>`, los parámetros `use_left_offset` y `use_right_offset`
 son booleanos y valen `false` por defecto. Ambos lados comparten `offset_timeout` (0.5 s por defecto,
 0 sin caducidad). Los tres parámetros se pueden cambiar en caliente.

@@ -11,9 +11,10 @@ bool StpikCheckIO::same_request(const StpikAction::Goal & a, const StpikAction::
     a.nominal_joints == b.nominal_joints && a.nominal_base == b.nominal_base && a.task_id == b.task_id && a.tip_frame == b.tip_frame &&
     a.tolerance_orientation == b.tolerance_orientation && a.path_tolerance == b.path_tolerance &&
     a.goal_tolerance == b.goal_tolerance && a.goal_time_tolerance == b.goal_time_tolerance &&
-    a.facing_path == b.facing_path && a.nominal_progress == b.nominal_progress &&
+    a.facing_path == b.facing_path && a.facing_timing == b.facing_timing &&
+    a.nominal_progress == b.nominal_progress &&
     a.nominal_activation == b.nominal_activation && a.simulate_tasks_enabled == b.simulate_tasks_enabled &&
-    a.facing_tasks == b.facing_tasks;
+    a.facing_tasks == b.facing_tasks && a.facing_guard_tasks == b.facing_guard_tasks;
 }
 
 bool StpikCheckIO::facing_ready(
@@ -41,13 +42,15 @@ bool StpikCheckIO::facing_ready(
   if (facing->min_distance() > request.min_distance + 1e-9) {
     message = "Facing task min_distance exceeds the planner minimum distance"; return false;
   }
-  const auto nominal = std::dynamic_pointer_cast<RobotNominalTask>(find(request.nominal_task));
-  if (!nominal || !nominal->enabled()) {
-    message = "Enable the RobotNominalTask '" + request.nominal_task + "'"; return false;
-  }
-  if (StpikTaskAccess::facing_equality(*facing) && nominal->priority() <= facing->priority()) {
-    message = "'" + request.nominal_task + "' must have lower priority than '" + request.facing_task + "'";
-    return false;
+  if (!request.nominal_task.empty()) {
+    const auto nominal = std::dynamic_pointer_cast<RobotNominalTask>(find(request.nominal_task));
+    if (!nominal || !nominal->enabled()) {
+      message = "Enable the RobotNominalTask '" + request.nominal_task + "'"; return false;
+    }
+    if (StpikTaskAccess::facing_equality(*facing) && nominal->priority() <= facing->priority()) {
+      message = "'" + request.nominal_task + "' must have lower priority than '" + request.facing_task + "'";
+      return false;
+    }
   }
   for (const auto & id : request.disabled_tasks) {
     const auto task = find(id);
@@ -112,7 +115,10 @@ void StpikCheckIO::complete(StpikAction::Result result)
     feedback->time_from_start = response->time_from_start;
     double duration = request_.samples.empty() ?
       request_.trajectory.duration : request_.samples.back().time_from_start;
-    if (!request_.facing_path.points.empty() && !request_.nominal_joints.points.empty()) {
+    if (!request_.facing_timing.empty()) {
+      duration = 0.0;
+      for (const auto & phase : request_.facing_timing) {duration += phase.duration;}
+    } else if (!request_.facing_path.points.empty() && !request_.nominal_joints.points.empty()) {
       const auto & last = request_.nominal_joints.points.back().time_from_start;
       duration = last.sec + 1e-9 * last.nanosec;
     }
