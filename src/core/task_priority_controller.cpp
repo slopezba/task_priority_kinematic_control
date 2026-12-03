@@ -942,8 +942,19 @@ void TaskPriorityController::configure_external_interfaces()
   controller_output_pub_ = get_node()->create_publisher<msg::ControllerOutput>(
     "task_priority/output", rclcpp::SystemDefaultsQoS());
 
+  // Services default to the root namespace (CIRTESUB). Set services_namespace when several
+  // robots share a ROS domain, e.g. /girona500/bravo/controller/task_priority.
+  if (!get_node()->has_parameter("services_namespace")) {
+    get_node()->declare_parameter<std::string>("services_namespace", "");
+  }
+  std::string services_ns = get_node()->get_parameter("services_namespace").as_string();
+  while (!services_ns.empty() && services_ns.back() == '/') {services_ns.pop_back();}
+  const auto service_name = [&services_ns](const std::string & name) {
+      return services_ns + "/" + name;
+    };
+
   list_tasks_srv_ = get_node()->create_service<srv::ListTasks>(
-    "/list_tasks",
+    service_name("list_tasks"),
     [this](
       const std::shared_ptr<srv::ListTasks::Request>,
       std::shared_ptr<srv::ListTasks::Response> response)
@@ -957,7 +968,7 @@ void TaskPriorityController::configure_external_interfaces()
     });
 
   set_task_enabled_srv_ = get_node()->create_service<srv::SetTaskEnabled>(
-    "/set_task_enabled",
+    service_name("set_task_enabled"),
     [this](
       const std::shared_ptr<srv::SetTaskEnabled::Request> request,
       std::shared_ptr<srv::SetTaskEnabled::Response> response)
@@ -967,7 +978,7 @@ void TaskPriorityController::configure_external_interfaces()
     });
 
   set_task_joint_activation_srv_ = get_node()->create_service<srv::SetTaskJointActivation>(
-    "/set_task_joint_activation",
+    service_name("set_task_joint_activation"),
     [this](
       const std::shared_ptr<srv::SetTaskJointActivation::Request> request,
       std::shared_ptr<srv::SetTaskJointActivation::Response> response)
@@ -980,7 +991,7 @@ void TaskPriorityController::configure_external_interfaces()
     });
 
   set_task_disabled_srv_ = get_node()->create_service<srv::SetTaskDisabled>(
-    "/set_task_disabled",
+    service_name("set_task_disabled"),
     [this](
       const std::shared_ptr<srv::SetTaskDisabled::Request> request,
       std::shared_ptr<srv::SetTaskDisabled::Response> response)
@@ -990,7 +1001,7 @@ void TaskPriorityController::configure_external_interfaces()
     });
 
   set_solver_config_srv_ = get_node()->create_service<srv::SetSolverConfig>(
-    "/set_solver_config",
+    service_name("set_solver_config"),
     [this](
       const std::shared_ptr<srv::SetSolverConfig::Request> request,
       std::shared_ptr<srv::SetSolverConfig::Response> response)
@@ -1005,7 +1016,7 @@ void TaskPriorityController::configure_external_interfaces()
     });
 
   set_task_gains_srv_ = get_node()->create_service<srv::SetTaskGains>(
-    "/set_task_gains",
+    service_name("set_task_gains"),
     [this](
       const std::shared_ptr<srv::SetTaskGains::Request> request,
       std::shared_ptr<srv::SetTaskGains::Response> response)
@@ -1024,7 +1035,7 @@ void TaskPriorityController::configure_external_interfaces()
     });
 
   reorder_tasks_srv_ = get_node()->create_service<srv::ReorderTasks>(
-    "/reorder_tasks",
+    service_name("reorder_tasks"),
     [this](
       const std::shared_ptr<srv::ReorderTasks::Request> request,
       std::shared_ptr<srv::ReorderTasks::Response> response)
@@ -1034,7 +1045,7 @@ void TaskPriorityController::configure_external_interfaces()
     });
 
   stop_srv_ = get_node()->create_service<std_srvs::srv::Trigger>(
-    "/stop_task_priority",
+    service_name("stop_task_priority"),
     [this](
       const std::shared_ptr<std_srvs::srv::Trigger::Request>,
       std::shared_ptr<std_srvs::srv::Trigger::Response> response)
