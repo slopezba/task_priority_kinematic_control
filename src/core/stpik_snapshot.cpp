@@ -10,6 +10,7 @@
 #include "task_priority_kinematic_control/tasks/end_effector_orientation_task.hpp"
 #include "task_priority_kinematic_control/tasks/end_effectors_relative_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "task_priority_kinematic_control/tasks/joint_nominal_task.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 #include "task_priority_kinematic_control/tasks/base_yaw_task.hpp"
@@ -107,6 +108,15 @@ std::shared_ptr<TaskBase> StpikTaskAccess::copy(const TaskBase & task, std::stri
     const auto & source = static_cast<const EndEffectorsFacingTask &>(task);
     auto out = std::make_shared<EndEffectorsFacingTask>(source);
     return out;
+  }
+  if (typeid(task) == typeid(FacingPointingTask)) {
+    return std::make_shared<FacingPointingTask>(static_cast<const FacingPointingTask &>(task));
+  }
+  if (typeid(task) == typeid(FacingRollTask)) {
+    return std::make_shared<FacingRollTask>(static_cast<const FacingRollTask &>(task));
+  }
+  if (typeid(task) == typeid(FacingDistanceTask)) {
+    return std::make_shared<FacingDistanceTask>(static_cast<const FacingDistanceTask &>(task));
   }
   if (typeid(task) == typeid(JointNominalTask)) {
     const auto & source = static_cast<const JointNominalTask &>(task);
@@ -272,7 +282,7 @@ std::string StpikTaskAccess::key(const TaskBase & task, bool streamed)
   out << std::setprecision(17);
   append(out, task.id()); append(out, task.plugin_name()); append(out, task.priority());
   append(out, task.enabled()); append(out, task.group());
-  if (const auto * facing = dynamic_cast<const EndEffectorsFacingTask *>(&task);
+  if (const auto * facing = dynamic_cast<const FacingTaskCommon *>(&task);
     facing && (task.enabled() || streamed))
   {
     append(out, facing->left_offset_.use());
@@ -390,23 +400,8 @@ std::string StpikTaskAccess::key(const TaskBase & task, bool streamed)
     append(out, source.target_relative_pose_);
     append(out, source.has_target_relative_pose_);
   }
-  if (typeid(task) == typeid(EndEffectorsFacingTask)) {
-    const auto & source = static_cast<const EndEffectorsFacingTask &>(task);
-    append(out, source.left_frame_);
-    append(out, source.right_frame_);
-    append(out, source.left_goal_.vector().transpose());
-    append(out, source.right_goal_.vector().transpose());
-    append(out, source.left_reference_axis_.transpose());
-    append(out, source.right_reference_axis_.transpose());
-    append(out, source.feedforward_timeout_);
-    append(out, source.target_roll_);
-    append(out, source.target_distance_);
-    append(out, source.capture_roll_pending_);
-    append(out, source.capture_distance_pending_);
-    append(out, source.awaiting_target_);
-    append(out, source.min_distance_);
-    append(out, source.gains_.transpose());
-    append(out, source.activation_.transpose());
+  if (const auto * facing = dynamic_cast<const FacingTaskCommon *>(&task)) {
+    facing->append_state(out);
   }
   if (typeid(task) == typeid(JointNominalTask)) {
     const auto & source = static_cast<const JointNominalTask &>(task);
@@ -610,15 +605,15 @@ bool StpikTaskAccess::compatible(const StpikSnapshot & snapshot, const WholeBody
     }
   }
   for (const auto & task : tasks) {
-    const auto * facing = dynamic_cast<const EndEffectorsFacingTask *>(task.get());
+    const auto * facing = dynamic_cast<const FacingTaskCommon *>(task.get());
     if (!facing || (!task->enabled() && task->id() != snapshot.streamed_pose)) {continue;}
-    using Side = EndEffectorsFacingTask::Side;
+    using Side = FacingTaskCommon::Side;
     for (Side side : {Side::Left, Side::Right}) {
       if (!facing->offset(side).use()) {continue;}
       const auto saved = std::find_if(snapshot.tasks.begin(), snapshot.tasks.end(),
         [&](const auto & t) {return t->id() == task->id();});
       const auto * frozen = saved == snapshot.tasks.end() ? nullptr :
-        dynamic_cast<const EndEffectorsFacingTask *>(saved->get());
+        dynamic_cast<const FacingTaskCommon *>(saved->get());
       if (!frozen || !same_offset(frozen->offset(side).active(), facing->offset(side).active())) {
         reason = task->id() + (side == Side::Left ? ": left" : ": right") + " offset stale or changed";
         return false;
@@ -941,6 +936,18 @@ bool StpikTaskAccess::safety(const TaskBase & task, const WholeBodyState & state
     if (metric.min_clearance < collision->safe_distance_ - tolerance) {
       return reject("COLLISION_CLEARANCE", metric.closest_pair);
     }
+  }
+  if (const auto * distance = dynamic_cast<const FacingDistanceTask *>(&task);
+    distance && distance->mode() == FacingMode::SetBased &&
+    distance->band().beyond_limit(distance->measured_distance_ - tolerance))
+  {
+    result.code = "FACING_DISTANCE_LIMIT";
+    result.constraint = task.id();
+    std::ostringstream detail;
+    detail << "Facing distance " << distance->measured_distance_ << " m beyond the limit "
+           << distance->band().limit() << " m";
+    result.message = detail.str();
+    return false;
   }
   result.task_id.clear();
   return true;

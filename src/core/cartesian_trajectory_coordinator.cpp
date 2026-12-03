@@ -4,7 +4,7 @@
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 #include "task_priority_kinematic_control/tasks/end_effectors_relative_pose_task.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 #include "task_priority_kinematic_control/tasks/end_effector_plan_relative_pose_task.hpp"
 
 #include <algorithm>
@@ -532,7 +532,7 @@ bool CartesianTrajectoryCoordinator::release(const WholeBodyState & state,
       } catch (const std::exception &) {task->reset();}
     } else if (auto relative = std::dynamic_pointer_cast<EndEffectorsRelativePoseTask>(task)) {
       try {relative->capture_measured_relative_pose(backend);} catch (const std::exception &) {task->reset();}
-    } else if (auto facing = std::dynamic_pointer_cast<EndEffectorsFacingTask>(task)) {
+    } else if (auto facing = std::dynamic_pointer_cast<FacingTaskCommon>(task)) {
       try {facing->capture_measured_target(backend);} catch (const std::exception &) {task->reset();}
     } else if (auto planned = std::dynamic_pointer_cast<EndEffectorPlanRelativePoseTask>(task)) {
       try {planned->capture_measured_relative_pose(backend);} catch (const std::exception &) {task->reset();}

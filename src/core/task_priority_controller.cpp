@@ -11,7 +11,7 @@
 #include <thread>
 
 #include "pluginlib/class_list_macros.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 
 namespace task_priority_kinematic_control
@@ -318,9 +318,7 @@ void TaskPriorityController::declare_task_parameters()
     auto_declare_if_missing(this, prefix + "enabled", true);
     auto_declare_if_missing(this, prefix + "auto_update_target_pose", true);
     auto_declare_if_missing(this, prefix + "use_offset", false);
-    if (get_node()->get_parameter(prefix + "plugin").as_string() ==
-      "task_priority_kinematic_control/EndEffectorsFacingTask")
-    {
+    if (is_facing_plugin(get_node()->get_parameter(prefix + "plugin").as_string())) {
       auto_declare_if_missing(this, prefix + "use_left_offset", false);
       auto_declare_if_missing(this, prefix + "use_right_offset", false);
     }
@@ -1109,7 +1107,7 @@ void TaskPriorityController::configure_external_interfaces()
           "task_priority/tasks/" + task_id + "/joint_target",
           rclcpp::SystemDefaultsQoS(),
           joint_target_callback);
-      } else if (std::dynamic_pointer_cast<EndEffectorsFacingTask>(task)) {
+      } else if (std::dynamic_pointer_cast<FacingTaskCommon>(task)) {
         task_facing_target_subs_[task_id] = get_node()->create_subscription<msg::FacingTarget>(
           "task_priority/tasks/" + task_id + "/facing_target",
           rclcpp::SystemDefaultsQoS(),

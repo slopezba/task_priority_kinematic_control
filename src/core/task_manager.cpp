@@ -1,7 +1,7 @@
 #include "task_priority_kinematic_control/core/task_manager.hpp"
 
 #include "task_priority_kinematic_control/tasks/pose_task_common.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 
 #include <algorithm>
 #include <rclcpp/logging.hpp>
@@ -121,7 +121,7 @@ bool TaskManager::set_task_tracking_option(const std::string & task_id,
     if (auto pose = std::dynamic_pointer_cast<PoseTaskCommon>(task)) {
       return pose->set_feedforward_option(field, parameter, message);
     }
-    if (auto facing = std::dynamic_pointer_cast<EndEffectorsFacingTask>(task)) {
+    if (auto facing = std::dynamic_pointer_cast<FacingTaskCommon>(task)) {
       return facing->set_offset_option(field, parameter, message);
     }
     message = "Task does not accept tracking options";
@@ -190,9 +190,9 @@ bool TaskManager::set_task_facing_reference(
   if (!allow_mutation(task_id, message)) {return false;}
   for (auto & task : tasks_) {
     if (task->id() == task_id) {
-      auto facing = std::dynamic_pointer_cast<EndEffectorsFacingTask>(task);
+      auto facing = std::dynamic_pointer_cast<FacingTaskCommon>(task);
       if (!facing) {
-        message = "Task is not an EndEffectorsFacingTask";
+        message = "Task is not a facing task";
         return false;
       }
       return facing->set_facing_reference(reference, message);
@@ -210,9 +210,9 @@ bool TaskManager::set_task_facing_target(
   if (!allow_mutation(task_id, message)) {return false;}
   for (auto & task : tasks_) {
     if (task->id() == task_id) {
-      auto facing = std::dynamic_pointer_cast<EndEffectorsFacingTask>(task);
+      auto facing = std::dynamic_pointer_cast<FacingTaskCommon>(task);
       if (!facing) {
-        message = "Task is not an EndEffectorsFacingTask";
+        message = "Task is not a facing task";
         return false;
       }
       return facing->set_facing_target(target, message);

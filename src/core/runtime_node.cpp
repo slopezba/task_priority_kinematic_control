@@ -1,5 +1,5 @@
 #include "task_priority_kinematic_control/core/runtime_node.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <algorithm>
@@ -171,9 +171,7 @@ void RuntimeNode::declare_parameters()
     declare_if_missing<bool>(*this, prefix + "enabled", true);
     declare_if_missing<bool>(*this, prefix + "auto_update_target_pose", true);
     declare_if_missing<bool>(*this, prefix + "use_offset", false);
-    if (this->get_parameter(prefix + "plugin").as_string() ==
-      "task_priority_kinematic_control/EndEffectorsFacingTask")
-    {
+    if (is_facing_plugin(this->get_parameter(prefix + "plugin").as_string())) {
       declare_if_missing<bool>(*this, prefix + "use_left_offset", false);
       declare_if_missing<bool>(*this, prefix + "use_right_offset", false);
     }
@@ -471,7 +469,7 @@ void RuntimeNode::configure_subscribers()
                 message.c_str());
             }
           });
-      } else if (std::dynamic_pointer_cast<EndEffectorsFacingTask>(task)) {
+      } else if (std::dynamic_pointer_cast<FacingTaskCommon>(task)) {
         const auto task_id = task->id();
         task_facing_target_subs_[task_id] = this->create_subscription<msg::FacingTarget>(
           "task_priority/tasks/" + task_id + "/facing_target",

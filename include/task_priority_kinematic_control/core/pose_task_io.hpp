@@ -1,7 +1,7 @@
 #pragma once
 
 #include "task_priority_kinematic_control/tasks/pose_task_common.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "std_msgs/msg/bool.hpp"
 #include "tf2_ros/buffer.h"
@@ -48,8 +48,8 @@ public:
     listener_ = std::make_unique<tf2_ros::TransformListener>(*buffer_);
     for (const auto & task : tasks) {
       const std::string prefix = "task_priority/tasks/" + task->id() + "/";
-      if (auto facing = std::dynamic_pointer_cast<EndEffectorsFacingTask>(task)) {
-        using Side = EndEffectorsFacingTask::Side;
+      if (auto facing = std::dynamic_pointer_cast<FacingTaskCommon>(task)) {
+        using Side = FacingTaskCommon::Side;
         add_offset(node, task, facing->offset(Side::Left), prefix + "left_");
         add_offset(node, task, facing->offset(Side::Right), prefix + "right_");
       }

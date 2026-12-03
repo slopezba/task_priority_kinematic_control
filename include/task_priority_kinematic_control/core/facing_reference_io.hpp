@@ -2,7 +2,7 @@
 
 #include "task_priority_kinematic_control/core/snapshot_buffer.hpp"
 #include "task_priority_kinematic_control/core/task_manager.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 
 #include <rclcpp/rclcpp.hpp>
 
@@ -23,7 +23,7 @@ public:
   using Clock = std::chrono::steady_clock;
   struct Sample
   {
-    EndEffectorsFacingTask::ReferenceCommand command;
+    FacingTaskCommon::ReferenceCommand command;
     Clock::time_point received;
   };
 
@@ -31,7 +31,9 @@ public:
   bool receive(const Message & message, Clock::time_point received, std::string & reason)
   {
     auto & sample = buffer_.writable();
-    if (!EndEffectorsFacingTask::validate_facing_reference(message, sample.command, reason)) {
+    if (!FacingTaskCommon::validate_facing_reference(
+      message, sample.command, reason, positive_distance_))
+    {
       return false;
     }
     if (received.time_since_epoch().count() > active_since_.load(std::memory_order_acquire)) {
@@ -40,6 +42,9 @@ public:
     }
     return true;
   }
+
+  // Distances <= 0 are rejected unless the task measures a signed distance.
+  void set_positive_distance(bool positive) {positive_distance_ = positive;}
 
   // Only the host consumes or changes activation, under its task mutex.
   void set_active(bool active, Clock::time_point now = Clock::now())
@@ -66,6 +71,7 @@ private:
   static_assert(std::atomic<Clock::rep>::is_always_lock_free, "Facing reference cutoff must be lock-free");
   std::atomic<Clock::rep> active_since_{Clock::duration::max().count()};
   SnapshotBuffer<Sample> buffer_;
+  bool positive_distance_ = true;
 };
 
 class FacingReferenceIO
@@ -81,9 +87,10 @@ public:
     rclcpp::SubscriptionOptions options;
     options.callback_group = callback_group_;
     for (const auto & task : tasks) {
-      const auto facing = std::dynamic_pointer_cast<EndEffectorsFacingTask>(task);
+      const auto facing = std::dynamic_pointer_cast<FacingTaskCommon>(task);
       if (!facing) {continue;}
       auto receiver = std::make_shared<Receiver>(task->id(), node->get_logger(), node->get_clock());
+      receiver->mailbox.set_positive_distance(facing->requires_positive_distance());
       auto subscription = node->template create_subscription<FacingReferenceMailbox::Message>(
         "task_priority/tasks/" + receiver->task_id + "/facing_reference", rclcpp::QoS(1).reliable(),
         [receiver](FacingReferenceMailbox::Message::ConstSharedPtr message) {
@@ -150,7 +157,7 @@ private:
 
   struct Subscription
   {
-    std::weak_ptr<EndEffectorsFacingTask> task;
+    std::weak_ptr<FacingTaskCommon> task;
     std::shared_ptr<Receiver> receiver;
     rclcpp::Subscription<FacingReferenceMailbox::Message>::SharedPtr subscription;
   };

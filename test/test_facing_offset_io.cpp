@@ -1,4 +1,5 @@
 #include "task_priority_kinematic_control/core/pose_task_io.hpp"
+#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
 
 #include <gtest/gtest.h>
 

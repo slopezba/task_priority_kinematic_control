@@ -42,6 +42,24 @@
     <description>Make both end-effectors face each other: pointing axes along the line, relative roll and distance.</description>
   </class>
   <class
+    name="task_priority_kinematic_control/FacingPointingTask"
+    type="task_priority_kinematic_control::FacingPointingTask"
+    base_class_type="task_priority_kinematic_control::TaskBase">
+    <description>Facing: both pointing axes along the line between the end-effectors (equality or set-based).</description>
+  </class>
+  <class
+    name="task_priority_kinematic_control/FacingRollTask"
+    type="task_priority_kinematic_control::FacingRollTask"
+    base_class_type="task_priority_kinematic_control::TaskBase">
+    <description>Facing: relative roll around the line, only while the axes are aligned (equality or set-based band).</description>
+  </class>
+  <class
+    name="task_priority_kinematic_control/FacingDistanceTask"
+    type="task_priority_kinematic_control::FacingDistanceTask"
+    base_class_type="task_priority_kinematic_control::TaskBase">
+    <description>Facing: signed or euclidean distance between the end-effectors (equality, or set-based maximum).</description>
+  </class>
+  <class
     name="task_priority_kinematic_control/EndEffectorPlanRelativePoseTask"
     type="task_priority_kinematic_control::EndEffectorPlanRelativePoseTask"
     base_class_type="task_priority_kinematic_control::TaskBase">

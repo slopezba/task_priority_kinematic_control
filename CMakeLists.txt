@@ -86,7 +86,9 @@ add_library(${core_target} SHARED
   src/tasks/end_effector_orientation_task.cpp
   src/tasks/end_effector_pose_task.cpp
   src/tasks/end_effectors_relative_pose_task.cpp
+  src/tasks/facing_task_common.cpp
   src/tasks/end_effectors_facing_task.cpp
+  src/tasks/facing_tasks.cpp
   src/tasks/end_effector_plan_relative_pose_task.cpp
   src/tasks/frame_pose_task.cpp
   src/tasks/frame_pose_limits_task.cpp
@@ -335,6 +337,12 @@ if(BUILD_TESTING)
   if(TARGET test_end_effectors_facing_task)
     target_link_libraries(test_end_effectors_facing_task ${core_target})
     ament_target_dependencies(test_end_effectors_facing_task rclcpp tf2_ros std_msgs)
+  endif()
+
+  ament_add_gtest(test_facing_tasks test/test_facing_tasks.cpp)
+  if(TARGET test_facing_tasks)
+    target_link_libraries(test_facing_tasks ${core_target})
+    ament_target_dependencies(test_facing_tasks rclcpp)
   endif()
 
   ament_add_gtest(test_end_effector_plan_relative_pose_task test/test_end_effector_plan_relative_pose_task.cpp)
