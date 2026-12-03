@@ -1,10 +1,64 @@
 #include "task_priority_kinematic_control/core/hierarchy_solver.hpp"
+#include "task_priority_kinematic_control/kinematics/kdl_kinematics_backend.hpp"
+#include "task_priority_kinematic_control/tasks/end_effector_position_task.hpp"
+#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/frame_position_norm_limits_task.hpp"
 
 #include <gtest/gtest.h>
 
 using task_priority_kinematic_control::HierarchySolver;
 using task_priority_kinematic_control::SolverMethod;
 using task_priority_kinematic_control::TaskComputation;
+
+TEST(HierarchySolver, ConfiguresAndSolvesWithOneArm)
+{
+  using namespace task_priority_kinematic_control;
+  const std::string urdf = R"(
+    <robot name="single_arm">
+      <link name="base"/>
+      <link name="tool"/>
+      <joint name="slide" type="prismatic">
+        <parent link="base"/>
+        <child link="tool"/>
+        <axis xyz="1 0 0"/>
+        <limit lower="-1" upper="1" effort="10" velocity="1"/>
+      </joint>
+    </robot>)";
+  for (const std::string right_tip : {"", "tool", "absent_right_tool"}) {
+    SCOPED_TRACE(right_tip);
+    auto model = std::make_shared<WholeBodyModel>();
+    model->configure("world", "base", "tool", right_tip, {"slide"}, {}, {2});
+    auto backend = std::make_shared<KDLKinematicsBackend>();
+    ASSERT_NO_THROW(backend->configure(*model, urdf, rclcpp::get_logger("single_arm_test")));
+    WholeBodyState state;
+    state.navigation_valid = state.joints_valid = true;
+    state.joint_positions = state.joint_velocities = Eigen::VectorXd::Zero(1);
+    backend->update(state);
+
+    EndEffectorPositionTask position;
+    const TaskContext context{model, backend};
+    position.configure("position", "EndEffectorPositionTask", {
+      {"frame_id", rclcpp::Parameter("frame_id", "")},
+      {"auto_update_target_pose", rclcpp::Parameter("auto_update_target_pose", false)},
+      {"default_goal", rclcpp::Parameter("default_goal", std::vector<double>{0.25, 0.0, 0.0})}
+    }, context);
+    HierarchySolver solver;
+    solver.configure(model->total_dofs());
+    solver.set_method(SolverMethod::kPinv);
+    const auto command = solver.solve({position.update(state, *backend)});
+    ASSERT_EQ(command.generalized_velocity.size(), 2);
+    EXPECT_NEAR(command.generalized_velocity(0), 0.0, 1e-9);
+    EXPECT_NEAR(command.generalized_velocity(1), 0.25, 1e-9);
+
+    EndEffectorsFacingTask facing;
+    EXPECT_THROW(facing.configure("facing", "EndEffectorsFacingTask", {}, context),
+      UnavailableTaskResource);
+    FramePositionNormLimitsTask limit;
+    EXPECT_THROW(limit.configure("right_limit", "FramePositionNormLimitsTask", {
+      {"frame_id", rclcpp::Parameter("frame_id", "absent_right_tool")}
+    }, context), UnavailableTaskResource);
+  }
+}
 
 TEST(HierarchySolver, SolvesSingleTask)
 {

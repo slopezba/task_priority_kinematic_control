@@ -3,6 +3,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -147,6 +148,30 @@ geometry_msgs::msg::Quaternion quaternion_from_rpy(
   return quaternion;
 }
 
+constexpr size_t kPoseOffsetSize = 6;
+
+geometry_msgs::msg::Pose mesh_pose_from_offset(
+  const std::vector<double> & offsets, size_t index)
+{
+  const auto i = index * kPoseOffsetSize;
+  geometry_msgs::msg::Pose pose;
+  pose.position.x = offsets[i];
+  pose.position.y = offsets[i + 1];
+  pose.position.z = offsets[i + 2];
+  pose.orientation = quaternion_from_rpy(offsets[i + 3], offsets[i + 4], offsets[i + 5]);
+  return pose;
+}
+
+void validate_mesh_offsets(
+  const std::string & parameter, const std::vector<double> & offsets, size_t count)
+{
+  if (offsets.size() != count * kPoseOffsetSize ||
+    !std::all_of(offsets.begin(), offsets.end(), [](double value) {return std::isfinite(value);}))
+  {
+    throw std::invalid_argument(parameter + " must contain six finite xyz/rpy values per mesh");
+  }
+}
+
 InteractiveMarkerControl visual_control(std::vector<Marker> markers)
 {
   InteractiveMarkerControl control;
@@ -223,6 +248,7 @@ public:
     end_effector_visual_scale_ = declare_parameter<double>("end_effector_visual_scale", 1.0);
     fallback_sphere_scale_ = declare_parameter<double>("fallback_sphere_scale", 0.18);
     frame_visual_scale_ = declare_parameter<double>("frame_visual_scale", 0.12);
+    configure_meshes();
 
     configure_tasks();
     RCLCPP_INFO(
@@ -232,6 +258,44 @@ public:
   }
 
 private:
+  void configure_meshes()
+  {
+    base_mesh_resource_ = declare_parameter<std::string>(
+      "base_mesh_resource", "package://cirtesub_description/meshes/cirtesubdae.dae");
+    const auto base_offset = declare_parameter<std::vector<double>>(
+      "base_mesh_offset", {0.0, 0.0, 0.0, 0.0, -1.57, 0.0});
+    validate_mesh_offsets("base_mesh_offset", base_offset, 1);
+    base_mesh_pose_ = mesh_pose_from_offset(base_offset, 0);
+
+    const std::vector<std::string> alpha_resources{
+      "package://alpha_description/meshes/end_effectors/RS1-124.stl",
+      "package://alpha_description/meshes/end_effectors/RS1-130.stl",
+      "package://alpha_description/meshes/end_effectors/RS1-139.stl"};
+    gripper_mesh_resources_ = declare_parameter<std::vector<std::string>>(
+      "gripper_mesh_resources", alpha_resources);
+    // Humble cannot infer the type of [] in a raw ROS parameter file.
+    if (gripper_mesh_resources_ == std::vector<std::string>{""}) {
+      gripper_mesh_resources_.clear();
+    }
+    std::vector<double> default_offsets;
+    if (gripper_mesh_resources_ == alpha_resources) {
+      default_offsets = {
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0155, 0.0069, 0.0, 0.0, 0.0,
+        0.0, -0.0155, 0.0069, 0.0, 0.0, 0.0};
+    }
+    const auto offsets = declare_parameter<std::vector<double>>(
+      "gripper_mesh_offsets", default_offsets);
+    if (!offsets.empty()) {
+      validate_mesh_offsets("gripper_mesh_offsets", offsets, gripper_mesh_resources_.size());
+    }
+    for (size_t i = 0; i < gripper_mesh_resources_.size(); ++i) {
+      geometry_msgs::msg::Pose pose;
+      pose.orientation.w = 1.0;
+      gripper_mesh_poses_.push_back(offsets.empty() ? pose : mesh_pose_from_offset(offsets, i));
+    }
+  }
+
   struct TaskMarker
   {
     std::string task_id;
@@ -462,15 +526,13 @@ private:
 
   void add_base_visual(InteractiveMarker & marker) const
   {
+    if (base_mesh_resource_.empty()) {
+      add_frame_visual(marker);
+      return;
+    }
     const Color body_color{1.0F, 0.72F, 0.22F, 0.45F};
-    geometry_msgs::msg::Pose mesh_pose;
-    mesh_pose.orientation = quaternion_from_rpy(0.0, -1.57, 0.0);
     marker.controls.push_back(visual_control({
-      mesh_marker(
-        "package://cirtesub_description/meshes/cirtesubdae.dae",
-        body_color,
-        base_visual_scale_,
-        mesh_pose)}));
+      mesh_marker(base_mesh_resource_, body_color, base_visual_scale_, base_mesh_pose_)}));
   }
 
   // Axes of the controlled point (x red, y green, z blue) instead of the gripper meshes.
@@ -498,31 +560,17 @@ private:
 
   void add_gripper_visual(InteractiveMarker & marker, const Color & color) const
   {
-    geometry_msgs::msg::Pose left_finger_pose;
-    left_finger_pose.orientation.w = 1.0;
-    left_finger_pose.position.y = 0.0155;
-    left_finger_pose.position.z = 0.0069;
-
-    geometry_msgs::msg::Pose right_finger_pose;
-    right_finger_pose.orientation.w = 1.0;
-    right_finger_pose.position.y = -0.0155;
-    right_finger_pose.position.z = 0.0069;
-
-    marker.controls.push_back(visual_control({
-      mesh_marker(
-        "package://alpha_description/meshes/end_effectors/RS1-124.stl",
-        color,
-        end_effector_visual_scale_),
-      mesh_marker(
-        "package://alpha_description/meshes/end_effectors/RS1-130.stl",
-        color,
-        end_effector_visual_scale_,
-        left_finger_pose),
-      mesh_marker(
-        "package://alpha_description/meshes/end_effectors/RS1-139.stl",
-        color,
-        end_effector_visual_scale_,
-        right_finger_pose)}));
+    if (gripper_mesh_resources_.empty()) {
+      add_frame_visual(marker);
+      return;
+    }
+    std::vector<Marker> meshes;
+    meshes.reserve(gripper_mesh_resources_.size());
+    for (size_t i = 0; i < gripper_mesh_resources_.size(); ++i) {
+      meshes.push_back(mesh_marker(
+        gripper_mesh_resources_[i], color, end_effector_visual_scale_, gripper_mesh_poses_[i]));
+    }
+    marker.controls.push_back(visual_control(std::move(meshes)));
   }
 
   double scale_for_task(const std::string & task_id) const
@@ -547,6 +595,10 @@ private:
   std::string base_task_id_;
   std::string left_task_id_;
   std::string right_task_id_;
+  std::string base_mesh_resource_;
+  geometry_msgs::msg::Pose base_mesh_pose_;
+  std::vector<std::string> gripper_mesh_resources_;
+  std::vector<geometry_msgs::msg::Pose> gripper_mesh_poses_;
   double marker_scale_{0.45};
   double base_marker_scale_{0.9};
   double end_effector_marker_scale_{0.35};

@@ -1,10 +1,8 @@
 # task_priority_kinematic_control
 
-Paquete ROS 2 para control cinemático de cuerpo completo con jerarquía de tareas. Está pensado para CIRTESUB con dos manipuladores Alpha y calcula velocidades para:
-
-- la base del vehículo;
-- el brazo Alpha izquierdo;
-- el brazo Alpha derecho.
+ROS 2 package for whole-body kinematic control with a task hierarchy. It computes
+velocity commands for the base and one or two manipulator arms. The default
+profiles use CIRTESUB with dual Alpha manipulators.
 
 La idea central es resolver varias tareas cinemáticas ordenadas por prioridad. Las tareas de prioridad alta se intentan cumplir primero y las de prioridad baja se proyectan en el espacio nulo de las anteriores para no interferir, siempre que sea posible.
 
@@ -16,6 +14,40 @@ La idea central es resolver varias tareas cinemáticas ordenadas por prioridad. 
 - Plugins de tareas: pose, posición, orientación, límites articulares, postura nominal y yaw de base.
 - Mensajes y servicios para inspección y gestión en runtime.
 - Configuraciones de ejemplo para nodo normal y para `ros2_control`.
+
+## Configuring another robot
+
+Supply the robot's URDF, `base_frame`, tool frames and ordered arm joint names.
+For Girona500/Bravo, use `girona500/base_link` and the corresponding
+`girona500/bravo_left/tool` and `girona500/bravo_right/tool` frames with six joints
+per arm. Set the navigation and command topics and the task-specific frames,
+joint limits and collision geometry for the robot. If using the optional external
+bimanual planner, set its `external_planner.action_name` in the task configuration.
+`dof_weights` and `velocity_limits` follow the active base axes, then left joints,
+then right joints. Capsule colors still use the legacy Alpha frame names to
+distinguish arms. Other frame names use the neutral color.
+The optional nominal and initial-posture planners require all six base DOFs
+in `[0, 1, 2, 3, 4, 5]` order.
+
+For a single arm, configure its joints and tool in `left_arm_joints` and
+`left_tip_frame`. Use an empty `right_arm_joints` array, or omit the parameter in a
+raw ROS Humble YAML file so its typed empty default is used. `right_tip_frame`
+may be omitted, empty, or equal to `left_tip_frame`. Keep only applicable tasks
+in `task_ids`, or set `enabled: false` on tasks that require a missing arm, frame
+or joint. An enabled task with such a dependency reports the task ID and the
+missing resource during configuration.
+
+For Girona500 target markers, launch with
+`config_file:=/path/to/task_priority_target_markers_girona500.yaml`.
+The profile sets the Bravo task topic prefix. A supplied `task_topic_prefix`
+launch argument overrides it. Use `base_mesh_resource`, `base_visual_scale`
+and `base_mesh_offset` for the base mesh. `gripper_mesh_resources` lists the
+tool meshes and `gripper_mesh_offsets` holds one group of six values per mesh.
+Offsets are `[x, y, z, roll, pitch, yaw]` in metres and radians, relative to the
+target frame. Use `gripper_mesh_resources: []` in the marker launch profile to
+draw XYZ arrows. A raw ROS Humble parameter file passed directly to the marker
+executable uses `gripper_mesh_resources: [""]` for the same fallback. For a
+single-arm marker profile, list only the relevant `target_task_ids`.
 
 ## Seguimiento cartesiano de base y brazo
 

@@ -898,9 +898,11 @@ rcl_interfaces::msg::SetParametersResult TaskPriorityController::on_parameters_s
           return result;
         }
       } else if (field == "enabled") {
-        if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_BOOL ||
-          !task_manager_->set_task_enabled(task_id, parameter.as_bool(), message)) {
+        if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
           result.successful = false; result.reason = "Invalid task enabled parameter"; return result;
+        }
+        if (!task_manager_->set_task_enabled(task_id, parameter.as_bool(), message)) {
+          result.successful = false; result.reason = message; return result;
         }
       } else if (field == "gain") {
         const auto values = parameter.as_double_array();

@@ -145,7 +145,7 @@ TaskList posture_command_tasks(const TaskList & tasks, const std::string & selec
 
 TaskList prepare_tasks(const TaskList & tasks, const WholeBodyModel & m, const Preparation::Goal & g)
 {
-  if (g.tip_frame != m.left_tip_frame() && g.tip_frame != m.right_tip_frame()) {
+  if (g.tip_frame != m.left_tip_frame() && (!m.has_right_arm() || g.tip_frame != m.right_tip_frame())) {
     throw std::runtime_error("Unknown tool frame");
   }
   const auto active = std::dynamic_pointer_cast<PoseTaskCommon>(find(tasks, g.task_id));

@@ -59,6 +59,41 @@ void TaskBaseCommon::configure_common(
   context_ = context;
 }
 
+void TaskBaseCommon::require_right_arm() const
+{
+  if (!context_.model->has_right_arm()) {
+    throw UnavailableTaskResource(
+            "Task '" + id_ + "' requires a right arm but right_arm_joints is empty");
+  }
+}
+
+void TaskBaseCommon::validate_single_arm_frame(const std::string & frame) const
+{
+  const auto & model = *context_.model;
+  if (model.has_right_arm()) {return;}
+  if (model.left_arm_dofs() != 0 &&
+    frame == model.right_tip_frame() && frame != model.left_tip_frame() &&
+    frame != model.base_frame())
+  {
+    require_right_arm();
+  }
+  const auto backend = context_.backend.lock();
+  FrameState state;
+  if (backend && !backend->read_frame_state(frame, state)) {
+    throw UnavailableTaskResource("Task '" + id_ + "' references unavailable frame '" + frame + "'");
+  }
+}
+
+void TaskBaseCommon::validate_single_arm_joints(const std::vector<std::string> & joints) const
+{
+  if (context_.model->has_right_arm()) {return;}
+  for (const auto & joint : joints) {
+    if (context_.model->joint_index(joint) < 0) {
+      throw UnavailableTaskResource("Task '" + id_ + "' references unavailable joint '" + joint + "'");
+    }
+  }
+}
+
 bool TaskBaseCommon::set_pose_goal(const geometry_msgs::msg::PoseStamped & goal)
 {
   pose_goal_ = goal;

@@ -68,6 +68,7 @@ void FramePoseLimitsTask::configure(
   if (!context.model) {throw std::invalid_argument("FramePoseLimitsTask requires a model");}
   frame_id_ = get_string_param(parameters, "frame_id", "");
   if (frame_id_.empty()) {frame_id_ = context.model->base_frame();}
+  validate_single_arm_frame(frame_id_);
   is_base_frame_ = frame_id_ == context.model->base_frame();
 
   axes_ = {{true, true, true, true, true, true}};

@@ -30,6 +30,7 @@ void ArmManipulabilityTask::configure(
     default_frame = model.left_tip_frame();
     default_joints = model.left_arm_joints();
   } else if (arm == "right") {
+    require_right_arm();
     default_frame = model.right_tip_frame();
     default_joints = model.right_arm_joints();
   } else if (!arm.empty()) {
@@ -45,6 +46,8 @@ void ArmManipulabilityTask::configure(
             "ArmManipulabilityTask: set 'arm' or both 'frame_id' and 'joint_names'");
   }
 
+  validate_single_arm_frame(frame_id_);
+  validate_single_arm_joints(joint_names_);
   joint_indices_.clear();
   columns_.clear();
   for (const auto & name : joint_names_) {

@@ -141,6 +141,26 @@ protected:
   CartesianTrajectoryCoordinator coordinator;
 };
 
+class SingleArmExecutionTest : public CoordinatedExecutionTest
+{
+protected:
+  std::vector<std::string> right_names() const override {return {};}
+};
+
+TEST_F(SingleArmExecutionTest, InstallsWithoutAnOppositeArmHold)
+{
+  ASSERT_FALSE(find("right_pose"));
+  std::string message;
+  EXPECT_FALSE(manager->set_task_enabled("right_pose", true, message));
+  EXPECT_NE(message.find("right_arm_joints"), std::string::npos);
+
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("task_ids", std::vector<std::string>{
+    "base_pose_trajectory", "left_joint_trajectory"})).successful);
+  manager->configure(TaskContext{model, {}, clock});
+  ASSERT_TRUE(coordinator.install(goal(), state, *backend, message)) << message;
+  EXPECT_TRUE(coordinator.status().running);
+}
+
 class JointOrderExecutionTest : public CoordinatedExecutionTest
 {
 protected:

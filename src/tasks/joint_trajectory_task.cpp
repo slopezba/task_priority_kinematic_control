@@ -34,6 +34,7 @@ void JointTrajectoryTask::configure(
 {
   configure_common(id, plugin_name, parameters, context);
   joint_names_ = get_string_array_param(parameters, "joint_names", context.model->all_joint_names());
+  validate_single_arm_joints(joint_names_);
   const auto gains = get_double_array_param(parameters, "gain", std::vector<double>(joint_names_.size(), 1.0));
   const auto tolerance =
     get_double_array_param(parameters, "goal_tolerance", std::vector<double>(joint_names_.size(), 0.05));

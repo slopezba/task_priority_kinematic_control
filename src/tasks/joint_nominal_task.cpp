@@ -54,6 +54,7 @@ void JointNominalTask::configure(
 {
   configure_common(id, plugin_name, parameters, context);
   joint_names_ = get_string_array_param(parameters, "joint_names", context.model->all_joint_names());
+  validate_single_arm_joints(joint_names_);
   const auto target = get_double_array_param(parameters, "target", std::vector<double>(joint_names_.size(), 0.0));
   const auto gains = get_double_array_param(parameters, "gain", std::vector<double>(joint_names_.size(), 0.3));
   joint_activation_ = activation_values_from_parameters(parameters, joint_names_.size());

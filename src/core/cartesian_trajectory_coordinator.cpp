@@ -140,11 +140,15 @@ bool CartesianTrajectoryCoordinator::validate_ordered_goal(const Action::Goal & 
   const auto base = std::dynamic_pointer_cast<BasePoseTrajectoryTask>(find_task(settings_.base_task));
   const auto joints = std::dynamic_pointer_cast<JointTrajectoryTask>(find_task(
       left ? settings_.left_joint_task : settings_.right_joint_task));
-  const auto hold = std::dynamic_pointer_cast<JointNominalTask>(find_task(
-      left ? settings_.right_hold_task : settings_.left_hold_task));
-  if (!base || !joints || !hold) {error = "Required base, arm trajectory or other-arm hold task is missing"; return false;}
-  if (hold->build_status().joint_names != (left ? model_->right_arm_joints() : model_->left_arm_joints())) {
-    error = "Other-arm hold task does not contain the configured opposite arm joints"; return false;
+  if (!base || !joints) {error = "Required base or arm trajectory task is missing"; return false;}
+  const auto & other_joints = left ? model_->right_arm_joints() : model_->left_arm_joints();
+  if (!other_joints.empty()) {
+    const auto hold = std::dynamic_pointer_cast<JointNominalTask>(find_task(
+        left ? settings_.right_hold_task : settings_.left_hold_task));
+    if (!hold || hold->build_status().joint_names != other_joints) {
+      error = "Other-arm hold task is missing or does not contain the configured opposite arm joints";
+      return false;
+    }
   }
   const auto names = joints->build_status().joint_names;
   if (goal.joint_trajectory.joint_names != names) {error = "Execution joint order differs from configured arm task"; return false;}
@@ -280,8 +284,11 @@ bool CartesianTrajectoryCoordinator::install(const Action::Goal & request,
   base_task_ = std::dynamic_pointer_cast<BasePoseTrajectoryTask>(find_task(settings_.base_task));
   joint_task_ = std::dynamic_pointer_cast<JointTrajectoryTask>(find_task(
     left ? settings_.left_joint_task : settings_.right_joint_task));
-  other_hold_task_ = std::dynamic_pointer_cast<JointNominalTask>(find_task(
-    left ? settings_.right_hold_task : settings_.left_hold_task));
+  const auto & other_joints = left ? model_->right_arm_joints() : model_->left_arm_joints();
+  if (!other_joints.empty()) {
+    other_hold_task_ = std::dynamic_pointer_cast<JointNominalTask>(find_task(
+      left ? settings_.right_hold_task : settings_.left_hold_task));
+  }
   task_joint_names_ = joint_task_->build_status().joint_names;
   feedback_indices_.clear();
   for (const auto & name : task_joint_names_) {
@@ -309,13 +316,18 @@ bool CartesianTrajectoryCoordinator::install(const Action::Goal & request,
     task->set_enabled(false);
     task->reset();
   }
-  base_task_->set_enabled(true); joint_task_->set_enabled(true); other_hold_task_->set_enabled(true);
-  const auto hold_names = other_hold_task_->build_status().joint_names;
-  std::vector<double> hold_positions;
-  for (const auto & name : hold_names) {hold_positions.push_back(state.joint_positions(model_->joint_index(name)));}
-  other_hold_task_->clear_velocity();
-  other_hold_task_->set_joint_activation(std::vector<bool>(hold_names.size(), true), error);
-  other_hold_task_->set_joint_target(hold_positions, error);
+  base_task_->set_enabled(true);
+  joint_task_->set_enabled(true);
+  if (other_hold_task_) {
+    other_hold_task_->set_enabled(true);
+    std::vector<double> hold_positions;
+    for (const auto & name : other_joints) {
+      hold_positions.push_back(state.joint_positions(model_->joint_index(name)));
+    }
+    other_hold_task_->clear_velocity();
+    other_hold_task_->set_joint_activation(std::vector<bool>(other_joints.size(), true), error);
+    other_hold_task_->set_joint_target(hold_positions, error);
+  }
   joint_task_->set_execution_tolerances(goal_.tracking_tolerances.joint_goal,
     seconds(goal_.tracking_tolerances.goal_time_tolerance));
   base_task_->set_motion_limits(goal_.base_limits.max_velocity, goal_.base_limits.max_acceleration);

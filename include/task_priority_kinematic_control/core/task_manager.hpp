@@ -105,6 +105,7 @@ private:
   rclcpp::Logger logger_;
   pluginlib::ClassLoader<TaskBase> loader_;
   std::vector<std::shared_ptr<TaskBase>> tasks_;
+  std::map<std::string, std::string> unavailable_tasks_;
   std::vector<TaskComputation> computations_;
   std::shared_ptr<WholeBodyModel> model_;
   MutationGuard mutation_guard_;

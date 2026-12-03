@@ -77,8 +77,11 @@ void EndEffectorsRelativePoseTask::configure(
   const TaskContext & context)
 {
   configure_common(id, plugin_name, parameters, context);
+  if (!parameters.count("controlled_frame")) {require_right_arm();}
   reference_frame_ = get_string_param(parameters, "reference_frame", context.model->left_tip_frame());
   controlled_frame_ = get_string_param(parameters, "controlled_frame", context.model->right_tip_frame());
+  validate_single_arm_frame(reference_frame_);
+  validate_single_arm_frame(controlled_frame_);
 
   const auto gains = get_double_array_param(parameters, "gain", {1.0, 1.0, 1.0, 0.7, 0.7, 0.7});
   for (size_t i = 0; i < 6 && i < gains.size(); ++i) {

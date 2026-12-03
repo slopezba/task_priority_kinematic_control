@@ -27,6 +27,8 @@ void EndEffectorOrientationTask::configure(
 {
   configure_common(id, plugin_name, parameters, context);
   frame_id_ = get_string_param(parameters, "frame_id", context.model->left_tip_frame());
+  if (frame_id_.empty()) {frame_id_ = context.model->left_tip_frame();}
+  validate_single_arm_frame(frame_id_);
   const auto gains = get_double_array_param(parameters, "gain", {1.0, 1.0, 1.0});
   for (size_t i = 0; i < 3 && i < gains.size(); ++i) {
     gains_(static_cast<Eigen::Index>(i)) = gains[i];

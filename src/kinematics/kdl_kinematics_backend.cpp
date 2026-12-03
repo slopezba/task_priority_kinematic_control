@@ -104,18 +104,21 @@ void KDLKinematicsBackend::configure(
       continue;
     }
   }
-  RCLCPP_INFO(
-    logger_,
-    "KDL left chain (%s -> %s): %s",
-    model_.base_frame().c_str(),
-    model_.left_tip_frame().c_str(),
-    describe_chain(chains_.at(model_.left_tip_frame()).chain).c_str());
-  RCLCPP_INFO(
-    logger_,
-    "KDL right chain (%s -> %s): %s",
-    model_.base_frame().c_str(),
-    model_.right_tip_frame().c_str(),
-    describe_chain(chains_.at(model_.right_tip_frame()).chain).c_str());
+  const auto log_arm_chain = [this](const char * arm, const std::string & tip) {
+      const auto chain = chains_.find(tip);
+      if (chain == chains_.end()) {
+        throw std::invalid_argument(
+                std::string("No KDL chain for the ") + arm + " arm from '" +
+                model_.base_frame() + "' to '" + tip + "'");
+      }
+      RCLCPP_INFO(
+        logger_, "KDL %s chain (%s -> %s): %s", arm, model_.base_frame().c_str(),
+        tip.c_str(), describe_chain(chain->second.chain).c_str());
+    };
+  log_arm_chain("left", model_.left_tip_frame());
+  if (model_.has_right_arm()) {
+    log_arm_chain("right", model_.right_tip_frame());
+  }
 }
 
 void KDLKinematicsBackend::update(const WholeBodyState & state)

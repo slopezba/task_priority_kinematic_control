@@ -26,6 +26,7 @@ public:
   size_t base_dofs() const;
   size_t left_arm_dofs() const;
   size_t right_arm_dofs() const;
+  bool has_right_arm() const {return right_arm_dofs() != 0;}
 
   const std::string & world_frame() const;
   const std::string & base_frame() const;

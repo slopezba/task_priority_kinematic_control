@@ -9,6 +9,17 @@
     base_marker_scale: 0.8
     end_effector_marker_scale: 0.10
     base_visual_scale: 1.0
+    base_mesh_resource: package://cirtesub_description/meshes/cirtesubdae.dae
+    # Mesh offsets are xyz in metres followed by roll, pitch and yaw in radians.
+    base_mesh_offset: [0.0, 0.0, 0.0, 0.0, -1.57, 0.0]
     end_effector_visual_scale: 1.0
+    gripper_mesh_resources:
+      - package://alpha_description/meshes/end_effectors/RS1-124.stl
+      - package://alpha_description/meshes/end_effectors/RS1-130.stl
+      - package://alpha_description/meshes/end_effectors/RS1-139.stl
+    gripper_mesh_offsets: [
+      0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+      0.0, 0.0155, 0.0069, 0.0, 0.0, 0.0,
+      0.0, -0.0155, 0.0069, 0.0, 0.0, 0.0]
     fallback_sphere_scale: 0.18
     frame_visual_scale: 0.12

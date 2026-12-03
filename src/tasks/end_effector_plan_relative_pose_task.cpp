@@ -345,8 +345,11 @@ void EndEffectorPlanRelativePoseTask::configure(
   const TaskContext & context)
 {
   configure_common(id, plugin_name, parameters, context);
+  if (!parameters.count("controlled_frame")) {require_right_arm();}
   reference_frame_ = get_string_param(parameters, "reference_frame", context.model->left_tip_frame());
   controlled_frame_ = get_string_param(parameters, "controlled_frame", context.model->right_tip_frame());
+  validate_single_arm_frame(reference_frame_);
+  validate_single_arm_frame(controlled_frame_);
   joint_names_ = context.model->all_joint_names();
 
   const auto gains = get_double_array_param(parameters, "gain", {1.0, 1.0, 1.0, 0.7, 0.7, 0.7});
@@ -483,6 +486,7 @@ void EndEffectorPlanRelativePoseTask::configure(
     has_relative_pose_tolerance);
 
   if (external_planner_enabled_) {
+    require_right_arm();
     external_planner_node_ = std::make_shared<rclcpp::Node>(
       sanitized_node_name(id_),
       rclcpp::NodeOptions().allow_undeclared_parameters(true));

@@ -3,7 +3,7 @@
 <package format="3">
   <name>task_priority_kinematic_control</name>
   <version>0.1.0</version>
-  <description>Whole-body task-priority kinematic control for CIRTESUB and dual Alpha manipulators.</description>
+  <description>Whole-body task-priority kinematic control for single- and dual-arm robots.</description>
 
   <maintainer email="barajas@uji.es">usuario</maintainer>
   <license>TODO: License declaration</license>
@@ -36,6 +36,7 @@
   <depend>srdfdom</depend>
   <depend>rosidl_default_generators</depend>
   <depend>rosidl_default_runtime</depend>
+  <exec_depend>python3-yaml</exec_depend>
   <member_of_group>rosidl_interface_packages</member_of_group>
 
   <test_depend>ament_lint_auto</test_depend>

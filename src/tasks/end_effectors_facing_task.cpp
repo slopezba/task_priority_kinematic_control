@@ -111,6 +111,7 @@ void EndEffectorsFacingTask::configure(
   const TaskContext & context)
 {
   configure_common(id, plugin_name, parameters, context);
+  require_right_arm();
   left_frame_ = get_string_param(parameters, "left_frame", context.model->left_tip_frame());
   right_frame_ = get_string_param(parameters, "right_frame", context.model->right_tip_frame());
   const double timeout = get_double_param(parameters, "offset_timeout", 0.5);

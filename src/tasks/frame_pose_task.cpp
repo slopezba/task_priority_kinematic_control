@@ -20,6 +20,8 @@ void FramePoseTask::configure(
   configure_common(id, plugin_name, parameters, context);
   configure_pose_feedforward(parameters);
   frame_id_ = get_string_param(parameters, "frame_id", context.model->base_frame());
+  if (frame_id_.empty()) {frame_id_ = context.model->base_frame();}
+  validate_single_arm_frame(frame_id_);
   configure_offset(parameters, frame_id_, frame_id_ != context.model->base_frame());
   activation_.setOnes();
   const auto mask = parameters.find("activation");

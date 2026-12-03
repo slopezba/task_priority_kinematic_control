@@ -171,6 +171,7 @@ void SelfCollisionAvoidanceTask::configure(
   endpoints_.resize(frames_.size());
   const Eigen::Index dofs = static_cast<Eigen::Index>(context.model->total_dofs());
   for (size_t i = 0; i < frames_.size(); ++i) {
+    validate_single_arm_frame(frames_[i]);
     auto & endpoint = endpoints_[i];
     endpoint.world.jacobian.setZero(6, dofs);
     endpoint.jacobian.setZero(3, dofs);

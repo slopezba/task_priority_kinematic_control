@@ -22,6 +22,7 @@ void TaskManager::configure(const TaskContext & context)
 {
   model_ = context.model;
   tasks_.clear();
+  unavailable_tasks_.clear();
   rclcpp::Parameter task_ids_param;
   if (!parameters_interface_->get_parameter("task_ids", task_ids_param)) {
     RCLCPP_WARN(logger_, "Task manager configured without a task_ids parameter");
@@ -38,7 +39,15 @@ void TaskManager::configure(const TaskContext & context)
     }
     const std::string plugin_name = plugin_it->second.as_string();
     auto task = loader_.createSharedInstance(plugin_name);
-    task->configure(task_id, plugin_name, params, context);
+    try {
+      task->configure(task_id, plugin_name, params, context);
+    } catch (const UnavailableTaskResource & ex) {
+      const auto enabled = params.find("enabled");
+      if (enabled == params.end() || enabled->second.as_bool()) {throw;}
+      unavailable_tasks_[task_id] = ex.what();
+      RCLCPP_INFO(logger_, "Skipping disabled task: %s", ex.what());
+      continue;
+    }
     tasks_.push_back(task);
   }
   std::sort(tasks_.begin(), tasks_.end(), [](const auto & a, const auto & b) {
@@ -125,6 +134,11 @@ bool TaskManager::set_task_tracking_option(const std::string & task_id,
 bool TaskManager::set_task_enabled(const std::string & task_id, bool enabled, std::string & message)
 {
   if (!allow_mutation(task_id, message)) {return false;}
+  const auto unavailable = unavailable_tasks_.find(task_id);
+  if (unavailable != unavailable_tasks_.end()) {
+    message = unavailable->second;
+    return !enabled;
+  }
   for (auto & task : tasks_) {
     if (task->id() == task_id) {
       task->set_enabled(enabled);

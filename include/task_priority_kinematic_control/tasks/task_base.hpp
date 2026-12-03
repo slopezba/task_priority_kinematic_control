@@ -28,6 +28,12 @@ struct TaskContext
   std::function<std::chrono::steady_clock::time_point()> steady_now = {};
 };
 
+class UnavailableTaskResource : public std::invalid_argument
+{
+public:
+  using std::invalid_argument::invalid_argument;
+};
+
 class TaskBase
 {
 public:
@@ -107,6 +113,10 @@ protected:
     const std::string & plugin_name,
     const std::map<std::string, rclcpp::Parameter> & parameters,
     const TaskContext & context);
+
+  void require_right_arm() const;
+  void validate_single_arm_frame(const std::string & frame) const;
+  void validate_single_arm_joints(const std::vector<std::string> & joints) const;
 
   Eigen::VectorXd gain_vector(size_t expected_size, double default_gain) const;
   std::string get_string_param(

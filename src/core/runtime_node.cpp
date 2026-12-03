@@ -3,6 +3,7 @@
 
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <functional>
 #include <stdexcept>
@@ -393,8 +394,10 @@ void RuntimeNode::configure_publishers()
     this->get_parameter("base_command_topic").as_string(), 10);
   left_arm_command_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>(
     this->get_parameter("left_arm_command_topic").as_string(), 10);
-  right_arm_command_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>(
-    this->get_parameter("right_arm_command_topic").as_string(), 10);
+  if (model_->has_right_arm()) {
+    right_arm_command_pub_ = this->create_publisher<std_msgs::msg::Float64MultiArray>(
+      this->get_parameter("right_arm_command_topic").as_string(), 10);
+  }
   hierarchy_pub_ = this->create_publisher<msg::HierarchyState>("hierarchy_state", 10);
   diagnostics_pub_ = this->create_publisher<msg::SolverDiagnostics>("solver_diagnostics", 10);
 }
@@ -806,10 +809,14 @@ void RuntimeNode::timer_callback()
     geometry_msgs::msg::TwistStamped base_zero;
     base_zero.header.stamp = now(); base_zero.header.frame_id = model_->world_frame();
     base_command_pub_->publish(base_zero);
-    std_msgs::msg::Float64MultiArray left_zero, right_zero;
+    std_msgs::msg::Float64MultiArray left_zero;
     left_zero.data.assign(model_->left_arm_dofs(), 0.0);
-    right_zero.data.assign(model_->right_arm_dofs(), 0.0);
-    left_arm_command_pub_->publish(left_zero); right_arm_command_pub_->publish(right_zero);
+    left_arm_command_pub_->publish(left_zero);
+    if (right_arm_command_pub_) {
+      std_msgs::msg::Float64MultiArray right_zero;
+      right_zero.data.assign(model_->right_arm_dofs(), 0.0);
+      right_arm_command_pub_->publish(right_zero);
+    }
     publish_status();
     return;
   }
@@ -870,12 +877,13 @@ void RuntimeNode::timer_callback()
   geometry_msgs::msg::TwistStamped base_msg;
   base_msg.header.stamp = this->now();
   base_msg.header.frame_id = model_->world_frame();
-  if (command.base_velocity.size() >= 1) { base_msg.twist.linear.x = command.base_velocity(0); }
-  if (command.base_velocity.size() >= 2) { base_msg.twist.linear.y = command.base_velocity(1); }
-  if (command.base_velocity.size() >= 3) { base_msg.twist.linear.z = command.base_velocity(2); }
-  if (command.base_velocity.size() >= 4) { base_msg.twist.angular.x = command.base_velocity(3); }
-  if (command.base_velocity.size() >= 5) { base_msg.twist.angular.y = command.base_velocity(4); }
-  if (command.base_velocity.size() >= 6) { base_msg.twist.angular.z = command.base_velocity(5); }
+  auto & twist = base_msg.twist;
+  const std::array<double *, 6> axes{
+    &twist.linear.x, &twist.linear.y, &twist.linear.z,
+    &twist.angular.x, &twist.angular.y, &twist.angular.z};
+  for (size_t i = 0; i < model_->base_dofs(); ++i) {
+    *axes[model_->active_base_dofs()[i]] = command.base_velocity(i);
+  }
   base_command_pub_->publish(base_msg);
 
   std_msgs::msg::Float64MultiArray left_msg;
@@ -885,12 +893,14 @@ void RuntimeNode::timer_callback()
   }
   left_arm_command_pub_->publish(left_msg);
 
-  std_msgs::msg::Float64MultiArray right_msg;
-  right_msg.data.resize(command.right_arm_velocity.size());
-  for (Eigen::Index i = 0; i < command.right_arm_velocity.size(); ++i) {
-    right_msg.data[static_cast<size_t>(i)] = command.right_arm_velocity(i);
+  if (right_arm_command_pub_) {
+    std_msgs::msg::Float64MultiArray right_msg;
+    right_msg.data.resize(command.right_arm_velocity.size());
+    for (Eigen::Index i = 0; i < command.right_arm_velocity.size(); ++i) {
+      right_msg.data[static_cast<size_t>(i)] = command.right_arm_velocity(i);
+    }
+    right_arm_command_pub_->publish(right_msg);
   }
-  right_arm_command_pub_->publish(right_msg);
 
   publish_status();
 }
@@ -994,9 +1004,11 @@ rcl_interfaces::msg::SetParametersResult RuntimeNode::on_parameters_set(
           return result;
         }
       } else if (field == "enabled") {
-        if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_BOOL ||
-          !task_manager_->set_task_enabled(task_id, parameter.as_bool(), message)) {
+        if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
           result.successful = false; result.reason = "Invalid task enabled parameter"; return result;
+        }
+        if (!task_manager_->set_task_enabled(task_id, parameter.as_bool(), message)) {
+          result.successful = false; result.reason = message; return result;
         }
       } else if (field == "gain") {
         const auto values = parameter.as_double_array();
