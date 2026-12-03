@@ -177,7 +177,9 @@ task_priority_runtime:
     tasks.Facing_roll.hold_at: 0.349066
     tasks.Facing_roll.max_repulsive_velocity: 0.3
 
-    # Signed distance (s < 0: the right EE went through the left one). Equality, low priority.
+    # The planner, its tracking monitor and STPIK measure Euclidean distance
+    # (facing_geometry.hpp). facing_offset_relay moves the zip tie tip back 11 cm
+    # so the distance stays positive. Equality, low priority.
     tasks.Facing_distance.plugin: task_priority_kinematic_control/FacingDistanceTask
     tasks.Facing_distance.enabled: false
     tasks.Facing_distance.priority: 26.0
@@ -188,7 +190,7 @@ task_priority_runtime:
     tasks.Facing_distance.right_pointing_axis: [1.0, 0.0, 0.0]
     tasks.Facing_distance.min_distance: 0.02
     tasks.Facing_distance.mode: equality
-    tasks.Facing_distance.measure: signed
+    tasks.Facing_distance.measure: euclidean
     tasks.Facing_distance.gain: [0.2]
 
     # Maximum absolute distance so the zip tie is not stretched: activates at 0.45 m and pulls

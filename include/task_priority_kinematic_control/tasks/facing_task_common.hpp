@@ -152,8 +152,14 @@ protected:
   double measured_distance_ = 0.0;
 
 private:
+  TaskComputation compute_update(const KinematicsBackend & backend);
+  void clear_computation_status();
   void capture_roll_distance(const Measurement & measured);
   void restore_goal_reference();
+  bool last_active_ = false;
+  std::string last_status_message_;
+  std::vector<double> last_error_;
+  std::vector<double> last_command_;
 };
 
 }  // namespace task_priority_kinematic_control

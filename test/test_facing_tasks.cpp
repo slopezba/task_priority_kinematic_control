@@ -203,6 +203,46 @@ TEST(SetBand, UpperOnlyIgnoresTheLowerSide)
   EXPECT_THROW(SetBand(SetBand::Sides::Upper, 0.38, 0.40), std::invalid_argument);
 }
 
+TEST(FacingPointingTask, StatusMatchesComputation)
+{
+  auto task = make<FacingPointingTask>("FacingPointingTask", {}, false);
+  auto backend = generic_backend();
+  TaskComputation output;
+  task.prepare_computation(output);
+  task.update_into({}, backend, output);
+  auto status = task.build_status();
+  EXPECT_TRUE(status.enabled);
+  EXPECT_FALSE(status.active);
+  EXPECT_EQ(status.status_message, "waiting for first target");
+  EXPECT_TRUE(status.error.empty());
+
+  std::string message;
+  ASSERT_TRUE(task.set_facing_target(target(0.0, 0.25), message)) << message;
+  task.update_into({}, backend, output);
+  ASSERT_TRUE(output.active);
+  ASSERT_EQ(output.error.size(), 4);
+  EXPECT_GT(output.error.norm(), 0.0);
+  status = task.build_status();
+  EXPECT_TRUE(status.active);
+  EXPECT_EQ(status.status_message, output.status_message);
+  ASSERT_EQ(status.error.size(), 4u);
+  ASSERT_EQ(status.command.size(), 4u);
+  for (size_t row = 0; row < status.error.size(); ++row) {
+    EXPECT_DOUBLE_EQ(status.error[row], output.error(row));
+    EXPECT_DOUBLE_EQ(status.command[row], output.desired_velocity(row));
+  }
+
+  backend.right.translation() = backend.left.translation();
+  task.update_into({}, backend, output);
+  status = task.build_status();
+  EXPECT_FALSE(output.active);
+  EXPECT_EQ(output.error.size(), 0);
+  EXPECT_TRUE(status.enabled);
+  EXPECT_FALSE(status.active);
+  EXPECT_TRUE(status.error.empty());
+  EXPECT_TRUE(status.command.empty());
+}
+
 TEST(FacingPointingTask, JacobianMatchesFiniteDifferences)
 {
   // Current-rate jacobian (facing_geometry.hpp): exact at a facing configuration.

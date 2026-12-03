@@ -1,5 +1,6 @@
 #include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -74,6 +75,7 @@ bool FacingTaskCommon::set_enabled(bool enabled)
   const bool activating = enabled && !enabled_;
   const bool result = TaskBaseCommon::set_enabled(enabled);
   clear_latches();
+  clear_computation_status();
   // A target received before this activation must not move the arms.
   if (activating) {
     awaiting_target_ = true;
@@ -86,6 +88,7 @@ void FacingTaskCommon::reset()
 {
   restore_goal_reference();
   clear_latches();
+  clear_computation_status();
   awaiting_target_ = true;
   reference_cutoff_ = steady_now();
 }
@@ -148,6 +151,7 @@ void FacingTaskCommon::configure(
     }
   }
   clear_latches();
+  clear_computation_status();
   reference_cutoff_ = steady_now();
 }
 
@@ -227,6 +231,22 @@ FacingTaskCommon::Measurement FacingTaskCommon::measure(
 TaskComputation FacingTaskCommon::update(
   const WholeBodyState &,
   const KinematicsBackend & backend)
+{
+  auto computation = compute_update(backend);
+  last_active_ = computation.active;
+  last_status_message_ = computation.status_message;
+  const auto copy = [](const Eigen::VectorXd & values, std::vector<double> & target) {
+    target.resize(static_cast<size_t>(values.size()));
+    if (values.size() > 0) {
+      std::copy_n(values.data(), values.size(), target.begin());
+    }
+  };
+  copy(computation.error, last_error_);
+  copy(computation.desired_velocity, last_command_);
+  return computation;
+}
+
+TaskComputation FacingTaskCommon::compute_update(const KinematicsBackend & backend)
 {
   TaskComputation computation;
   computation.active = enabled_;
@@ -463,7 +483,21 @@ msg::TaskStatus FacingTaskCommon::build_status() const
 {
   auto status = TaskBaseCommon::build_status();
   status.target_type = "facing";
+  status.active = last_active_;
+  if (!last_status_message_.empty()) {
+    status.status_message = last_status_message_;
+  }
+  status.error = last_error_;
+  status.command = last_command_;
   return status;
+}
+
+void FacingTaskCommon::clear_computation_status()
+{
+  last_active_ = false;
+  last_status_message_.clear();
+  last_error_.clear();
+  last_command_.clear();
 }
 
 std::vector<double> FacingTaskCommon::current_target() const
