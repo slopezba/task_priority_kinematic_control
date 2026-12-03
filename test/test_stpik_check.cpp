@@ -19,6 +19,7 @@
 #include <limits>
 #include "task_priority_kinematic_control/core/stpik_check_io.hpp"
 #include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 
 namespace task_priority_kinematic_control
 {
@@ -249,6 +250,132 @@ TEST_F(FacingStpikTest, SimulatesTheFacingPathWithTheMaskedRobotNominal)
   EXPECT_NEAR(result.base_pose.position.x, 0.0, 1e-9);
   // The live tasks are untouched by the isolated simulation.
   EXPECT_FALSE(nominal->has_live_reference());
+}
+
+class SplitFacingStpikTest : public FacingStpikTest
+{
+protected:
+  void SetUp() override
+  {
+    FacingStpikTest::SetUp();
+    const auto configure = [this](FacingTaskCommon & task, const std::string & id,
+        const std::string & plugin, double priority, std::vector<double> gain, Params parameters = {}) {
+        parameters.insert({
+          {"enabled", rclcpp::Parameter("enabled", true)},
+          {"priority", rclcpp::Parameter("priority", priority)},
+          {"left_frame", rclcpp::Parameter("left_frame", "left")},
+          {"right_frame", rclcpp::Parameter("right_frame", "right")},
+          {"offset_timeout", rclcpp::Parameter("offset_timeout", 0.0)},
+          {"gain", rclcpp::Parameter("gain", gain)}});
+        task.configure(id, plugin, parameters, TaskContext{model, backend});
+      };
+    configure(*pointing, "Facing_pointing", "FacingPointingTask", 24.0, std::vector<double>(4, 2.0));
+    configure(*roll, "Facing_roll", "FacingRollTask", 25.0, {2.0}, {
+      {"mode", rclcpp::Parameter("mode", "set_based")},
+      {"align_activate", rclcpp::Parameter("align_activate", 0.3)},
+      {"activate_at", rclcpp::Parameter("activate_at", 0.4)},
+      {"hold_at", rclcpp::Parameter("hold_at", 0.3)}});
+    configure(*distance, "Facing_distance", "FacingDistanceTask", 26.0, {2.0}, {
+      {"mode", rclcpp::Parameter("mode", "equality")},
+      {"measure", rclcpp::Parameter("measure", "signed")}});
+    configure(*max_distance, "Facing_max_distance", "FacingDistanceTask", 3.0, {2.0}, {
+      {"mode", rclcpp::Parameter("mode", "set_based")},
+      {"measure", rclcpp::Parameter("measure", "euclidean")},
+      {"activate_at", rclcpp::Parameter("activate_at", 0.125)},
+      {"hold_at", rclcpp::Parameter("hold_at", 0.12)},
+      {"limit", rclcpp::Parameter("limit", 0.14)}});
+    nominal->set_priority(29.0);
+    facing->set_enabled(false);
+    tasks = {facing, max_distance, pointing, roll, distance, nominal};
+    Eigen::Isometry3d shift = Eigen::Isometry3d::Identity();
+    shift.translation().x() = 0.04;
+    std::string reason;
+    for (const auto & task : {static_cast<FacingTaskCommon *>(pointing.get()),
+        static_cast<FacingTaskCommon *>(roll.get()), static_cast<FacingTaskCommon *>(distance.get())})
+    {
+      auto & offset = task->offset(FacingTaskCommon::Side::Right);
+      ASSERT_TRUE(offset.set(shift));
+      ASSERT_TRUE(offset.set_use(true, reason)) << reason;
+    }
+  }
+
+  StpikAction::Goal split_goal()
+  {
+    auto request = facing_goal();
+    request.task_id = pointing->id();
+    request.facing_tasks = {pointing->id(), roll->id(), distance->id(), max_distance->id()};
+    for (auto & sample : request.facing_path.points) {sample.distance += 0.04;}
+    return request;
+  }
+
+  std::shared_ptr<FacingPointingTask> pointing = std::make_shared<FacingPointingTask>();
+  std::shared_ptr<FacingRollTask> roll = std::make_shared<FacingRollTask>();
+  std::shared_ptr<FacingDistanceTask> distance = std::make_shared<FacingDistanceTask>();
+  std::shared_ptr<FacingDistanceTask> max_distance = std::make_shared<FacingDistanceTask>();
+};
+
+TEST_F(SplitFacingStpikTest, SimulatesTheSplitHierarchyUsingShiftedTrackingAndPhysicalMaximum)
+{
+  auto request = split_goal();
+  const auto result = run(request);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << " " << result.message;
+  ASSERT_EQ(result.joint_positions.size(), 2u);
+  EXPECT_NEAR(result.joint_positions[0], -0.03, 0.002);
+  EXPECT_NEAR(result.base_pose.position.x, 0.0, 1e-9);
+
+  for (const auto & task : tasks) {task->set_enabled(false);}
+  EXPECT_EQ(run(request).code, "FACING_TASK_UNAVAILABLE");
+  request.simulate_tasks_enabled = true;
+  const auto proposed = run(request);
+  EXPECT_EQ(proposed.outcome, proposed.SUCCESS) << proposed.code << " " << proposed.message;
+  for (const auto & task : tasks) {EXPECT_FALSE(task->enabled());}
+}
+
+TEST_F(SplitFacingStpikTest, UsesTheRollBandOnlyWhileAligned)
+{
+  auto request = split_goal();
+  request.task_id = roll->id();
+  for (auto & sample : request.facing_path.points) {sample.roll_angle -= 0.2;}
+  const auto inside = run(request);
+  EXPECT_EQ(inside.outcome, inside.SUCCESS) << inside.code << " " << inside.message;
+  for (auto & sample : request.facing_path.points) {sample.roll_angle -= 0.35;}
+  EXPECT_EQ(run(request).code, "INITIAL_STATE_MISMATCH");
+
+  for (auto & sample : request.facing_path.points) {
+    sample.right_pointing_axis.x = -std::cos(0.5);
+    sample.right_pointing_axis.z = std::sin(0.5);
+  }
+  request.path_tolerance[2] = request.path_tolerance[3] = 0.6;
+  request.goal_tolerance[2] = request.goal_tolerance[3] = 0.6;
+  const auto gated = run(request);
+  EXPECT_EQ(gated.outcome, gated.SUCCESS) << gated.code << " " << gated.message;
+}
+
+TEST_F(SplitFacingStpikTest, EnforcesThePhysicalMaximumAndRequiresPriorityBelowEqualityTasks)
+{
+  auto request = split_goal();
+  state.joint_positions(0) = -0.06;
+  const auto limited = run(request);
+  EXPECT_EQ(limited.code, "FACING_DISTANCE_LIMIT") << limited.message;
+  EXPECT_EQ(limited.task_id, max_distance->id());
+
+  sura_manipulation_actions::srv::CheckFacingExecution::Request ready;
+  ready.nominal_task = nominal->id();
+  ready.left_frame = "left";
+  ready.right_frame = "right";
+  ready.min_distance = 0.02;
+  std::string message;
+  for (const auto & id : request.facing_tasks) {
+    ready.facing_task = id;
+    ready.use_right_offset = id != max_distance->id();
+    EXPECT_TRUE(StpikCheckIO::facing_ready(tasks, ready, message)) << message;
+  }
+  nominal->set_priority(2.0);
+  EXPECT_TRUE(StpikCheckIO::facing_ready(tasks, ready, message)) << message;
+  ready.facing_task = distance->id();
+  ready.use_right_offset = true;
+  EXPECT_FALSE(StpikCheckIO::facing_ready(tasks, ready, message));
+  EXPECT_EQ(run(request).code, "NOMINAL_TASK_UNAVAILABLE");
 }
 
 TEST_F(FacingStpikTest, ValidatesTheDistanceBetweenTheControlledPoints)

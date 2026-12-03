@@ -47,6 +47,8 @@ public:
   void append_state(std::ostream & out) const override;
   FacingMode mode() const {return mode_;}
   bool aligned() const {return aligned_;}
+  double align_activate() const {return align_activate_;}
+  const SetBand & band() const {return band_;}
 
 protected:
   void configure_rows(const std::map<std::string, rclcpp::Parameter> & parameters) override;

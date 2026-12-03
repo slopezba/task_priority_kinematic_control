@@ -1,6 +1,6 @@
 #include "task_priority_kinematic_control/core/stpik_check_io.hpp"
 #include "task_priority_kinematic_control/core/local_prediction.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 
 namespace task_priority_kinematic_control
@@ -12,7 +12,8 @@ bool StpikCheckIO::same_request(const StpikAction::Goal & a, const StpikAction::
     a.tolerance_orientation == b.tolerance_orientation && a.path_tolerance == b.path_tolerance &&
     a.goal_tolerance == b.goal_tolerance && a.goal_time_tolerance == b.goal_time_tolerance &&
     a.facing_path == b.facing_path && a.nominal_progress == b.nominal_progress &&
-    a.nominal_activation == b.nominal_activation && a.simulate_tasks_enabled == b.simulate_tasks_enabled;
+    a.nominal_activation == b.nominal_activation && a.simulate_tasks_enabled == b.simulate_tasks_enabled &&
+    a.facing_tasks == b.facing_tasks;
 }
 
 bool StpikCheckIO::facing_ready(
@@ -23,14 +24,14 @@ bool StpikCheckIO::facing_ready(
       for (const auto & task : tasks) {if (task->id() == id) {return task;}}
       return nullptr;
     };
-  const auto facing = std::dynamic_pointer_cast<EndEffectorsFacingTask>(find(request.facing_task));
+  const auto facing = std::dynamic_pointer_cast<FacingTaskCommon>(find(request.facing_task));
   if (!facing || !facing->enabled()) {
-    message = "Enable the EndEffectorsFacingTask '" + request.facing_task + "'"; return false;
+    message = "Enable the facing task '" + request.facing_task + "'"; return false;
   }
   if (facing->left_frame() != request.left_frame || facing->right_frame() != request.right_frame) {
     message = "Facing task frames must be the planner left/right tool frames"; return false;
   }
-  using Side = EndEffectorsFacingTask::Side;
+  using Side = FacingTaskCommon::Side;
   if (facing->offset(Side::Left).use() != request.use_left_offset) {
     message = "Facing task use_left_offset differs from the planned value"; return false;
   }
@@ -44,7 +45,7 @@ bool StpikCheckIO::facing_ready(
   if (!nominal || !nominal->enabled()) {
     message = "Enable the RobotNominalTask '" + request.nominal_task + "'"; return false;
   }
-  if (nominal->priority() <= facing->priority()) {
+  if (StpikTaskAccess::facing_equality(*facing) && nominal->priority() <= facing->priority()) {
     message = "'" + request.nominal_task + "' must have lower priority than '" + request.facing_task + "'";
     return false;
   }

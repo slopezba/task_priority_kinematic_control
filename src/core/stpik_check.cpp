@@ -3,8 +3,9 @@
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/end_effector_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
+#include "sura_manipulation_actions/facing_tracking.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
 #include "sura_manipulation_actions/cartesian_tracking.hpp"
@@ -14,9 +15,25 @@
 #include <limits>
 #include <sstream>
 #include <iomanip>
+#include <utility>
 
 namespace task_priority_kinematic_control
 {
+
+bool StpikTaskAccess::facing_equality(const FacingTaskCommon & task)
+{
+  if (const auto * pointing = dynamic_cast<const FacingPointingTask *>(&task)) {
+    return pointing->mode() == FacingMode::Equality;
+  }
+  if (const auto * roll = dynamic_cast<const FacingRollTask *>(&task)) {
+    return roll->mode() == FacingMode::Equality;
+  }
+  if (const auto * distance = dynamic_cast<const FacingDistanceTask *>(&task)) {
+    return distance->mode() == FacingMode::Equality;
+  }
+  return true;  // Legacy combined facing task.
+}
+
 namespace
 {
 using Vector6 = Eigen::Matrix<double, 6, 1>;
@@ -74,8 +91,7 @@ bool integrate(const WholeBodyModel & model, const Eigen::VectorXd & velocity, d
   return state.joint_positions.allFinite() && state.base_position.allFinite() && state.base_rpy.allFinite();
 }
 
-// Facing check: the primary EndEffectorsFacingTask follows the progress path while
-// robot_nominal receives the secondary whole-body reference, as the facing executor does.
+// Every enabled facing task follows the progress path. The primary supplies the tracking geometry.
 // Tracking rows are [left pointing(2), right pointing(2), roll, distance].
 StpikAction::Result run_facing(
   StpikSnapshot & snapshot, const StpikAction::Goal & goal, const StpikOptions & options,
@@ -142,26 +158,59 @@ StpikAction::Result run_facing(
     }
     limits = limits.cwiseMin(Eigen::Map<const Eigen::VectorXd>(options.velocity_limits.data(), dofs));
   }
-  std::shared_ptr<EndEffectorsFacingTask> primary;
-  size_t primary_index = 0;
-  for (size_t i = 0; i < snapshot.tasks.size(); ++i) {
-    if (snapshot.tasks[i]->id() == goal.task_id) {
-      primary = std::dynamic_pointer_cast<EndEffectorsFacingTask>(snapshot.tasks[i]); primary_index = i;
-    }
-  }
   const auto secondary = find_robot_nominal_task(snapshot.tasks);
   auto simulated_time = std::make_shared<std::chrono::steady_clock::time_point>(snapshot.captured);
   // Both references expire on the simulated monotonic time.
   TaskContext context{snapshot.model, snapshot.backend, {}, [simulated_time]() {return *simulated_time;}};
   for (auto & task : snapshot.tasks) {StpikTaskAccess::bind(*task, context);}
-  if (goal.simulate_tasks_enabled) {
-    if (primary && !primary->enabled()) {primary->set_enabled(true);}
-    if (secondary && !secondary->enabled()) {secondary->set_enabled(true);}
+  std::shared_ptr<FacingTaskCommon> primary;
+  size_t primary_index = 0;
+  std::vector<std::pair<size_t, std::shared_ptr<FacingTaskCommon>>> facing_tasks;
+  for (size_t i = 0; i < snapshot.tasks.size(); ++i) {
+    const auto task = std::dynamic_pointer_cast<FacingTaskCommon>(snapshot.tasks[i]);
+    if (!task) {continue;}
+    if (goal.simulate_tasks_enabled && !task->enabled() &&
+      (task->id() == goal.task_id ||
+      std::find(goal.facing_tasks.begin(), goal.facing_tasks.end(), task->id()) != goal.facing_tasks.end()))
+    {task->set_enabled(true);}
+    if (!task->enabled()) {continue;}
+    facing_tasks.emplace_back(i, task);
+    if (task->id() == goal.task_id) {primary = task; primary_index = i;}
   }
-  if (!primary || !primary->enabled())
-  {return fail("FACING_TASK_UNAVAILABLE", "Selected task must be an enabled EndEffectorsFacingTask");}
-  if (!secondary || !secondary->enabled() || secondary->priority() <= primary->priority())
-  {return fail("NOMINAL_TASK_UNAVAILABLE", "An enabled RobotNominalTask below the facing task is required");}
+  if (!primary) {return fail("FACING_TASK_UNAVAILABLE", "Selected task must be an enabled facing task");}
+  for (const auto & id : goal.facing_tasks) {
+    if (std::none_of(facing_tasks.begin(), facing_tasks.end(),
+        [&id](const auto & entry) {return entry.second->id() == id;}))
+    {return fail("FACING_TASK_UNAVAILABLE", "Expected an enabled facing task '" + id + "'");}
+  }
+  if (goal.simulate_tasks_enabled && secondary && !secondary->enabled()) {secondary->set_enabled(true);}
+  if (!secondary || !secondary->enabled()) {
+    return fail("NOMINAL_TASK_UNAVAILABLE", "An enabled RobotNominalTask is required");
+  }
+  std::vector<size_t> required_active;
+  const FacingRollTask * roll_task = nullptr;
+  auto roll_order = goal.facing_tasks.end();
+  for (const auto & [index, task] : facing_tasks) {
+    const auto * candidate = dynamic_cast<const FacingRollTask *>(task.get());
+    if (candidate) {
+      if (goal.facing_tasks.empty()) {
+        if (!roll_task) {roll_task = candidate;}
+      } else {
+        const auto order = std::find(goal.facing_tasks.begin(), roll_order, task->id());
+        if (order != roll_order) {roll_order = order; roll_task = candidate;}
+      }
+    }
+    if (!StpikTaskAccess::facing_equality(*task)) {continue;}
+    if (secondary->priority() <= task->priority()) {
+      return fail("NOMINAL_TASK_UNAVAILABLE", "RobotNominalTask must have lower priority than '" + task->id() + "'");
+    }
+    if (!candidate) {required_active.push_back(index);}
+  }
+  facing::RollTracking roll;
+  if (roll_task) {
+    roll.align_activate = roll_task->align_activate();
+    if (roll_task->mode() == FacingMode::SetBased) {roll.activate_at = roll_task->band().activate_at();}
+  }
   std::vector<TaskComputation> computations(snapshot.tasks.size());
   for (size_t i = 0; i < snapshot.tasks.size(); ++i) {snapshot.tasks[i]->prepare_computation(computations[i]);}
   const auto wall_start = std::chrono::steady_clock::now();
@@ -183,9 +232,14 @@ StpikAction::Result run_facing(
       std::chrono::duration<double>(time));
     double rate = 0.0;
     const double s = facing::progressAtTime(times, values, time, &rate);
-    if (!primary->set_facing_reference(
-        facing::referenceMessage(left_goal, right_goal, path, s, rate), reason))
-    {return fail("REFERENCE_REJECTED", reason);}
+    const auto reference = facing::referenceMessage(left_goal, right_goal, path, s, rate);
+    for (const auto & entry : facing_tasks) {
+      const auto & task = entry.second;
+      if (!task->set_facing_reference(reference, reason)) {
+        out.task_id = task->id();
+        return fail("REFERENCE_REJECTED", reason);
+      }
+    }
     sura_manipulation_actions::WholeBodyNominalSample sample;
     if (!nominal.sample(time, sample, reason)) {return fail("INVALID_NOMINAL", reason);}
     Eigen::VectorXd q(static_cast<Eigen::Index>(nominal_columns.size())), qd(q.size());
@@ -198,27 +252,37 @@ StpikAction::Result run_facing(
     {return fail("REFERENCE_REJECTED", "robot_nominal rejected its reference: " + reason);}
     snapshot.backend->update(state);
     TaskManager::update_tasks_into(snapshot.tasks, computations, state, *snapshot.backend);
-    if (!computations[primary_index].active)
-    {return fail("FACING_TASK_INACTIVE", "Facing task cannot be evaluated: " + computations[primary_index].status_message);}
-    const auto rows = facing::evaluate(
-      primary->side_state(*snapshot.backend, EndEffectorsFacingTask::Side::Left).pose,
-      primary->side_state(*snapshot.backend, EndEffectorsFacingTask::Side::Right).pose, {}, {},
-      left_goal, right_goal, path.sample(s), primary->min_distance());
-    if (!rows.valid || !rows.roll_valid)
-    {return fail("FACING_UNDEFINED", "Tools too close or facing roll undefined");}
-    const Vector6 tracking = rows.error;
-    std::copy(tracking.data(), tracking.data() + 6, out.tracking_error.begin());
     for (const auto & task : snapshot.tasks) {
       if (!StpikTaskAccess::safety(*task, state, options.numerical_tolerance, out)) {
         return fail(out.code, out.message.empty() ?
           "Safety constraint violated: " + out.task_id + "/" + out.constraint : out.message);
       }
     }
+    for (const size_t index : required_active) {
+      if (!computations[index].active) {
+        out.task_id = snapshot.tasks[index]->id();
+        return fail("FACING_TASK_INACTIVE", "Facing task cannot be evaluated: " + computations[index].status_message);
+      }
+    }
+    using Side = FacingTaskCommon::Side;
+    FrameState left, right;
+    if (!primary->side_state(*snapshot.backend, Side::Left, left, reason) ||
+      !primary->side_state(*snapshot.backend, Side::Right, right, reason))
+    {return fail("FACING_UNDEFINED", reason);}
+    const auto target = path.sample(s);
+    const auto rows = facing::evaluate(left.pose, right.pose, {}, {},
+      left_goal, right_goal, target, primary->min_distance());
+    if (!rows.valid || (roll.applies(rows) && !rows.roll_valid))
+    {return fail("FACING_UNDEFINED", "Tools too close or facing roll undefined");}
+    const Vector6 & tracking = rows.error;
+    std::copy(tracking.data(), tracking.data() + 6, out.tracking_error.begin());
     if (validate_tasks) {validate_tasks(computations);}
     if (observe) {observe(state, time);}
     if (!tracking.allFinite()) {return fail("NONFINITE_TRACKING", "Invalid facing tracking error");}
-    const double distance = path.sample(s).distance;
-    const Vector6 path_band = ramp.apply(path_tolerance, distance, s, 5);
+    Vector6 path_band = ramp.apply(path_tolerance, target.distance, s, 5);
+    Vector6 goal_band = ramp.apply(goal_tolerance, target.distance, s, 5);
+    roll.apply(rows, path_band);
+    roll.apply(rows, goal_band);
     if (time == 0.0 && !within(tracking, path_band, options.numerical_tolerance)) {
       return fail("INITIAL_STATE_MISMATCH", "Facing path start does not match the controller snapshot");
     }
@@ -251,8 +315,7 @@ StpikAction::Result run_facing(
       return fail(rank_deficient ? "TRACKING_SINGULARITY" : "PATH_TRACKING",
         "Facing path tolerance exceeded");
     }
-    if (time >= duration &&
-      within(tracking, ramp.apply(goal_tolerance, distance, s, 5), options.numerical_tolerance))
+    if (time >= duration && within(tracking, goal_band, options.numerical_tolerance))
     {
       out.outcome = StpikAction::Result::SUCCESS; out.code = "SUCCESS";
       out.message = "Offline Task Priority simulation reached the facing goal within all constraints";

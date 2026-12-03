@@ -9,6 +9,7 @@
 namespace task_priority_kinematic_control
 {
 using StpikAction = sura_manipulation_actions::action::CheckCartesianTrajectory;
+class FacingTaskCommon;
 
 struct StpikOptions
 {
@@ -94,6 +95,7 @@ public:
   static bool tilt_bounds(const std::vector<std::shared_ptr<TaskBase>> & tasks,
     Eigen::Vector2d & lower, Eigen::Vector2d & upper);
   static void bind(TaskBase &, const TaskContext &);
+  static bool facing_equality(const FacingTaskCommon &);
   // Called only on cloned tasks after their update; reads the same safety metrics.
   static bool safety(const TaskBase &, const WholeBodyState &, double tolerance,
     StpikAction::Result &);

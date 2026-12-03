@@ -379,7 +379,10 @@ private:
     if (selected_ < 0) {throw std::runtime_error("Selected tool task is unavailable: " + goal_.task_id);}
     if (facing_) {
       facing_task_ = std::dynamic_pointer_cast<EndEffectorsFacingTask>(probe.tasks[static_cast<size_t>(selected_)]);
-      if (!facing_task_) {throw std::runtime_error("Facing planning needs an EndEffectorsFacingTask: " + goal_.task_id);}
+      if (!facing_task_) {
+        throw std::runtime_error("optimize_trajectory_nominal requires the legacy EndEffectorsFacingTask; "
+                "split facing tasks are unsupported for this mode (selected '" + goal_.task_id + "')");
+      }
       min_distance_ = facing_task_->min_distance();
     }
     if (nominal_ < 0) {throw std::runtime_error("No RobotNominalTask (robot_nominal) is configured");}
