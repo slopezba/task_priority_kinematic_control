@@ -21,7 +21,8 @@ PostureAction::PostureAction(
       {"orientation_tolerance", 0.035}, {"joint_tolerance", 0.035},
       {"equality_tolerance", 0.02},
       {"stabilize_weight", 1}, {"self_collision_weight", 1}, {"activation_penalty", 100},
-      {"obstacle_activation_distance", 0.02}})
+      {"obstacle_activation_distance", 0.02}, {"facing_distance_band", 0.03},
+      {"facing_distance_weight", 1}, {"facing_roll_weight", 1}})
   {
     auto name = "posture." + pair.first;
     if (!node_->has_parameter(name)) {node_->declare_parameter(name, pair.second);}
@@ -80,6 +81,9 @@ PostureOptions PostureAction::settings() const
     value("stabilize_weight", true), value("self_collision_weight", true),
     value("activation_penalty"), value("obstacle_activation_distance")};
   options.equality_tolerance = value("equality_tolerance");
+  options.facing_distance_band = value("facing_distance_band", true);
+  options.facing_distance_weight = value("facing_distance_weight", true);
+  options.facing_roll_weight = value("facing_roll_weight", true);
   if (options.active_penalty <= 1 || options.obstacle_activation_distance >= options.collision_buffer) {
     throw std::runtime_error(
       "posture.activation_penalty must exceed 1 and obstacle_activation_distance must be below collision_buffer");
@@ -177,10 +181,12 @@ void PostureAction::run(const std::shared_ptr<Handle> & h)
   auto canceled = [&] {return cancel_.load() || h->is_canceling() || !rclcpp::ok();};
   try {
     const auto & g = *h->get_goal();
-    if (!g.facing_path.points.empty()) {
+    if (!g.facing_path.points.empty() && g.operation != g.PLAN) {
+      throw std::runtime_error("Facing posture preparation is PLAN only");
+    }
+    if (!g.facing_path.points.empty() && g.full_trajectory) {
       // End-effectors facing: the whole trajectory starts at the measured posture, so there
       // is no repositioning to apply; only PLAN is defined.
-      if (g.operation != g.PLAN) {throw std::runtime_error("Facing nominal plans have no APPLY step");}
       plan_.reset();
       nominal_.reset();
       StpikSnapshot snapshot;
@@ -240,8 +246,8 @@ void PostureAction::run(const std::shared_ptr<Handle> & h)
       }
       p.summary.preparation_id =
         static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-      plan_ = std::move(p);
-      r->proposal = plan_->summary;
+      r->proposal = p.summary;
+      if (g.facing_path.points.empty()) {plan_ = std::move(p);}
     } else {
       if (!plan_ || !g.preparation_id || plan_->summary.preparation_id != g.preparation_id ||
         g.trajectory != plan_->request.trajectory || g.task_id != plan_->request.task_id ||

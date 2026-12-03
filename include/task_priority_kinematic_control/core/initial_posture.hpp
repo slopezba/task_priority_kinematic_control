@@ -18,6 +18,8 @@ struct PostureOptions
   // Verification only: posture search checks equality tasks with this; the optimizer keeps them exact.
   // Set from posture.equality_tolerance; nominal planning overrides it with posture.nominal.equality_tolerance.
   double equality_tolerance = 1e-3;
+  double facing_distance_band = 0.03;
+  double facing_distance_weight = 1, facing_roll_weight = 1;
 };
 struct PosturePlan
 {

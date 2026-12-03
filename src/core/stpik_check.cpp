@@ -118,12 +118,15 @@ StpikAction::Result run_facing(
   std::vector<Eigen::Index> nominal_columns;
   std::vector<double> times;
   const auto & values = goal.nominal_progress;
+  const bool has_nominal = !geometric || !goal.nominal_joints.points.empty() ||
+    !goal.nominal_base.points.empty();
   if (geometric) {
-    if (!goal.nominal_joints.points.empty() || !goal.nominal_base.points.empty() || !values.empty()) {
-      return fail("INVALID_TRAJECTORY", "Geometric facing timing cannot include a nominal trajectory");
+    if (!values.empty()) {
+      return fail("INVALID_TRAJECTORY", "Geometric facing timing supplies the progress profile");
     }
     if (!timing.init(goal.facing_timing, reason)) {return fail("INVALID_TRAJECTORY", reason);}
-  } else {
+  }
+  if (has_nominal) {
     if (!nominal.init(goal.nominal_joints, goal.nominal_base, reason)) {return fail("INVALID_NOMINAL", reason);}
     if (nominal.frame() != snapshot.model->world_frame()) {
       return fail("FRAME_MISMATCH", "Nominal trajectory must use the Task Priority world frame");
@@ -140,11 +143,17 @@ StpikAction::Result run_facing(
       if (times.size() > 1 && times.back() <= times[times.size() - 2])
       {return fail("INVALID_TRAJECTORY", "Joint trajectory times must increase");}
     }
-    if (times.size() < 2 || times.front() != 0.0 || values.size() != times.size())
-    {return fail("INVALID_TRAJECTORY", "Facing needs a timed nominal trajectory with one progress per point");}
-    for (size_t i = 0; i < values.size(); ++i) {
-      if (!std::isfinite(values[i]) || values[i] < 0.0 || values[i] > 1.0 || (i && values[i] < values[i - 1]))
-      {return fail("INVALID_TRAJECTORY", "nominal_progress must be nondecreasing in [0, 1]");}
+    if (geometric) {
+      if (times.size() < 2 || times.front() != 0.0 ||
+        std::abs(nominal.duration() - timing.phases().front().duration) > 1e-8)
+      {return fail("INVALID_NOMINAL", "Joint transition must span the first facing phase");}
+    } else {
+      if (times.size() < 2 || times.front() != 0.0 || values.size() != times.size())
+      {return fail("INVALID_TRAJECTORY", "Facing needs a timed nominal trajectory with one progress per point");}
+      for (size_t i = 0; i < values.size(); ++i) {
+        if (!std::isfinite(values[i]) || values[i] < 0.0 || values[i] > 1.0 || (i && values[i] < values[i - 1]))
+        {return fail("INVALID_TRAJECTORY", "nominal_progress must be nondecreasing in [0, 1]");}
+      }
     }
   }
   Vector6 path_tolerance, goal_tolerance;
@@ -173,6 +182,13 @@ StpikAction::Result run_facing(
   // Both references expire on the simulated monotonic time.
   TaskContext context{snapshot.model, snapshot.backend, {}, [simulated_time]() {return *simulated_time;}};
   for (auto & task : snapshot.tasks) {StpikTaskAccess::bind(*task, context);}
+  if (goal.simulate_tasks_enabled) {
+    for (const auto & task : snapshot.tasks) {
+      if (std::find(goal.facing_disabled_tasks.begin(), goal.facing_disabled_tasks.end(), task->id()) !=
+        goal.facing_disabled_tasks.end())
+      {task->set_enabled(false);}
+    }
+  }
   std::shared_ptr<FacingTaskCommon> primary;
   size_t primary_index = 0;
   std::vector<std::pair<size_t, std::shared_ptr<FacingTaskCommon>>> facing_tasks;
@@ -198,7 +214,7 @@ StpikAction::Result run_facing(
         [&id](const auto & entry) {return entry.second->id() == id;}))
     {return fail("FACING_TASK_UNAVAILABLE", "Expected an enabled facing task '" + id + "'");}
   }
-  if (!geometric) {
+  if (has_nominal) {
     if (goal.simulate_tasks_enabled && secondary && !secondary->enabled()) {secondary->set_enabled(true);}
     if (!secondary || !secondary->enabled()) {
       return fail("NOMINAL_TASK_UNAVAILABLE", "An enabled RobotNominalTask is required");
@@ -209,12 +225,7 @@ StpikAction::Result run_facing(
   const FacingRollTask * roll_task = nullptr;
   auto roll_order = goal.facing_tasks.end();
   for (const auto & [index, task] : facing_tasks) {
-    const auto * distance = dynamic_cast<const FacingDistanceTask *>(task.get());
-    if ((distance && distance->mode() == FacingMode::SetBased &&
-      distance->measure_type() == FacingDistanceTask::Measure::Euclidean) ||
-      std::find(goal.facing_guard_tasks.begin(), goal.facing_guard_tasks.end(), task->id()) !=
-      goal.facing_guard_tasks.end())
-    {continue;}
+    if (StpikTaskAccess::facing_guard(*task, goal.facing_guard_tasks)) {continue;}
     followers.push_back(task);
     const auto * candidate = dynamic_cast<const FacingRollTask *>(task.get());
     if (candidate) {
@@ -226,7 +237,7 @@ StpikAction::Result run_facing(
       }
     }
     if (!StpikTaskAccess::facing_equality(*task)) {continue;}
-    if (!geometric && secondary->priority() <= task->priority()) {
+    if (has_nominal && secondary->priority() <= task->priority()) {
       return fail("NOMINAL_TASK_UNAVAILABLE", "RobotNominalTask must have lower priority than '" + task->id() + "'");
     }
     if (!candidate) {required_active.push_back(index);}
@@ -243,6 +254,7 @@ StpikAction::Result run_facing(
   const double duration = geometric ? timing.duration() : times.back();
   const double end = duration + goal.goal_time_tolerance;
   const auto ramp = facing::rampFromMessage(goal.facing_path);
+  const std::vector<bool> no_nominal_rows(6 + state.joint_positions.size(), false);
   double time = 0.0;
   while (true) {
     out.time_from_start = time;
@@ -265,7 +277,7 @@ StpikAction::Result run_facing(
         return fail("REFERENCE_REJECTED", reason);
       }
     }
-    if (!geometric) {
+    if (has_nominal) {
       sura_manipulation_actions::WholeBodyNominalSample sample;
       if (!nominal.sample(time, sample, reason)) {return fail("INVALID_NOMINAL", reason);}
       Eigen::VectorXd q(static_cast<Eigen::Index>(nominal_columns.size())), qd(q.size());
@@ -273,8 +285,11 @@ StpikAction::Result run_facing(
         q(j) = sample.joints(nominal_columns[static_cast<size_t>(j)]);
         qd(j) = sample.joint_velocities(nominal_columns[static_cast<size_t>(j)]);
       }
+      if (geometric && time == nominal.duration() &&
+        (q - state.joint_positions).lpNorm<Eigen::Infinity>() > facing::kTransitionJointTolerance)
+      {return fail("POSTURE_NOT_REACHED", "Joint transition did not reach the proposed posture");}
       if (!apply_robot_nominal_reference(snapshot.tasks, *secondary, sample.base, sample.base_rates, q, qd,
-          reason, goal.nominal_activation))
+          reason, geometric && time >= nominal.duration() ? no_nominal_rows : goal.nominal_activation))
       {return fail("REFERENCE_REJECTED", "robot_nominal rejected its reference: " + reason);}
     }
     snapshot.backend->update(state);
@@ -313,6 +328,14 @@ StpikAction::Result run_facing(
     if (time == 0.0 && !within(tracking, path_band, options.numerical_tolerance)) {
       return fail("INITIAL_STATE_MISMATCH", "Facing path start does not match the controller snapshot");
     }
+    if (options.fixed_base) {
+      const auto base_dofs = snapshot.model->base_dofs();
+      for (auto & computation : computations) {
+        if (computation.jacobian.cols() == dofs) {
+          computation.jacobian.leftCols(base_dofs).setZero();
+        }
+      }
+    }
     HierarchySolver::Diagnostic diagnostic;
     auto command = snapshot.solver.solve(computations, &diagnostic, options.singular_value_tolerance, nullptr);
     if (!diagnostic.valid) {
@@ -326,7 +349,10 @@ StpikAction::Result run_facing(
       diagnostic.minimum_singular_values[primary_index]);
     TaskManager::finalize_tasks_command(snapshot.tasks, computations, *snapshot.model,
       command, state.ros_time_ns);
-    const auto & velocity = command.generalized_velocity;
+    auto & velocity = command.generalized_velocity;
+    if (options.fixed_base && velocity.size() == dofs) {
+      velocity.head(snapshot.model->base_dofs()).setZero();
+    }
     if (velocity.size() != dofs || !velocity.allFinite()) {
       return fail("NONFINITE_COMMAND", "Invalid final generalized velocity");
     }
@@ -356,7 +382,8 @@ StpikAction::Result run_facing(
         "Facing goal not reached within the configured convergence allowance");
     }
     if (progress) {progress(time, end);}
-    const double boundary = time < duration ? duration : end;
+    const double boundary = geometric && has_nominal && time < nominal.duration() ?
+      nominal.duration() : (time < duration ? duration : end);
     const double next = boundary - (time + options.dt) < 1e-12 ? boundary : time + options.dt;
     const double step = next - time;
     if (!(step > 0.0)) {return fail("INVALID_TIME_STEP", "Simulation cannot advance time");}

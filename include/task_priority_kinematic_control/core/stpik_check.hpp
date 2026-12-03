@@ -29,6 +29,7 @@ struct StpikOptions
   double snapshot_orientation_tolerance = 0.01;
   double rejoin_position_tolerance = 0.005;
   double rejoin_orientation_tolerance = 0.01;
+  bool fixed_base = false;  // Used by the arms-only posture rollout.
   bool valid(std::string & reason) const;
   std::string configuration_key() const;
 };
@@ -72,6 +73,8 @@ struct PostureSafetyCosts
   double joints = 0.0;
   double stabilize = 0.0;
   double self_collision = 0.0;
+  double facing_distance = 0.0;
+  double facing_roll = 0.0;
 };
 
 // Distance to the hard safety boundary, activation distance, and preventive distance.
@@ -81,6 +84,9 @@ double posture_limit_cost(
 
 class StpikTaskAccess
 {
+  static std::vector<PreventiveMargin> facing_preventive_margins(
+    const TaskBase &, double * cost = nullptr, double active_penalty = 0.0);
+
 public:
   // Caller serializes with the controller's task/state mutex. Never configures plugins.
   static StpikSnapshot capture(const WholeBodyState &, const std::shared_ptr<WholeBodyModel> &,
@@ -96,6 +102,7 @@ public:
     Eigen::Vector2d & lower, Eigen::Vector2d & upper);
   static void bind(TaskBase &, const TaskContext &);
   static bool facing_equality(const FacingTaskCommon &);
+  static bool facing_guard(const FacingTaskCommon &, const std::vector<std::string> &);
   // Called only on cloned tasks after their update; reads the same safety metrics.
   static bool safety(const TaskBase &, const WholeBodyState &, double tolerance,
     StpikAction::Result &);

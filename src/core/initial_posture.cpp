@@ -3,10 +3,16 @@
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/joint_nominal_task.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
+#include "sura_manipulation_actions/facing_messages.hpp"
 #include "sura_manipulation_actions/dense_qp.hpp"
+#include "sura_manipulation_actions/facing_timing.hpp"
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
-#include <algorithm>
+#include <optional>
+#include <random>
 #include <sstream>
 
 namespace task_priority_kinematic_control
@@ -16,6 +22,7 @@ namespace
 using V = Eigen::VectorXd;
 using M = Eigen::MatrixXd;
 using Pose = geometry_msgs::msg::Pose;
+namespace facing = sura_manipulation_actions::facing;
 constexpr double kUnboundedStep = 1e10;
 Pose message(const Eigen::Isometry3d & t)
 {
@@ -145,6 +152,27 @@ TaskList posture_command_tasks(const TaskList & tasks, const std::string & selec
 
 TaskList prepare_tasks(const TaskList & tasks, const WholeBodyModel & m, const Preparation::Goal & g)
 {
+  if (!g.facing_path.points.empty()) {
+    for (const auto & task : tasks) {
+      if (std::find(g.facing_disabled_tasks.begin(), g.facing_disabled_tasks.end(), task->id()) !=
+        g.facing_disabled_tasks.end())
+      {task->set_enabled(false);}
+    }
+    if (g.facing_tasks.empty() || g.facing_tasks.front() != g.task_id) {
+      throw std::runtime_error("Select the first facing follower as the posture geometry task");
+    }
+    TaskList followers;
+    for (const auto & id : g.facing_tasks) {
+      const auto task = std::dynamic_pointer_cast<FacingTaskCommon>(find(tasks, id));
+      if (!task) {throw std::runtime_error("Expected a facing task: " + id);}
+      task->set_enabled(true);
+      if (!StpikTaskAccess::facing_guard(*task, g.facing_guard_tasks)) {followers.push_back(task);}
+    }
+    if (followers.empty() || followers.front()->id() != g.task_id) {
+      throw std::runtime_error("Posture geometry task cannot be a facing guard");
+    }
+    return followers;
+  }
   if (g.tip_frame != m.left_tip_frame() && (!m.has_right_arm() || g.tip_frame != m.right_tip_frame())) {
     throw std::runtime_error("Unknown tool frame");
   }
@@ -444,6 +472,226 @@ std::string simulation_failure(const std::string & phase, const StpikAction::Res
   detail << "]";
   return detail.str();
 }
+void describe_configuration(
+  PostureSummary & summary, const WholeBodyModel & model, const WholeBodyState & target)
+{
+  summary.configuration.base.header.frame_id = model.world_frame();
+  summary.configuration.base.pose = message(pose_math::base_pose_from_state(target));
+  summary.configuration.joint_names = model.all_joint_names();
+  summary.configuration.positions.assign(target.joint_positions.data(),
+    target.joint_positions.data() + target.joint_positions.size());
+}
+
+struct FacingPostureSearch
+{
+  FacingPostureSearch(
+    StpikSnapshot & snapshot, const Preparation::Goal & goal, const PostureOptions & options)
+  : primary(std::dynamic_pointer_cast<FacingTaskCommon>(find(snapshot.tasks, goal.task_id))),
+    motion{goal.facing_motion_limits[1], goal.facing_motion_limits[0],
+      goal.facing_motion_limits[3], goal.facing_motion_limits[2]}
+  {
+    std::string reason;
+    if (!motion.valid() || !std::isfinite(goal.facing_angular_step) || goal.facing_angular_step <= 0 ||
+      !std::isfinite(goal.facing_orientation_fraction) || goal.facing_orientation_fraction < 0 ||
+      goal.facing_orientation_fraction >= 1 || !std::isfinite(goal.facing_orientation_phase_distance))
+    {throw std::runtime_error("Invalid geometric facing motion limits or staging");}
+    if (!facing::fromMessage(goal.facing_path, left_goal, right_goal, path, reason)) {
+      throw std::runtime_error(reason);
+    }
+    ramp = facing::rampFromMessage(goal.facing_path);
+    snapshot.backend->update(snapshot.initial_state);
+    measured = start_reference(*snapshot.backend);
+    band = ramp.apply(facing::Vector6(Eigen::Map<const facing::Vector6>(goal.path_tolerance.data())),
+      measured.distance, 0.0, 5);
+    band(5) = options.facing_distance_band;
+  }
+
+  std::pair<FrameState, FrameState> frames(const KinematicsBackend & backend) const
+  {
+    FrameState left, right;
+    std::string reason;
+    using Side = FacingTaskCommon::Side;
+    if (!primary->side_state(backend, Side::Left, left, reason) ||
+      !primary->side_state(backend, Side::Right, right, reason))
+    {throw std::runtime_error(reason);}
+    return {std::move(left), std::move(right)};
+  }
+
+  facing::Reference start_reference(const KinematicsBackend & backend) const
+  {
+    const auto [left, right] = frames(backend);
+    const auto & target = path.knots().back().reference;
+    facing::Reference start, unused;
+    std::string reason;
+    if (!facing::endpoints(left.pose, right.pose, left_goal, right_goal, target.roll, target.distance,
+        primary->min_distance(), start, unused, reason, false))
+    {throw std::runtime_error(reason);}
+    return start;
+  }
+
+  facing::Rows rows(const KinematicsBackend & backend) const
+  {
+    const auto [left, right] = frames(backend);
+    return facing::evaluate(left.pose, right.pose, left.jacobian, right.jacobian,
+      left_goal, right_goal, measured, primary->min_distance());
+  }
+
+  bool within(const facing::Rows & geometry, double epsilon) const
+  {
+    return geometry.valid &&
+           (geometry.error.head<4>().cwiseAbs().array() <= band.head<4>().array() + epsilon).all() &&
+           std::abs(geometry.error(5)) <= band(5) + epsilon;
+  }
+
+  std::shared_ptr<FacingTaskCommon> primary;
+  facing::MotionLimits motion;
+  facing::PureAxis left_goal, right_goal;
+  facing::Path path;
+  facing::ToleranceRamp ramp;
+  facing::Reference measured;
+  facing::Vector6 band;
+};
+
+PostureSummary evaluate_facing(
+  const PosturePlan & p, const FacingPostureSearch & facing_search, const WholeBodyState & target,
+  Scene & scene, const V & lower, const V & upper, const StpikCheck::Canceled & canceled)
+{
+  auto sim = clone(p.snapshot);
+  sim.initial_state = with_coordinates(target, coords(target));
+  sim.backend->update(sim.initial_state);
+  if (!facing_search.within(facing_search.rows(*sim.backend), p.simulation.numerical_tolerance) ||
+    (target.joint_positions.array() < lower.array()).any() ||
+    (target.joint_positions.array() > upper.array()).any() ||
+    !scene.within_model_limits(target, V::Zero(lower.size())))
+  {throw std::runtime_error("Candidate violates initial facing or joint bounds");}
+
+  auto check = tracking(p.request);
+  const auto & request = p.request;
+  const auto start = facing_search.start_reference(*sim.backend);
+  const auto knots = facing::stagedKnots(start, facing_search.path.knots().back().reference,
+    request.facing_orientation_fraction, nullptr, request.facing_angular_step, 0.002, 1,
+    request.facing_orientation_phase_distance);
+  check.facing_path = facing::toMessage(facing_search.left_goal, facing_search.right_goal,
+    knots, facing_search.ramp);
+  for (size_t i = 1; i < knots.size(); ++i) {
+    check.facing_timing.push_back(facing::phaseTiming(knots[i - 1], knots[i], facing_search.motion));
+  }
+  check.facing_tasks = request.facing_tasks;
+  check.facing_guard_tasks = request.facing_guard_tasks;
+
+  // Match the arm holds after the joint transition. The nominal task itself has no active rows.
+  if (const auto nominal = find_robot_nominal_task(sim.tasks)) {
+    const V x = coords(target);
+    std::string reason;
+    if (!apply_robot_nominal_reference(sim.tasks, *nominal, x.head<6>(),
+        Eigen::Matrix<double, 6, 1>::Zero(), target.joint_positions,
+        V::Zero(target.joint_positions.size()), reason, std::vector<bool>(x.size(), false)))
+    {throw std::runtime_error(reason);}
+  }
+
+  PostureSummary out;
+  out.minimum_clearance = out.minimum_joint_margin = std::numeric_limits<double>::infinity();
+  auto simulation = p.simulation;
+  simulation.fixed_base = true;
+  const auto & options = p.options;
+  const auto tasks = sim.tasks;
+  const auto report = StpikCheck::run(std::move(sim), check, simulation, canceled, {},
+    [&](const WholeBodyState & state, double) {
+      const double clearance = scene.clearance(state);
+      if (!(clearance > 0.0)) {throw std::runtime_error(scene.collision_diagnostic());}
+      out.minimum_clearance = std::min(out.minimum_clearance, clearance);
+      out.minimum_joint_margin = std::min(out.minimum_joint_margin,
+        std::min((state.joint_positions - lower).minCoeff(),
+          (upper - state.joint_positions).minCoeff()));
+      out.peak_tilt = std::max(out.peak_tilt, state.base_rpy.head<2>().norm());
+      for (const auto & task : tasks) {
+        const auto cost = StpikTaskAccess::posture_safety_costs(*task, state, options.active_penalty);
+        out.cost += simulation.dt * (options.joints * cost.joints +
+          options.self_collision * cost.self_collision +
+          options.facing_distance_weight * cost.facing_distance +
+          options.facing_roll_weight * cost.facing_roll);
+      }
+    });
+  if (report.outcome != report.SUCCESS) {
+    throw std::runtime_error(simulation_failure("Facing rollout failed", report));
+  }
+  out.minimum_clearance = std::min(out.minimum_clearance, report.minimum_clearance);
+  const V delta = target.joint_positions - p.snapshot.initial_state.joint_positions;
+  out.cost += options.movement * (delta.array() / (upper - lower).array()).matrix().squaredNorm();
+  describe_configuration(out, *p.snapshot.model, target);
+  return out;
+}
+
+void search_facing(
+  const PosturePlan & p, StpikSnapshot & workspace, const FacingPostureSearch & facing_search,
+  const V & lower, const V & upper, const StpikCheck::Canceled & stop,
+  const std::function<bool(const WholeBodyState &)> & attempt)
+{
+  const auto count = lower.size();
+  const M identity = M::Identity(count, count);
+  const std::array<int, 5> rows{0, 1, 2, 3, 5};
+  std::mt19937 random(7);
+  std::normal_distribution<double> normal;
+  for (double radius = p.options.radius; radius >= p.options.radius / 8 && !stop(); radius *= 0.5) {
+    const auto center = p.target;
+    const auto try_step = [&](const V & proposal) {
+        auto candidate = center;
+        candidate.joint_positions = (center.joint_positions + proposal).cwiseMax(lower).cwiseMin(upper);
+        for (int iteration = 0; iteration < 6 && !stop(); ++iteration) {
+          workspace.backend->update(candidate);
+          const auto geometry = facing_search.rows(*workspace.backend);
+          if (!geometry.valid) {return;}
+          if (facing_search.within(geometry, p.simulation.numerical_tolerance)) {
+            if (!candidate.joint_positions.isApprox(center.joint_positions, 1e-5)) {attempt(candidate);}
+            return;
+          }
+          M a(count + rows.size(), count);
+          a.topRows(count) = identity;
+          V lb(a.rows()), ub(a.rows());
+          lb.head(count) = lower.cwiseMax((center.joint_positions.array() - radius).matrix()) -
+            candidate.joint_positions;
+          ub.head(count) = upper.cwiseMin((center.joint_positions.array() + radius).matrix()) -
+            candidate.joint_positions;
+          for (size_t i = 0; i < rows.size(); ++i) {
+            const int row = rows[i];
+            a.row(count + i) = geometry.jacobian.row(row).tail(count);
+            // Leave room for nonlinear curvature at the projected boundary.
+            const double tolerance = 0.8 * facing_search.band(row);
+            lb(count + i) = geometry.error(row) - tolerance;
+            ub(count + i) = geometry.error(row) + tolerance;
+          }
+          V correction;
+          if (!sura_manipulation_actions::qp::solveQp(
+              identity, V::Zero(count), a, lb, ub, 0.05, correction)) {return;}
+          candidate.joint_positions += correction;
+        }
+      };
+    // First move inward along threatened margins, then poll mixed and individual joint directions.
+    workspace.backend->update(center);
+    V inward = V::Zero(count);
+    for (const auto & task : workspace.tasks) {
+      task->update(center, *workspace.backend);
+      for (const auto & margin : StpikTaskAccess::preventive_margins(*task, center)) {
+        if (margin.deficit > 0.0 && margin.gradient.norm() > 1e-9) {
+          inward -= margin.deficit * margin.gradient.tail(count).transpose().normalized();
+        }
+      }
+    }
+    if (inward.norm() > 1e-9) {try_step(radius * inward.normalized());}
+    for (int sample = 0; sample < 6 && !stop(); ++sample) {
+      V direction(count);
+      for (Eigen::Index j = 0; j < count; ++j) {direction(j) = normal(random);}
+      try_step(radius * direction.normalized());
+    }
+    for (Eigen::Index j = 0; j < count && !stop(); ++j) {
+      for (const double sign : {1., -1.}) {
+        if (stop()) {break;}
+        try_step(sign * radius * V::Unit(count, j));
+      }
+    }
+  }
+}
+
 PostureSummary evaluate(
   const PosturePlan & p, const WholeBodyState & target, Scene & scene,
   const V & lower, const V & upper, const StpikCheck::Canceled & canceled,
@@ -563,12 +811,7 @@ PostureSummary evaluate(
     p.options.stabilize * safety_costs.stabilize +
     p.options.self_collision * safety_costs.self_collision +
     p.options.clearance * obstacle_cost;
-  out.configuration.base.header.frame_id = p.snapshot.model->world_frame();
-  out.configuration.base.pose = message(pose_math::base_pose_from_state(target));
-  out.configuration.joint_names = p.snapshot.model->all_joint_names();
-  out.configuration.positions.assign(
-    target.joint_positions.data(),
-    target.joint_positions.data() + lower.size());
+  describe_configuration(out, *p.snapshot.model, target);
   return out;
 }
 }
@@ -580,12 +823,15 @@ PosturePlan optimize_posture(
   if (!s.unavailable_reason.empty() || !s.model || !s.backend) {
     throw std::runtime_error("Snapshot unavailable: " + s.unavailable_reason);
   }
+  const bool facing = !goal.facing_path.points.empty();
   V lo, hi;
   if (!StpikTaskAccess::joint_bounds(s.tasks, lo, hi) || lo.size() != s.initial_state.joint_positions.size() ||
-    lo.size() == 0 || s.model->active_base_dofs() != std::vector<int>({0, 1, 2, 3, 4, 5}))
+    lo.size() == 0 || (facing ? !s.model->has_right_arm() :
+    s.model->active_base_dofs() != std::vector<int>({0, 1, 2, 3, 4, 5})))
   {
     throw std::runtime_error(
-            "Full floating base and both arms with enabled finite joint limits are required");
+      facing ? "Facing posture search requires both arms with enabled finite joint limits" :
+      "Full floating base and both arms with enabled finite joint limits are required");
   }
   if (!s.initial_state.navigation_valid || !s.initial_state.joints_valid ||
     !coords(s.initial_state).allFinite() || !s.initial_state.joint_velocities.allFinite())
@@ -595,7 +841,13 @@ PosturePlan optimize_posture(
   auto preflight = clone(s);
   const auto commands = prepare_tasks(preflight.tasks, *s.model, goal);
   // Initialize any unset higher-priority goals at the measured starting state.
-  update_higher_tasks(preflight, s.initial_state, goal.task_id);
+  std::optional<FacingPostureSearch> facing_search;
+  if (facing) {
+    prepare_tasks(s.tasks, *s.model, goal);
+    facing_search.emplace(preflight, goal, limits);
+  } else {
+    update_higher_tasks(preflight, s.initial_state, goal.task_id);
+  }
   Scene scene(goal, *s.model);
   PosturePlan p;
   p.snapshot = std::move(s);
@@ -612,7 +864,8 @@ PosturePlan optimize_posture(
   auto attempt = [&](const WholeBodyState & candidate) {
       feedback(++calls);
       try {
-        auto report = evaluate(p, candidate, scene, lo, hi, stop);
+        auto report = facing ? evaluate_facing(p, *facing_search, candidate, scene, lo, hi, stop) :
+          evaluate(p, candidate, scene, lo, hi, stop);
         ++completed;
         if (!feasible || report.cost + 1e-6 < p.summary.cost) {
           feasible = true;
@@ -635,10 +888,13 @@ PosturePlan optimize_posture(
   if (attempt(start)) {baseline = true; initial_cost = p.summary.cost;}
   else {baseline_failure = last.empty() ? "evaluation interrupted before completion" : last;}
   const V origin = coords(start);
+  if (facing && !(feasible && p.summary.cost <= 1e-12)) {
+    search_facing(p, preflight, *facing_search, lo, hi, stop, attempt);
+  }
   const int n = origin.size();
   const M identity = M::Identity(n, n);
   for (double radius = limits.radius;
-    !commands.empty() && radius >= limits.radius / 8 && !stop() &&
+    !facing && !commands.empty() && radius >= limits.radius / 8 && !stop() &&
     !(feasible && p.summary.cost <= 1e-12);
     radius *= 0.5)
   {
