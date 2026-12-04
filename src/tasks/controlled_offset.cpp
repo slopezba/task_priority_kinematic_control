@@ -24,10 +24,17 @@ void apply_tool_offset(FrameState & frame, const Eigen::Isometry3d & offset)
 
 ControlledOffset::ControlledOffset(const ControlledOffset & other)
 {
+  freeze_from(other, std::nullopt);
+}
+
+void ControlledOffset::freeze_from(const ControlledOffset & other,
+  std::optional<Clock::time_point> reference)
+{
   std::scoped_lock lock(other.mutex_);
   supported_ = other.supported_;
   use_ = other.use_;
-  valid_ = other.fresh_locked();
+  valid_ = other.valid_;
+  frozen_stale_ = valid_ && !other.fresh_locked(reference);
   received_ = other.received_;
   clock_ = other.clock_;
   offset_ = other.offset_;
@@ -52,13 +59,14 @@ void ControlledOffset::configure(const std::string & frame, bool supported, bool
   timeout_ = timeout;
   clock_ = now;
   valid_ = false;
+  frozen_stale_ = false;
   capture_pending_ = false;
 }
 
-bool ControlledOffset::fresh_locked() const
+bool ControlledOffset::fresh_locked(std::optional<Clock::time_point> reference) const
 {
-  return valid_ && (timeout_ == 0.0 ||
-    std::chrono::duration<double>(now() - received_).count() <= timeout_);
+  return valid_ && !frozen_stale_ && (timeout_ == 0.0 ||
+    std::chrono::duration<double>((reference ? *reference : now()) - received_).count() <= timeout_);
 }
 
 bool ControlledOffset::use() const
@@ -86,6 +94,7 @@ bool ControlledOffset::set(const Eigen::Isometry3d & offset)
   offset_ = offset;
   received_ = now();
   valid_ = true;
+  frozen_stale_ = false;
   return true;
 }
 

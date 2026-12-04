@@ -44,6 +44,10 @@ public:
     offsets_.clear();
     tasks_.clear();
     listener_.reset();
+    // Keep offsets runnable while a controller callback is taking an offline snapshot.
+    if (!offset_callback_group_) {
+      offset_callback_group_ = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    }
     buffer_ = std::make_unique<tf2_ros::Buffer>(node->get_clock());
     listener_ = std::make_unique<tf2_ros::TransformListener>(*buffer_);
     for (const auto & task : tasks) {
@@ -158,6 +162,7 @@ private:
 
   mutable std::mutex callback_mutex_;
   std::atomic_bool active_{false};
+  rclcpp::CallbackGroup::SharedPtr offset_callback_group_;
   std::unique_ptr<tf2_ros::Buffer> buffer_;
   std::unique_ptr<tf2_ros::TransformListener> listener_;
   std::map<std::string, std::weak_ptr<PoseTaskCommon>> tasks_;
@@ -178,6 +183,8 @@ private:
   {
     // Locking the alias keeps the owning task alive while accessing its member.
     std::weak_ptr<ControlledOffset> weak = std::shared_ptr<ControlledOffset>(owner, &point);
+    rclcpp::SubscriptionOptions options;
+    options.callback_group = offset_callback_group_;
     auto subscription = node->template create_subscription<geometry_msgs::msg::PoseStamped>(
       prefix + "offset", rclcpp::QoS(1),
       [this, weak, prefix, clock = node->get_clock(), logger = node->get_logger()](
@@ -204,7 +211,7 @@ private:
         transform.translation() = Eigen::Vector3d(p.x, p.y, p.z);
         transform.linear() = q.normalized().toRotationMatrix();
         offset->set(transform);
-      });
+      }, options);
     auto publisher = node->template create_publisher<std_msgs::msg::Bool>(
       prefix + "use_offset", rclcpp::QoS(1).reliable().transient_local());
     offsets_.push_back({weak, subscription, publisher, std::nullopt});

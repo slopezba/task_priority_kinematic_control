@@ -5,6 +5,7 @@
 #include "sura_manipulation_actions/action/check_cartesian_trajectory.hpp"
 #include <chrono>
 #include <functional>
+#include <optional>
 
 namespace task_priority_kinematic_control
 {
@@ -89,9 +90,11 @@ class StpikTaskAccess
 
 public:
   // Caller serializes with the controller's task/state mutex. Never configures plugins.
+  // When supplied, request time bounds offset age even if taking the snapshot was delayed.
   static StpikSnapshot capture(const WholeBodyState &, const std::shared_ptr<WholeBodyModel> &,
     const KinematicsBackendPtr &, const HierarchySolver &,
-    const std::vector<std::shared_ptr<TaskBase>> &, const std::string & streamed_pose = {});
+    const std::vector<std::shared_ptr<TaskBase>> &, const std::string & streamed_pose = {},
+    std::optional<std::chrono::steady_clock::time_point> request_time = std::nullopt);
   static bool compatible(const StpikSnapshot &, const WholeBodyState &, const WholeBodyModel &,
     const KinematicsBackend *,
     const HierarchySolver &, const std::vector<std::shared_ptr<TaskBase>> &,

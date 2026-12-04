@@ -16,7 +16,7 @@ class StpikCheckIO
 {
 public:
   using Handle = rclcpp_action::ServerGoalHandle<StpikAction>;
-  using Capture = std::function<StpikSnapshot(const std::string &)>;
+  using Capture = std::function<StpikSnapshot(const std::string &, std::chrono::steady_clock::time_point)>;
   using Validate = std::function<bool(const StpikSnapshot &, const StpikOptions &, std::string &)>;
   ~StpikCheckIO()
   {
@@ -104,14 +104,16 @@ public:
     HierarchySolver & solver, std::unique_ptr<TaskManager> & manager,
     std::function<bool()> ready)
   {
-    configure(node, [&mutex, &state, &model, &backend, &solver, &manager, ready](const std::string & streamed_pose) {
+    configure(node, [&mutex, &state, &model, &backend, &solver, &manager, ready](
+        const std::string & streamed_pose, std::chrono::steady_clock::time_point request_time) {
         std::scoped_lock lock(mutex);
         if (!ready() || !manager || !backend || !model) {
           StpikSnapshot unavailable;
           unavailable.unavailable_reason = "Controller is inactive, busy, changing parameters or has stale state";
           return unavailable;
         }
-        return StpikTaskAccess::capture(state, model, backend, solver, manager->tasks(), streamed_pose);
+        return StpikTaskAccess::capture(state, model, backend, solver, manager->tasks(),
+          streamed_pose, request_time);
       }, [&mutex, &state, &model, &backend, &solver, &manager, ready](
         const StpikSnapshot & snapshot, const StpikOptions & settings, std::string & reason) {
         std::scoped_lock lock(mutex);

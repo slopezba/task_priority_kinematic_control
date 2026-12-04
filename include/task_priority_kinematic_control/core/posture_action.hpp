@@ -22,12 +22,12 @@ public:
   void interrupt() {cancel_ = true;}
 
 private:
-  void run(const std::shared_ptr<Handle> &);
+  void run(const std::shared_ptr<Handle> &, std::chrono::steady_clock::time_point request_time);
   PostureOptions settings() const;
   NominalOptions nominal_settings() const;
   void fill_nominal(const NominalPlan &, Preparation::Result &) const;
   void apply(PosturePlan &, const Preparation::Goal &, const StpikCheck::Canceled &,
-    bool check_trajectory = true);
+    std::chrono::steady_clock::time_point request_time, bool check_trajectory);
   PosturePlan nominal_posture_plan(StpikSnapshot, const Preparation::Goal &, const StpikOptions &,
     const PostureOptions &, const NominalPlan &) const;
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;

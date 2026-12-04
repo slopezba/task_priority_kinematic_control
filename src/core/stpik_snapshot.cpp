@@ -546,7 +546,8 @@ std::string StpikTaskAccess::configuration(const WholeBodyModel & model,
 StpikSnapshot StpikTaskAccess::capture(const WholeBodyState & state,
   const std::shared_ptr<WholeBodyModel> & model, const KinematicsBackendPtr & backend,
   const HierarchySolver & solver, const std::vector<std::shared_ptr<TaskBase>> & tasks,
-  const std::string & streamed_pose)
+  const std::string & streamed_pose,
+  std::optional<std::chrono::steady_clock::time_point> request_time)
 {
   StpikSnapshot out;
   out.initial_state = state;
@@ -565,6 +566,17 @@ StpikSnapshot StpikTaskAccess::capture(const WholeBodyState & state,
     auto isolated = copy(*task, out.unavailable_reason);
     if (!out.unavailable_reason.empty()) {break;}
     if (isolated) {
+      if (request_time) {
+        if (auto * facing = dynamic_cast<FacingTaskCommon *>(isolated.get())) {
+          const auto & source = static_cast<const FacingTaskCommon &>(*task);
+          for (auto side : {FacingTaskCommon::Side::Left, FacingTaskCommon::Side::Right}) {
+            facing->offset(side).freeze_from(source.offset(side), request_time);
+          }
+        } else if (auto * pose = dynamic_cast<PoseTaskCommon *>(isolated.get())) {
+          const auto & source = static_cast<const PoseTaskCommon &>(*task);
+          pose->controlled_offset_.freeze_from(source.controlled_offset_, request_time);
+        }
+      }
       bind(*isolated, TaskContext{out.model, out.backend, {}, {}});
       out.tasks.push_back(std::move(isolated));
     }

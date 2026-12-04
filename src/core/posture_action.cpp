@@ -55,8 +55,9 @@ PostureAction::PostureAction(
       return rclcpp_action::CancelResponse::ACCEPT;
     },
     [this](const std::shared_ptr<Handle> h) {
+      const auto request_time = std::chrono::steady_clock::now();
       if (worker_.joinable()) {worker_.join();}
-      worker_ = std::thread([this, h] {run(h);});
+      worker_ = std::thread([this, h, request_time] {run(h, request_time);});
     });
 }
 PostureAction::~PostureAction()
@@ -175,7 +176,8 @@ void PostureAction::fill_nominal(const NominalPlan & plan, Preparation::Result &
   result.nominal_method = plan.method;
   result.nominal_cost = plan.cost;
 }
-void PostureAction::run(const std::shared_ptr<Handle> & h)
+void PostureAction::run(const std::shared_ptr<Handle> & h,
+  std::chrono::steady_clock::time_point request_time)
 {
   auto r = std::make_shared<Preparation::Result>();
   auto canceled = [&] {return cancel_.load() || h->is_canceling() || !rclcpp::ok();};
@@ -195,7 +197,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h)
         if (!ready_() || coordinator_.owns_tasks()) {
           throw std::runtime_error("Controller unavailable or reserved");
         }
-        snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks());
+        snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks(), {}, request_time);
       }
       auto nominal = optimize_nominal_trajectory(
         snapshot, g, StpikCheckIO::read_options(node_.get()), settings(), nominal_settings(), canceled,
@@ -216,7 +218,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h)
         if (!ready_() || coordinator_.owns_tasks()) {
           throw std::runtime_error("Controller unavailable or reserved");
         }
-        snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks());
+        snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks(), {}, request_time);
       }
       nominal_.reset();
       PosturePlan p;
@@ -262,7 +264,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h)
       plan_.reset();
       auto previous = std::move(nominal_);
       nominal_.reset();
-      apply(p, g, canceled, !g.full_trajectory);
+      apply(p, g, canceled, request_time, !g.full_trajectory);
       r->proposal = p.summary;
       if (g.full_trajectory) {
         // Replan from the settled configuration, warm-started by the PLAN result.
@@ -292,7 +294,8 @@ void PostureAction::run(const std::shared_ptr<Handle> & h)
 }
 void PostureAction::apply(
   PosturePlan & p, const Preparation::Goal & fresh,
-  const StpikCheck::Canceled & canceled, bool check_trajectory)
+  const StpikCheck::Canceled & canceled, std::chrono::steady_clock::time_point request_time,
+  bool check_trajectory)
 {
   if (p.request.robot_description != fresh.robot_description ||
     p.request.robot_description_semantic != fresh.robot_description_semantic)
@@ -311,7 +314,7 @@ void PostureAction::apply(
   {
     throw std::runtime_error("Obsolete posture proposal: " + error);
   }
-  p.snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks());
+  p.snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks(), {}, request_time);
   if (!p.snapshot.unavailable_reason.empty()) {
     throw std::runtime_error(p.snapshot.unavailable_reason);
   }

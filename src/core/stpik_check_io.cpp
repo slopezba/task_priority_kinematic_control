@@ -66,6 +66,7 @@ bool StpikCheckIO::facing_ready(
 
 void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
 {
+  const auto request_time = std::chrono::steady_clock::now();
   std::scoped_lock lock(mutex_);
   handle_ = handle; cancel_.store(handle->is_canceling());
   StpikAction::Result result;
@@ -89,7 +90,8 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
       complete(std::move(result)); return;
     }
     validated_snapshot_.reset(); validated_id_ = 0;
-    auto snapshot = capture_(request_.prediction.global_progress.empty() ? "" : request_.task_id);
+    auto snapshot = capture_(request_.prediction.global_progress.empty() ? "" : request_.task_id,
+      request_time);
     // Metadata is immutable; the worker receives owning copies of all mutable tasks/backend.
     snapshot_ = snapshot;
     progress_time_.store(0.0); progress_total_.store(1.0);

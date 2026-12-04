@@ -467,6 +467,43 @@ TEST_F(SplitFacingStpikTest, SimulatesTheSplitHierarchyUsingShiftedTrackingAndPh
   for (const auto & task : tasks) {EXPECT_FALSE(task->enabled());}
 }
 
+TEST_F(SplitFacingStpikTest, FreezesOffsetFreshnessAtRequestTimeDespiteDelayedCapture)
+{
+  using namespace std::chrono_literals;
+  using Side = FacingTaskCommon::Side;
+  const auto start = ControlledOffset::Clock::now();
+  auto now = start;
+  auto & left = pointing->offset(Side::Left);
+  auto & right = pointing->offset(Side::Right);
+  const auto right_offset = right.active();
+  ASSERT_TRUE(right_offset);
+  left.configure("left", true, true, 0.5, [&now]() {return now;});
+  right.configure("right", true, true, 0.5, [&now]() {return now;});
+  ASSERT_TRUE(left.set(Eigen::Isometry3d::Identity()));
+  now += 200ms;
+  ASSERT_TRUE(right.set(*right_offset));
+  const auto request_time = start + 300ms;
+  now = start + 1s;
+  ASSERT_FALSE(left.ready());
+  ASSERT_FALSE(right.ready());
+
+  const auto check = [&](ControlledOffset::Clock::time_point received) {
+    const auto captured = StpikTaskAccess::capture(state, model, backend, solver, tasks, {}, received);
+    // Posture rollouts clone the already frozen tasks.
+    auto rollout = StpikTaskAccess::capture(
+      captured.initial_state, captured.model, captured.backend, captured.solver, captured.tasks);
+    return StpikCheck::run(std::move(rollout), split_goal(), options);
+  };
+  const auto checked = check(request_time);
+  EXPECT_EQ(checked.outcome, checked.SUCCESS) << checked.code << " " << checked.message;
+
+  const auto stale = check(start + 600ms);
+  EXPECT_EQ(stale.code, "FACING_TASK_INACTIVE");
+  EXPECT_EQ(stale.task_id, pointing->id());
+  EXPECT_DOUBLE_EQ(stale.time_from_start, 0.0);
+  EXPECT_NE(stale.message.find("left: offset stale"), std::string::npos) << stale.message;
+}
+
 TEST_F(SplitFacingStpikTest, SimulatesGeometricTimingWithRobotNominalDisabled)
 {
   auto request = split_goal();

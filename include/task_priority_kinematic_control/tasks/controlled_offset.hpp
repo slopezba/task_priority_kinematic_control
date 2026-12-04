@@ -38,13 +38,16 @@ public:
   bool take_capture_request();
 
 private:
-  bool fresh_locked() const;
+  friend class StpikTaskAccess;
+  void freeze_from(const ControlledOffset & other, std::optional<Clock::time_point> reference);
+  bool fresh_locked(std::optional<Clock::time_point> reference = std::nullopt) const;
   Clock::time_point now() const {return clock_ ? clock_() : Clock::now();}
   mutable std::mutex mutex_;
   std::function<Clock::time_point()> clock_;
   bool supported_ = false;
   bool use_ = false;
   bool valid_ = false;
+  bool frozen_stale_ = false;
   Eigen::Isometry3d offset_ = Eigen::Isometry3d::Identity();
   Clock::time_point received_;
   double timeout_ = 0.5;
