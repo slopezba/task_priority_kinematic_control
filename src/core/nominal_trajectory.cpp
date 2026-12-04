@@ -4,6 +4,7 @@
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 #include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
+#include "sura_manipulation_actions/facing_tracking.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
 
@@ -1404,6 +1405,7 @@ StpikAction::Goal nominal_tracking_goal(const Preparation::Goal & goal, const No
     out.path_tolerance = goal.path_tolerance;
     out.goal_tolerance = goal.goal_tolerance;
     out.goal_time_tolerance = goal.goal_time_tolerance;
+    facing::TrackingParameters::fromGoal(goal).write(out);
     return out;
   }
   auto out = posture_tracking_goal(goal);

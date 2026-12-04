@@ -166,6 +166,10 @@ StpikAction::Result run_facing(
   }
   if (!std::isfinite(goal.goal_time_tolerance) || goal.goal_time_tolerance < 0.0)
   {return fail("INVALID_TOLERANCES", "Invalid goal convergence allowance");}
+  const auto tracking_parameters = facing::TrackingParameters::fromGoal(goal);
+  if (!tracking_parameters.valid()) {
+    return fail("INVALID_TOLERANCES", "Facing tracking parameters must be finite and nonnegative");
+  }
   const Eigen::Index dofs = snapshot.model->total_dofs();
   Eigen::VectorXd limits = snapshot.solver.velocity_limits();
   if (limits.size() != dofs || !limits.allFinite() || (limits.array() <= 0.0).any()) {
@@ -242,10 +246,9 @@ StpikAction::Result run_facing(
     }
     if (!candidate) {required_active.push_back(index);}
   }
-  facing::RollTracking roll;
-  if (roll_task) {
-    roll.align_activate = roll_task->align_activate();
-    if (roll_task->mode() == FacingMode::SetBased) {roll.activate_at = roll_task->band().activate_at();}
+  std::optional<double> roll_band;
+  if (roll_task && roll_task->mode() == FacingMode::SetBased) {
+    roll_band = roll_task->band().activate_at();
   }
   std::vector<TaskComputation> computations(snapshot.tasks.size());
   for (size_t i = 0; i < snapshot.tasks.size(); ++i) {snapshot.tasks[i]->prepare_computation(computations[i]);}
@@ -253,7 +256,8 @@ StpikAction::Result run_facing(
   const int64_t initial_ns = state.ros_time_valid ? state.ros_time_ns : 1000000000LL;
   const double duration = geometric ? timing.duration() : times.back();
   const double end = duration + goal.goal_time_tolerance;
-  const auto ramp = facing::rampFromMessage(goal.facing_path);
+  facing::FacingTracking checker(tracking_parameters, facing::rampFromMessage(goal.facing_path),
+    path_tolerance, goal_tolerance, end, roll_band, options.numerical_tolerance);
   const std::vector<bool> no_nominal_rows(6 + state.joint_positions.size(), false);
   double time = 0.0;
   while (true) {
@@ -314,20 +318,9 @@ StpikAction::Result run_facing(
     const auto target = path.sample(s);
     const auto rows = facing::evaluate(left.pose, right.pose, {}, {},
       left_goal, right_goal, target, primary->min_distance());
-    if (!rows.valid || (roll.applies(rows) && !rows.roll_valid))
-    {return fail("FACING_UNDEFINED", "Tools too close or facing roll undefined");}
-    const Vector6 & tracking = rows.error;
-    std::copy(tracking.data(), tracking.data() + 6, out.tracking_error.begin());
+    std::copy(rows.error.data(), rows.error.data() + 6, out.tracking_error.begin());
     if (validate_tasks) {validate_tasks(computations);}
     if (observe) {observe(state, time);}
-    if (!tracking.allFinite()) {return fail("NONFINITE_TRACKING", "Invalid facing tracking error");}
-    Vector6 path_band = ramp.apply(path_tolerance, target.distance, s, 5);
-    Vector6 goal_band = ramp.apply(goal_tolerance, target.distance, s, 5);
-    roll.apply(rows, path_band);
-    roll.apply(rows, goal_band);
-    if (time == 0.0 && !within(tracking, path_band, options.numerical_tolerance)) {
-      return fail("INITIAL_STATE_MISMATCH", "Facing path start does not match the controller snapshot");
-    }
     if (options.fixed_base) {
       const auto base_dofs = snapshot.model->base_dofs();
       for (auto & computation : computations) {
@@ -344,7 +337,6 @@ StpikAction::Result run_facing(
       }
       return fail("SOLVER_FAILURE", diagnostic.message);
     }
-    const bool rank_deficient = diagnostic.rank_deficient[primary_index];
     out.minimum_singular_value = std::min(out.minimum_singular_value,
       diagnostic.minimum_singular_values[primary_index]);
     TaskManager::finalize_tasks_command(snapshot.tasks, computations, *snapshot.model,
@@ -363,23 +355,17 @@ StpikAction::Result run_facing(
         return fail("VELOCITY_LIMIT", "Final command exceeds validation/controller velocity cap");
       }
     }
-    if ((time < duration || (!geometric && time == duration)) &&
-      !within(tracking, path_band, options.numerical_tolerance))
-    {
+    const auto tracking = checker.check(rows, s, !roll_task || roll_task->aligned(),
+      time, time >= duration);
+    if (tracking.failure) {
       out.task_id = goal.task_id;
-      return fail(rank_deficient ? "TRACKING_SINGULARITY" : "PATH_TRACKING",
-        "Facing path tolerance exceeded");
+      out.constraint = tracking.failure->phase;
+      return fail(tracking.failure->code, tracking.failure->message());
     }
-    if (time >= duration && within(tracking, goal_band, options.numerical_tolerance))
-    {
+    if (tracking.reached_goal) {
       out.outcome = StpikAction::Result::SUCCESS; out.code = "SUCCESS";
       out.message = "Offline Task Priority simulation reached the facing goal within all constraints";
       recordState(out, state); return out;
-    }
-    if (time >= end) {
-      out.task_id = goal.task_id;
-      return fail(rank_deficient ? "GOAL_SINGULARITY" : "GOAL_TOLERANCE",
-        "Facing goal not reached within the configured convergence allowance");
     }
     if (progress) {progress(time, end);}
     const double boundary = geometric && has_nominal && time < nominal.duration() ?

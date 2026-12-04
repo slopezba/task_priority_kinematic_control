@@ -5,6 +5,7 @@
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 #include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
+#include "sura_manipulation_actions/facing_tracking.hpp"
 #include "sura_manipulation_actions/dense_qp.hpp"
 #include "sura_manipulation_actions/facing_timing.hpp"
 #include <algorithm>
@@ -89,6 +90,7 @@ StpikAction::Goal tracking(const Preparation::Goal & g)
   c.path_tolerance = g.path_tolerance;
   c.goal_tolerance = g.goal_tolerance;
   c.goal_time_tolerance = g.goal_time_tolerance;
+  facing::TrackingParameters::fromGoal(g).write(c);
   return c;
 }
 }

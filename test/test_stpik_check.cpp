@@ -516,15 +516,22 @@ TEST_F(SplitFacingStpikTest, SimulatesGeometricTimingWithRobotNominalDisabled)
   EXPECT_EQ(limited.task_id, max_distance->id());
 }
 
-TEST_F(SplitFacingStpikTest, UsesTheRollBandOnlyWhileAligned)
+TEST_F(SplitFacingStpikTest, AllowsRollOutsideTheBandUntilTheWindowCloses)
 {
   auto request = split_goal();
   request.task_id = roll->id();
   for (auto & sample : request.facing_path.points) {sample.roll_angle -= 0.2;}
   const auto inside = run(request);
   EXPECT_EQ(inside.outcome, inside.SUCCESS) << inside.code << " " << inside.message;
+
   for (auto & sample : request.facing_path.points) {sample.roll_angle -= 0.35;}
-  EXPECT_EQ(run(request).code, "INITIAL_STATE_MISMATCH");
+  request.roll_window_time = 0.5;
+  const auto outside = run(request);
+  EXPECT_EQ(outside.code, "PATH_TRACKING") << outside.message;
+  EXPECT_EQ(outside.constraint, "roll window");
+  EXPECT_NE(outside.message.find("row 4"), std::string::npos);
+  EXPECT_GT(outside.time_from_start, 0.0);
+  EXPECT_LE(outside.time_from_start, request.roll_window_time);
 
   for (auto & sample : request.facing_path.points) {
     sample.right_pointing_axis.x = -std::cos(0.5);
@@ -533,7 +540,9 @@ TEST_F(SplitFacingStpikTest, UsesTheRollBandOnlyWhileAligned)
   request.path_tolerance[2] = request.path_tolerance[3] = 0.6;
   request.goal_tolerance[2] = request.goal_tolerance[3] = 0.6;
   const auto gated = run(request);
-  EXPECT_EQ(gated.outcome, gated.SUCCESS) << gated.code << " " << gated.message;
+  EXPECT_EQ(gated.code, "GOAL_TOLERANCE") << gated.message;
+  EXPECT_NE(gated.message.find("row 4"), std::string::npos);
+  EXPECT_DOUBLE_EQ(gated.time_from_start, 2.0 + request.goal_time_tolerance);
 }
 
 TEST_F(SplitFacingStpikTest, EnforcesThePhysicalMaximumAndRequiresPriorityBelowEqualityTasks)
@@ -566,15 +575,24 @@ TEST_F(SplitFacingStpikTest, EnforcesThePhysicalMaximumAndRequiresPriorityBelowE
 TEST_F(FacingStpikTest, ValidatesTheDistanceBetweenTheControlledPoints)
 {
   using Side = EndEffectorsFacingTask::Side;
-  const auto raw = facing_goal();
+  auto raw = facing_goal();
+  raw.distance_settle_time = 0.0;
   auto shifted = raw;
   for (auto & sample : shifted.facing_path.points) {sample.distance -= 0.02;}
   Eigen::Isometry3d tip = Eigen::Isometry3d::Identity();
   tip.translation().x() = 0.02;
   std::string reason;
+  ASSERT_TRUE(facing->offset(Side::Left).set_timeout(0.0));
   ASSERT_TRUE(facing->offset(Side::Left).set(tip));
   ASSERT_TRUE(facing->offset(Side::Left).set_use(true, reason));
-  ASSERT_EQ(run(raw).code, "INITIAL_STATE_MISMATCH");
+  const auto unshifted = run(raw);
+  ASSERT_EQ(unshifted.code, "PATH_TRACKING") << unshifted.message;
+  EXPECT_EQ(unshifted.constraint, "distance settle");
+  EXPECT_DOUBLE_EQ(unshifted.time_from_start, 0.0);
+
+  raw.distance_settle_time = 2.5;
+  const auto recovered = run(raw);
+  EXPECT_EQ(recovered.outcome, recovered.SUCCESS) << recovered.code << " " << recovered.message;
   const auto result = run(shifted);
   EXPECT_EQ(result.outcome, result.SUCCESS) << result.code << " " << result.message;
 }
