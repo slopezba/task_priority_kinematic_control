@@ -563,6 +563,8 @@ TEST_F(SplitFacingStpikTest, AllowsRollOutsideTheBandUntilTheWindowCloses)
 
   for (auto & sample : request.facing_path.points) {sample.roll_angle -= 0.35;}
   request.roll_window_time = 0.5;
+  // Check the band itself; the default margin above it would accept this roll.
+  request.roll_band_margin = 0.0;
   const auto outside = run(request);
   EXPECT_EQ(outside.code, "PATH_TRACKING") << outside.message;
   EXPECT_EQ(outside.constraint, "roll window");
