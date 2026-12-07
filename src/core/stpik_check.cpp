@@ -144,9 +144,9 @@ StpikAction::Result run_facing(
       {return fail("INVALID_TRAJECTORY", "Joint trajectory times must increase");}
     }
     if (geometric) {
-      if (times.size() < 2 || times.front() != 0.0 ||
-        std::abs(nominal.duration() - timing.phases().front().duration) > 1e-8)
-      {return fail("INVALID_NOMINAL", "Joint transition must span the first facing phase");}
+      if (!std::isfinite(goal.transition_joint_tolerance) || goal.transition_joint_tolerance <= 0.0 ||
+        !std::isfinite(goal.transition_timeout) || goal.transition_timeout <= 0.0)
+      {return fail("INVALID_NOMINAL", "Joint transition tolerance and timeout must be finite and positive");}
     } else {
       if (times.size() < 2 || times.front() != 0.0 || values.size() != times.size())
       {return fail("INVALID_TRAJECTORY", "Facing needs a timed nominal trajectory with one progress per point");}
@@ -254,11 +254,35 @@ StpikAction::Result run_facing(
   for (size_t i = 0; i < snapshot.tasks.size(); ++i) {snapshot.tasks[i]->prepare_computation(computations[i]);}
   const auto wall_start = std::chrono::steady_clock::now();
   const int64_t initial_ns = state.ros_time_valid ? state.ros_time_ns : 1000000000LL;
-  const double duration = geometric ? timing.duration() : times.back();
-  const double end = duration + goal.goal_time_tolerance;
-  facing::FacingTracking checker(tracking_parameters, facing::rampFromMessage(goal.facing_path),
-    path_tolerance, goal_tolerance, end, roll_band, options.numerical_tolerance);
+  double duration = geometric ? timing.duration() : times.back();
+  double path_start = 0.0;
+  bool transitioning = geometric && has_nominal;
+  facing::TransitionProgress watchdog;
+  const auto ramp = facing::rampFromMessage(goal.facing_path);
+  const auto tracking_checker = [&](double path_duration) {
+      return facing::FacingTracking(tracking_parameters, ramp, path_tolerance, goal_tolerance,
+        path_duration + goal.goal_time_tolerance, roll_band, options.numerical_tolerance);
+    };
+  auto checker = tracking_checker(duration);
+  out.left_path.header.frame_id = out.right_path.header.frame_id = snapshot.model->world_frame();
+  double next_sample = 0.0, last_sample = -1.0;
+  const auto append_paths = [&](const FrameState & left, const FrameState & right, int64_t stamp) {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.header = out.left_path.header;
+      const int64_t nanos = (stamp % 1000000000LL + 1000000000LL) % 1000000000LL;
+      pose.header.stamp.sec = static_cast<int32_t>((stamp - nanos) / 1000000000LL);
+      pose.header.stamp.nanosec = static_cast<uint32_t>(nanos);
+      pose.pose = poseMessage(left.pose);
+      out.left_path.poses.push_back(pose);
+      pose.pose = poseMessage(right.pose);
+      out.right_path.poses.push_back(pose);
+    };
+  if (transitioning) {
+    for (const auto & task : followers) {task->set_enabled(false);}
+  }
   const std::vector<bool> no_nominal_rows(6 + state.joint_positions.size(), false);
+  auto transition_mask = no_nominal_rows;
+  std::fill(transition_mask.begin() + 6, transition_mask.end(), true);
   double time = 0.0;
   while (true) {
     out.time_from_start = time;
@@ -271,32 +295,69 @@ StpikAction::Result run_facing(
     state.ros_time_ns = initial_ns + static_cast<int64_t>(time * 1e9);
     *simulated_time = snapshot.captured + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
       std::chrono::duration<double>(time));
-    double rate = 0.0;
-    const double s = geometric ? timing.progress(time, &rate) :
-      facing::progressAtTime(times, values, time, &rate);
-    const auto reference = facing::referenceMessage(left_goal, right_goal, path, s, rate);
-    for (const auto & task : followers) {
-      if (!task->set_facing_reference(reference, reason)) {
-        out.task_id = task->id();
-        return fail("REFERENCE_REJECTED", reason);
-      }
-    }
+    snapshot.backend->update(state);
+    using Side = FacingTaskCommon::Side;
+    FrameState left, right;
+    const auto read_poses = [&]() {
+        return primary->side_state(*snapshot.backend, Side::Left, left, reason) &&
+          primary->side_state(*snapshot.backend, Side::Right, right, reason);
+      };
     if (has_nominal) {
       sura_manipulation_actions::WholeBodyNominalSample sample;
-      if (!nominal.sample(time, sample, reason)) {return fail("INVALID_NOMINAL", reason);}
+      if (!nominal.sample(geometric ? nominal.duration() : time, sample, reason)) {
+        return fail("INVALID_NOMINAL", reason);
+      }
       Eigen::VectorXd q(static_cast<Eigen::Index>(nominal_columns.size())), qd(q.size());
       for (Eigen::Index j = 0; j < q.size(); ++j) {
         q(j) = sample.joints(nominal_columns[static_cast<size_t>(j)]);
-        qd(j) = sample.joint_velocities(nominal_columns[static_cast<size_t>(j)]);
+        qd(j) = geometric ? 0.0 : sample.joint_velocities(nominal_columns[static_cast<size_t>(j)]);
       }
-      if (geometric && time == nominal.duration() &&
-        (q - state.joint_positions).lpNorm<Eigen::Infinity>() > facing::kTransitionJointTolerance)
-      {return fail("POSTURE_NOT_REACHED", "Joint transition did not reach the proposed posture");}
+      if (transitioning) {
+        const double deviation = (q - state.joint_positions).lpNorm<Eigen::Infinity>();
+        if (time > 0.0 && deviation <= goal.transition_joint_tolerance) {
+          transitioning = false;
+          path_start = time;
+          if (!read_poses()) {return fail("FACING_UNDEFINED", reason);}
+          const auto target = path.knots().back().reference;
+          facing::Reference start, rebuilt_target;
+          const auto & limits = goal.facing_motion_limits;
+          if (!facing::endpoints(left.pose, right.pose, left_goal, right_goal, target.roll,
+              target.distance, primary->min_distance(), start, rebuilt_target, reason, false) ||
+            !facing::geometricPath(start, rebuilt_target, goal.facing_orientation_fraction,
+              goal.facing_angular_step, goal.facing_orientation_phase_distance,
+              {limits[1], limits[0], limits[3], limits[2]}, path, timing, reason))
+          {return fail("INVALID_TRAJECTORY", reason);}
+          duration = timing.duration();
+          checker = tracking_checker(duration);
+          for (const auto & task : followers) {task->set_enabled(true);}
+          next_sample = time;
+        } else if (time >= goal.transition_timeout) {
+          return fail("TRANSITION_TIMEOUT", "Joint transition timed out before reaching the proposed posture");
+        } else if (watchdog.stalled(deviation, time)) {
+          return fail("TRANSITION_STALLED", "Joint transition stalled before reaching the proposed posture");
+        }
+      }
+      const auto & activation = geometric ? (transitioning ? transition_mask : no_nominal_rows) :
+        goal.nominal_activation;
       if (!apply_robot_nominal_reference(snapshot.tasks, *secondary, sample.base, sample.base_rates, q, qd,
-          reason, geometric && time >= nominal.duration() ? no_nominal_rows : goal.nominal_activation))
+          reason, activation))
       {return fail("REFERENCE_REJECTED", "robot_nominal rejected its reference: " + reason);}
     }
-    snapshot.backend->update(state);
+    const double path_end = path_start + duration;
+    const bool path_ended = time >= path_end;
+    const double path_time = path_ended ? duration + (time - path_end) : time - path_start;
+    double rate = 0.0;
+    const double s = geometric ? timing.progress(path_time, &rate) :
+      facing::progressAtTime(times, values, path_time, &rate);
+    if (!transitioning) {
+      const auto reference = facing::referenceMessage(left_goal, right_goal, path, s, rate);
+      for (const auto & task : followers) {
+        if (!task->set_facing_reference(reference, reason)) {
+          out.task_id = task->id();
+          return fail("REFERENCE_REJECTED", reason);
+        }
+      }
+    }
     TaskManager::update_tasks_into(snapshot.tasks, computations, state, *snapshot.backend);
     for (const auto & task : snapshot.tasks) {
       if (!StpikTaskAccess::safety(*task, state, options.numerical_tolerance, out)) {
@@ -305,23 +366,21 @@ StpikAction::Result run_facing(
       }
     }
     for (const size_t index : required_active) {
-      if (!computations[index].active) {
+      if (!transitioning && !computations[index].active) {
         out.task_id = snapshot.tasks[index]->id();
         return fail("FACING_TASK_INACTIVE", "Facing task cannot be evaluated: " + computations[index].status_message);
       }
     }
-    using Side = FacingTaskCommon::Side;
-    FrameState left, right;
-    if (!primary->side_state(*snapshot.backend, Side::Left, left, reason) ||
-      !primary->side_state(*snapshot.backend, Side::Right, right, reason))
-    {return fail("FACING_UNDEFINED", reason);}
-    const auto target = path.sample(s);
-    const auto rows = facing::evaluate(left.pose, right.pose, {}, {},
-      left_goal, right_goal, target, primary->min_distance());
-    std::copy(rows.error.data(), rows.error.data() + 6, out.tracking_error.begin());
+    if (!read_poses()) {return fail("FACING_UNDEFINED", reason);}
+    if (time >= next_sample) {
+      append_paths(left, right, state.ros_time_ns);
+      last_sample = time;
+      next_sample = time + 0.2;
+    }
     if (validate_tasks) {validate_tasks(computations);}
     if (observe) {observe(state, time);}
-    if (options.fixed_base) {
+    const bool fixed_base = options.fixed_base || transitioning;
+    if (fixed_base) {
       const auto base_dofs = snapshot.model->base_dofs();
       for (auto & computation : computations) {
         if (computation.jacobian.cols() == dofs) {
@@ -337,12 +396,14 @@ StpikAction::Result run_facing(
       }
       return fail("SOLVER_FAILURE", diagnostic.message);
     }
-    out.minimum_singular_value = std::min(out.minimum_singular_value,
-      diagnostic.minimum_singular_values[primary_index]);
+    if (!transitioning) {
+      out.minimum_singular_value = std::min(out.minimum_singular_value,
+        diagnostic.minimum_singular_values[primary_index]);
+    }
     TaskManager::finalize_tasks_command(snapshot.tasks, computations, *snapshot.model,
       command, state.ros_time_ns);
     auto & velocity = command.generalized_velocity;
-    if (options.fixed_base && velocity.size() == dofs) {
+    if (fixed_base && velocity.size() == dofs) {
       velocity.head(snapshot.model->base_dofs()).setZero();
     }
     if (velocity.size() != dofs || !velocity.allFinite()) {
@@ -355,21 +416,29 @@ StpikAction::Result run_facing(
         return fail("VELOCITY_LIMIT", "Final command exceeds validation/controller velocity cap");
       }
     }
-    const auto tracking = checker.check(rows, s, !roll_task || roll_task->aligned(),
-      time, time >= duration);
-    if (tracking.failure) {
-      out.task_id = goal.task_id;
-      out.constraint = tracking.failure->phase;
-      return fail(tracking.failure->code, tracking.failure->message());
+    const double end = duration + goal.goal_time_tolerance;
+    if (!transitioning) {
+      const auto target = path.sample(s);
+      const auto rows = facing::evaluate(left.pose, right.pose, {}, {},
+        left_goal, right_goal, target, primary->min_distance());
+      std::copy(rows.error.data(), rows.error.data() + 6, out.tracking_error.begin());
+      const auto tracking = checker.check(rows, s, !roll_task || roll_task->aligned(),
+        path_time, path_ended);
+      if (tracking.failure) {
+        out.task_id = goal.task_id;
+        out.constraint = tracking.failure->phase;
+        return fail(tracking.failure->code, tracking.failure->message());
+      }
+      if (tracking.reached_goal) {
+        if (time != last_sample) {append_paths(left, right, state.ros_time_ns);}
+        out.outcome = StpikAction::Result::SUCCESS; out.code = "SUCCESS";
+        out.message = "Offline Task Priority simulation reached the facing goal within all constraints";
+        recordState(out, state); return out;
+      }
     }
-    if (tracking.reached_goal) {
-      out.outcome = StpikAction::Result::SUCCESS; out.code = "SUCCESS";
-      out.message = "Offline Task Priority simulation reached the facing goal within all constraints";
-      recordState(out, state); return out;
-    }
-    if (progress) {progress(time, end);}
-    const double boundary = geometric && has_nominal && time < nominal.duration() ?
-      nominal.duration() : (time < duration ? duration : end);
+    if (progress) {progress(time, transitioning ? goal.transition_timeout + end : path_start + end);}
+    const double boundary = transitioning ? goal.transition_timeout :
+      (path_ended ? path_end + goal.goal_time_tolerance : path_end);
     const double next = boundary - (time + options.dt) < 1e-12 ? boundary : time + options.dt;
     const double step = next - time;
     if (!(step > 0.0)) {return fail("INVALID_TIME_STEP", "Simulation cannot advance time");}

@@ -431,23 +431,48 @@ TEST_F(SplitFacingStpikTest, SimulatesTheJointTransitionAndThenTheGeometricFacin
   auto request = split_goal();
   request.nominal_progress.clear();
   request.facing_guard_tasks = {max_distance->id()};
-  request.nominal_joints.points.back().positions = {-0.01, 0.0};
-  auto junction = request.facing_path.points.front();
-  junction.progress = 0.2;
-  junction.distance += 0.01;
-  request.facing_path.points.insert(request.facing_path.points.begin() + 1, junction);
-  auto & transition = request.facing_timing.emplace_back();
-  transition.end_progress = junction.progress;
-  transition.duration = 2.0;
-  transition.acceleration_time = 1.0;
+  request.nominal_joints.points.resize(1);
+  request.nominal_joints.points.front().positions = {-0.01, 0.0};
+  request.nominal_base.points.resize(1);
+  request.transition_joint_tolerance = 0.001;
   auto & geometric = request.facing_timing.emplace_back();
   geometric.end_progress = 1.0;
   geometric.duration = 2.0;
   geometric.acceleration_time = 1.0;
-  const auto result = run(request);
-  ASSERT_EQ(result.outcome, StpikAction::Result::SUCCESS) << result.code << ": " << result.message;
+  auto simulation = snapshot();
+  const auto guard = simulation.tasks.at(1);
+  const auto simulated_pointing = simulation.tasks.at(2);
+  const auto simulated_roll = simulation.tasks.at(3);
+  const auto simulated_distance = simulation.tasks.at(4);
+  bool saw_transition = false, saw_tracking = false;
+  const auto result = StpikCheck::run(std::move(simulation), request, options, {}, {},
+    [&](const WholeBodyState & measured, double) {
+      EXPECT_TRUE(guard->enabled());
+      EXPECT_EQ(simulated_pointing->enabled(), simulated_roll->enabled());
+      EXPECT_EQ(simulated_pointing->enabled(), simulated_distance->enabled());
+      if (!simulated_pointing->enabled()) {
+        EXPECT_FALSE(saw_tracking);
+        saw_transition = true;
+      } else if (!saw_tracking) {
+        saw_tracking = true;
+        EXPECT_NEAR(measured.joint_positions(0), -0.01, request.transition_joint_tolerance);
+      }
+    });
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
+  EXPECT_TRUE(saw_transition);
+  EXPECT_TRUE(saw_tracking);
   EXPECT_NEAR(result.joint_positions.front(), -0.03, 0.002);
   EXPECT_NEAR(result.base_pose.position.x, 0.0, 1e-9);
+  EXPECT_EQ(result.left_path.header.frame_id, "world");
+  ASSERT_GT(result.left_path.poses.size(), 2U);
+  ASSERT_EQ(result.left_path.poses.size(), result.right_path.poses.size());
+  EXPECT_NEAR(result.right_path.poses.front().pose.position.x -
+    result.left_path.poses.front().pose.position.x, 0.13, 1e-9);
+  EXPECT_NEAR(result.right_path.poses.back().pose.position.x -
+    result.left_path.poses.back().pose.position.x, 0.16, 0.002);
+
+  request.transition_timeout = 0.1;
+  EXPECT_EQ(run(request).code, "TRANSITION_TIMEOUT");
 }
 
 TEST_F(SplitFacingStpikTest, SimulatesTheSplitHierarchyUsingShiftedTrackingAndPhysicalMaximum)

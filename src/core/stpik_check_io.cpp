@@ -17,6 +17,13 @@ bool StpikCheckIO::same_request(const StpikAction::Goal & a, const StpikAction::
     a.roll_window_time == b.roll_window_time && a.distance_settle_time == b.distance_settle_time &&
     a.distance_drift_limit == b.distance_drift_limit &&
     a.roll_band_margin == b.roll_band_margin)) &&
+    a.transition_joint_tolerance == b.transition_joint_tolerance &&
+    a.transition_timeout == b.transition_timeout &&
+    a.facing_motion_limits == b.facing_motion_limits &&
+    a.facing_orientation_fraction == b.facing_orientation_fraction &&
+    a.facing_orientation_phase_distance == b.facing_orientation_phase_distance &&
+    a.facing_angular_step == b.facing_angular_step &&
+    a.facing_disabled_tasks == b.facing_disabled_tasks &&
     a.nominal_progress == b.nominal_progress &&
     a.nominal_activation == b.nominal_activation && a.simulate_tasks_enabled == b.simulate_tasks_enabled &&
     a.facing_tasks == b.facing_tasks && a.facing_guard_tasks == b.facing_guard_tasks;
