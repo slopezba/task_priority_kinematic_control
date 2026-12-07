@@ -34,6 +34,7 @@ public:
   struct Prefix
   {
     size_t before_task = 0;
+    size_t locked_leading_dofs = 0;
     Eigen::VectorXd scales, particular;
     Eigen::MatrixXd basis;
     size_t rank = 0;

@@ -116,9 +116,9 @@ bool EndEffectorsFacingTask::set_gain(const std::vector<double> & gain, std::str
   return true;
 }
 
-void EndEffectorsFacingTask::append_state(std::ostream & out) const
+void EndEffectorsFacingTask::append_state(std::ostream & out, bool streamed) const
 {
-  FacingTaskCommon::append_state(out);
+  FacingTaskCommon::append_state(out, streamed);
   out << gains_.transpose() << ';' << activation_.transpose() << ';';
 }
 

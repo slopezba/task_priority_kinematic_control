@@ -1,9 +1,13 @@
 #include "task_priority_kinematic_control/core/local_prediction.hpp"
+#include "task_priority_kinematic_control/core/exploration_strategy.hpp"
 #include "task_priority_kinematic_control/core/posture_scene.hpp"
-#include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
+#include "task_priority_kinematic_control/core/progress_reference.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
-#include "sura_manipulation_actions/progress_nominal.hpp"
+#include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
+#include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 
+#include <Eigen/SVD>
+#include <array>
 #include <optional>
 #include <set>
 
@@ -15,6 +19,8 @@ namespace sm = sura_manipulation_actions;
 using Segment = sm::msg::LocalSegment;
 using Clock = std::chrono::steady_clock;
 using Vector = Eigen::VectorXd;
+
+const std::vector<std::string> default_strategies{"nominal", "physical_progress", "axis"};
 
 geometry_msgs::msg::Pose poseMessage(const Eigen::Isometry3d & pose)
 {
@@ -41,10 +47,18 @@ struct Trial
 {
   Segment segment;
   StpikAction::Result report;
+  std::string strategy;
   Eigen::MatrixXd initial_basis;
   double exploration_cost = 0;
   double first_error = 0.0;
   double cost = std::numeric_limits<double>::infinity();
+};
+
+struct BlockingTask
+{
+  size_t index;
+  std::string reason;
+  Eigen::MatrixXd jacobian;
 };
 
 class Search
@@ -59,8 +73,11 @@ public:
     if (!start.unavailable_reason.empty() || !start.model || !start.backend) {
       throw std::runtime_error("Snapshot unavailable: " + start.unavailable_reason);
     }
-    if (!options.valid(reason) || !path_.initTimed(goal.trajectory, reason) ||
-      !global_.init(goal.nominal_joints, goal.nominal_base, p_.global_progress, reason))
+    const bool facing = !goal.facing_path.points.empty();
+    sm::CartesianPosePath path;
+    sm::ProgressNominal global;
+    if (!options.valid(reason) || (!facing && !path.initTimed(goal.trajectory, reason)) ||
+      !global.init(goal.nominal_joints, goal.nominal_base, p_.global_progress, reason, facing))
     {throw std::invalid_argument(reason);}
     names_ = start.model->all_joint_names();
     if (goal.nominal_joints.joint_names != names_ ||
@@ -84,6 +101,30 @@ public:
     for (double w : p_.weights) {
       if (!std::isfinite(w) || w < 0) {throw std::invalid_argument("Invalid prediction weights");}
     }
+    if (p_.weights.size() != 6 && p_.weights.size() != 8) {
+      throw std::invalid_argument("Prediction requires six or eight weights");
+    }
+    std::copy(p_.weights.begin(), p_.weights.end(), weights_.begin());
+    if (std::any_of(p_.posture_offsets.begin(), p_.posture_offsets.end(),
+      [](double offset) {return !std::isfinite(offset) || offset < 0;}))
+    {throw std::invalid_argument("Posture offsets must be finite and nonnegative");}
+    for (const auto & name : p_.strategies) {
+      if (name != "nominal" && name != "physical_progress" && name != "axis" &&
+        name != "forward_posture" && name != "backward_posture" && name != "free_random" &&
+        name != "free_combination" && name != "svd" && name != "cost_gradient")
+      {throw std::invalid_argument("Unknown exploration strategy: " + name);}
+      if (std::count(p_.strategies.begin(), p_.strategies.end(), name) != 1) {
+        throw std::invalid_argument("Duplicate exploration strategy: " + name);
+      }
+    }
+    if (p_.strategy_names.size() != p_.strategy_successes.size()) {
+      throw std::invalid_argument("Prediction strategy history arrays must have the same size");
+    }
+    for (const auto & name : p_.strategies) {
+      const auto it = std::find(p_.strategy_names.begin(), p_.strategy_names.end(), name);
+      successes_.push_back(it == p_.strategy_names.end() ? 0 :
+        p_.strategy_successes[it - p_.strategy_names.begin()]);
+    }
     if (!(0 <= p_.start_progress && p_.start_progress <= p_.maximum_progress &&
       p_.maximum_progress <= 1) ||
       !std::isfinite(p_.incumbent_elapsed) || p_.incumbent_elapsed < 0 ||
@@ -99,17 +140,14 @@ public:
       start.tasks.begin(), cut, [&](const auto & t) {
         return t->id() == goal.task_id;
       });
-    if (selected == cut) {throw std::invalid_argument("Tip task must precede robot_nominal");}
-    tip_ = selected - start.tasks.begin();
-    if (auto pose = std::dynamic_pointer_cast<FramePoseTask>(*selected)) {
-      activation_ = pose->activation();
+    if (selected == cut) {
+      throw std::invalid_argument(facing ? "Facing reference task must precede robot_nominal" :
+        "Tip task must precede robot_nominal");
     }
-    const auto & orientation = goal.tolerance_orientation;
-    axes_ =
-      Eigen::Quaterniond(
-      orientation.w, orientation.x, orientation.y,
-      orientation.z).toRotationMatrix();
-    tolerance_ = Eigen::Map<const sm::BaseCoordinates>(goal.path_tolerance.data());
+    primary_ = selected - start.tasks.begin();
+    if (const auto * frame = dynamic_cast<const FramePoseTask *>(selected->get())) {
+      activation_ = frame->activation();
+    }
     scales_ = Vector::Constant(start.model->total_dofs(), p_.angle_scale);
     for (size_t i = 0; i < start.model->base_dofs(); ++i) {
       if (start.model->active_base_dofs()[i] < 3) {scales_(i) = p_.position_scale;}
@@ -133,39 +171,100 @@ public:
       if (scene_->prismatic(j)) {scales_(start.model->base_dofs() + j) = p_.position_scale;}
       if (scene_->continuous(j)) {continuous_.push_back(j);}
     }
-    global_.unwrapContinuous(continuous_);
-    const double rate = path_.duration() > 0 ? 1.0 / path_.duration() : 0.0;
+    global.unwrapContinuous(continuous_);
+    if (facing) {
+      const auto primary = dynamic_cast<const FacingTaskCommon *>(selected->get());
+      if (!primary || !primary->enabled()) {throw std::invalid_argument("Enabled facing reference task is required");}
+      std::optional<double> roll_band;
+      size_t roll_order = goal.facing_tasks.size();
+      for (size_t i = 0; i < start.tasks.size(); ++i) {
+        const auto follower = dynamic_cast<const FacingTaskCommon *>(start.tasks[i].get());
+        if (!follower || !follower->enabled()) {continue;}
+        const auto listed = std::find(goal.facing_tasks.begin(), goal.facing_tasks.end(), follower->id());
+        if (!goal.facing_tasks.empty() && listed == goal.facing_tasks.end() &&
+          follower->id() != goal.task_id) {continue;}
+        if (i >= cut_) {
+          throw std::invalid_argument("Facing task must precede robot_nominal: " + follower->id());
+        }
+        if (StpikTaskAccess::facing_guard(*follower, goal.facing_guard_tasks)) {continue;}
+        reference_tasks_.push_back(i);
+        const auto roll = dynamic_cast<const FacingRollTask *>(follower);
+        if (roll && (goal.facing_tasks.empty() ? roll_order == 0 :
+          static_cast<size_t>(listed - goal.facing_tasks.begin()) < roll_order))
+        {
+          roll_order = goal.facing_tasks.empty() ? 1 : listed - goal.facing_tasks.begin();
+          if (roll->mode() == FacingMode::SetBased) {roll_band = roll->band().activate_at();}
+          else {roll_band.reset();}
+        }
+      }
+      if (std::find(reference_tasks_.begin(), reference_tasks_.end(), primary_) == reference_tasks_.end()) {
+        throw std::invalid_argument("The primary facing reference must be a follower");
+      }
+      nominal_activation_ = goal.nominal_activation;
+      if (nominal_activation_.empty()) {nominal_activation_.assign(6 + names_.size(), true);}
+      if (nominal_activation_.size() != 6 + names_.size()) {
+        throw std::invalid_argument("Facing nominal activation must include six base rows and both arms");
+      }
+      std::fill_n(nominal_activation_.begin(), 6, false);
+      auto reference = std::make_unique<FacingReference>(goal, options, primary->min_distance(),
+        roll_band, std::move(global));
+      facing_reference_ = reference.get();
+      task_reference_ = std::move(reference);
+    } else {
+      auto reference = std::make_unique<FramePoseReference>(
+        std::move(path), goal, options, selected->get(), std::move(global));
+      pose_reference_ = reference.get();
+      task_reference_ = std::move(reference);
+    }
+    global_ = task_reference_->wholeBodyNominal();
+    const double duration = task_reference_->duration();
+    const double rate = duration > 0 ? 1.0 / duration : 0.0;
     advance_ = std::min(1.0, rate * p_.horizon * p_.progress_rate_scale);
   }
 
   StpikAction::Result run()
   {
-    const Segment continuation = reference(1.0, true);
-    Trial incumbent = simulate(continuation, nullptr, false);
+    const ExplorationStrategy::Expired budget_expired = [this] {return expired();};
+    ExplorationCandidate nominal_candidate{};
+    NominalStrategy().generate(
+      [&](const ExplorationCandidate & candidate) {nominal_candidate = candidate;},
+      budget_expired);
+    const Segment continuation = reference(nominal_candidate.progress);
+    const bool nominal_enabled =
+      std::find(p_.strategies.begin(), p_.strategies.end(), "nominal") != p_.strategies.end();
+    Trial incumbent = simulate(continuation, nominal_candidate, "nominal", false, !nominal_enabled);
+    const bool nominal_feasible = std::isfinite(incumbent.cost);
     const double continuation_cost = incumbent.cost;
-    Trial best = std::move(incumbent);
-    const bool recovering = best.report.configuration_error > p_.recovery_threshold &&
-      best.report.configuration_error >= 0.9 * best.first_error;
-    if (p_.explore && (!std::isfinite(best.cost) || recovering ||
+    const bool recovering = incumbent.report.configuration_error > p_.recovery_threshold &&
+      incumbent.report.configuration_error >= 0.9 * incumbent.first_error;
+    const bool hysteresis = nominal_enabled && p_.rejoin_periods &&
+      !p_.incumbent_strategy.empty() && p_.incumbent_strategy != "nominal";
+    const uint32_t rejoin_streak = hysteresis && nominal_feasible ?
+      std::min(p_.rejoin_streak, p_.rejoin_periods - 1) + 1 : 0;
+    const bool rejoining = hysteresis && rejoin_streak >= p_.rejoin_periods;
+    Trial best;
+    if (!hysteresis || rejoining || !nominal_feasible) {best = std::move(incumbent);}
+    if (p_.explore && !rejoining && (hysteresis || !nominal_feasible || recovering ||
       (advance_ > 0 && continuation.progress.back() <= p_.start_progress && p_.start_progress < 1)))
     {
-      // Visit nominal first, then both signs in each direction. A physical probe
-      // remains fixed while every subsequent step reprojects it into its current basis.
-      for (double speed : {1.0, 0.5, 0.0, -0.5}) {
-        if (advance_ == 0 && speed != 1.0) {continue;}
-        if (expired()) {break;}
-        const Segment guide = reference(speed, false);
-        auto nominal = simulate(guide, nullptr, true);
-        consider(nominal, best);
-        for (Eigen::Index i = 0; i < nominal.initial_basis.cols() && !expired(); ++i) {
-          for (double sign : {1.0, -1.0}) {
-            const Vector direction = sign * p_.amplitude * nominal.initial_basis.col(i);
-            auto shot = simulate(guide, &direction, true);
-            consider(shot, best);
-            if (expired()) {break;}
-          }
-        }
+      if (!p_.adaptive && p_.strategies == default_strategies) {
+        // Keep the original order and each guide's own initial basis for the default search.
+        PhysicalProgressStrategy(advance_).generate(
+          [&](const ExplorationCandidate & candidate) {
+            const Segment guide = reference(candidate.progress);
+            auto shot = simulate(guide, candidate, "physical_progress", true);
+            consider(shot, candidate, best);
+            AxisStrategy(candidate.progress, shot.initial_basis, p_.amplitude).generate(
+              [&](const ExplorationCandidate & probe) {
+                consider(simulate(guide, probe, "axis", true), probe, best);
+              }, budget_expired);
+          }, budget_expired);
+      } else {
+        explore(continuation, best);
       }
+    }
+    if (hysteresis && !rejoining && nominal_feasible && !std::isfinite(best.cost)) {
+      best = std::move(incumbent);
     }
     auto out = std::move(best.report);
     out.continuation_cost = continuation_cost;
@@ -177,11 +276,25 @@ public:
     } else if (std::isfinite(best.cost)) {
       out.outcome = out.SUCCESS; out.code = "SUCCESS"; out.segment = std::move(best.segment);
       out.message = "Kinematic continuation validated by closed-loop replay";
+      out.selected_strategy = best.strategy;
+      const auto index = std::find(p_.strategies.begin(), p_.strategies.end(), best.strategy) -
+        p_.strategies.begin();
+      if (successes_[index] < std::numeric_limits<uint32_t>::max()) {++successes_[index];}
     } else {
       out.outcome = expired() ? out.UNAVAILABLE : out.FAIL;
       out.message = out.code + ": " + out.message;
       out.code = expired() ? "PREDICTION_TIMEOUT" : "NO_LOCAL_CONTINUATION";
     }
+    out.rho = rho_;
+    out.rho_progress = rho_progress_;
+    out.projected_singular_values = singular_values_;
+    out.null_space_dimension = initial_basis_.cols();
+    out.prefix_rank = initial_rank_;
+    out.blocking_task = blocking_task_;
+    out.blocking_reason = blocking_reason_;
+    out.strategy_names = p_.strategies;
+    out.strategy_successes = successes_;
+    out.rejoin_streak = rejoin_streak;
     // Draw continuations with a separate budget, after the execution decision.
     // Divide the remaining time among candidates that still need a rollout.
     const auto recovery_deadline = Clock::now() + std::chrono::duration<double>(p_.budget);
@@ -207,6 +320,165 @@ public:
 private:
   double elapsed() const {return std::chrono::duration<double>(Clock::now() - started_).count();}
   bool expired() const {return (canceled_ && canceled_()) || elapsed() >= p_.budget;}
+  bool strategyExpired() const
+  {
+    return (canceled_ && canceled_()) || elapsed() >= std::min(p_.budget, strategy_deadline_);
+  }
+
+  void explore(const Segment & continuation, Trial & best)
+  {
+    std::vector<StrategyShare> order;
+    if (p_.adaptive) {
+      const auto forward = rho_.empty() ? rho_.end() : rho_.begin() + 1;
+      const auto backward = forward + (rho_.empty() ? 0 : p_.posture_offsets.size());
+      const double forward_rho = forward == backward ? 0.0 : *std::max_element(forward, backward);
+      const double backward_rho = backward == rho_.end() ? 0.0 :
+        *std::max_element(backward, rho_.end());
+      const double sigma = singular_values_.empty() ?
+        (blocking_task_.empty() ? std::numeric_limits<double>::infinity() : 0.0) :
+        singular_values_.back();
+      order = adaptiveStrategyOrder(p_.strategies, successes_, forward_rho, backward_rho,
+          sigma, options_.singular_value_tolerance);
+    } else {
+      for (size_t i = 0; i < p_.strategies.size(); ++i) {
+        if (p_.strategies[i] != "nominal") {order.push_back({i, 1.0});}
+      }
+    }
+    double weights_left = 0;
+    for (const auto & share : order) {weights_left += share.weight;}
+    const ExplorationStrategy::Expired time_up = [this] {return strategyExpired();};
+    for (const auto & [index, weight] : order) {
+      if (expired()) {break;}
+      if (p_.adaptive) {
+        // Divide remaining wall time proportionally. Unused slices pass to the remaining strategies.
+        const double now = elapsed();
+        strategy_deadline_ = now + (p_.budget - now) * weight / weights_left;
+        weights_left -= weight;
+      }
+      const auto & name = p_.strategies[index];
+      const ExplorationStrategy::Visit visit = [&](const ExplorationCandidate & candidate) {
+          if (candidate.progress.follow_incumbent) {
+            consider(simulate(continuation, candidate, name, true), candidate, best);
+            return;
+          }
+          const Segment guide = reference(candidate.progress);
+          consider(simulate(guide, candidate, name, true), candidate, best);
+        };
+      if (name == "physical_progress") {
+        PhysicalProgressStrategy(advance_).generate(visit, time_up);
+      } else if (name == "axis") {
+        AxisStrategy({1.0, true}, initial_basis_, p_.amplitude).generate(visit, time_up);
+      } else if (name == "forward_posture" || name == "backward_posture") {
+        PostureStrategy(p_.posture_offsets, name == "forward_posture" ? 1.0 : -1.0)
+        .generate(visit, time_up);
+      } else if (name == "free_random") {
+        FreeRandomStrategy(initial_basis_, p_.amplitude, p_.random_count, p_.random_seed)
+        .generate(visit, time_up);
+      } else if (name == "free_combination") {
+        FreeCombinationStrategy(initial_basis_, p_.amplitude, p_.combination_count)
+        .generate(visit, time_up);
+      } else if (name == "svd") {
+        SvdStrategy(svd_directions_, p_.amplitude, p_.svd_count).generate(visit, time_up);
+      } else if (name == "cost_gradient") {
+        CostGradientStrategy([&] {return descentDirection(continuation);}, p_.amplitude)
+        .generate(visit, time_up);
+      }
+    }
+    strategy_deadline_ = std::numeric_limits<double>::infinity();
+  }
+
+  std::optional<BlockingTask> blocking(
+    const WholeBodyState & state, const std::vector<std::shared_ptr<TaskBase>> & tasks,
+    const std::vector<TaskComputation> & computations) const
+  {
+    double smallest_margin = std::numeric_limits<double>::infinity();
+    double largest_error = -1.0;
+    std::optional<BlockingTask> constraint, prefix_task;
+    for (size_t i = 0; i < computations.size(); ++i) {
+      const auto & task = computations[i];
+      if (!task.active || task.jacobian.cols() != scales_.size()) {continue;}
+      Eigen::MatrixXd rows(task.jacobian.rows(), scales_.size());
+      Eigen::Index used = 0;
+      double error = 0;
+      for (Eigen::Index row = 0; row < task.jacobian.rows(); ++row) {
+        const double norm = task.jacobian.row(row).norm();
+        if (task.structural_zero_rows && norm == 0) {continue;}
+        rows.row(used++) = task.jacobian.row(row);
+        if (row < task.error.size()) {
+          // Normalize each residual by how much one unit of scaled tangent motion can change it.
+          const double scale = task.jacobian.row(row).cwiseProduct(scales_.transpose()).norm();
+          error = std::max(error, std::abs(task.error(row)) / std::max(1e-6, scale));
+        }
+      }
+      if (!used) {continue;}
+      if (task.structural_zero_rows) {
+        const auto margin = StpikTaskAccess::active_set_margin(*tasks[i], state, task.jacobian);
+        if (margin && *margin < smallest_margin) {
+          smallest_margin = *margin;
+          constraint = BlockingTask{i, "smallest_active_constraint_margin", rows.topRows(used)};
+        }
+      }
+      if (i < cut_ && error > largest_error) {
+        largest_error = error;
+        prefix_task = BlockingTask{i, "largest_normalized_prefix_error", rows.topRows(used)};
+      }
+    }
+    return constraint ? std::move(constraint) : std::move(prefix_task);
+  }
+
+  Eigen::MatrixXd projectedJacobian(
+    const BlockingTask & task, const HierarchySolver::Prefix & prefix) const
+  {
+    // Task Jacobians take physical velocities, while Z is in scaled coordinates.
+    return task.jacobian * scales_.asDiagonal() * prefix.basis;
+  }
+
+  double postureRho(double progress, const WholeBodyState & state, const Eigen::MatrixXd & basis) const
+  {
+    return projectionRatio(basis, tangent(global_->sample(progress, 0), state, false));
+  }
+
+  void measureInitial(
+    const WholeBodyState & state, const std::vector<std::shared_ptr<TaskBase>> & tasks,
+    const std::vector<TaskComputation> & computations, const HierarchySolver::Prefix & prefix)
+  {
+    initial_basis_ = prefix.basis;
+    initial_rank_ = prefix.rank;
+    const auto collect = [&](double s) {
+        rho_progress_.push_back(std::clamp(s, 0.0, 1.0));
+        rho_.push_back(postureRho(rho_progress_.back(), state, initial_basis_));
+      };
+    collect(p_.start_progress);
+    for (double offset : p_.posture_offsets) {collect(p_.start_progress + offset);}
+    for (double offset : p_.posture_offsets) {collect(p_.start_progress - offset);}
+    if (const auto task = blocking(state, tasks, computations)) {
+      blocking_task_ = tasks[task->index]->id();
+      blocking_reason_ = task->reason;
+      if (prefix.basis.cols()) {
+        const Eigen::JacobiSVD<Eigen::MatrixXd> svd(projectedJacobian(*task, prefix), Eigen::ComputeThinV);
+        const auto & values = svd.singularValues();
+        singular_values_.assign(values.data(), values.data() + values.size());
+        svd_directions_ = prefix.basis * svd.matrixV();
+      }
+    } else {
+      blocking_reason_ = "no_active_prefix_task";
+    }
+  }
+
+  double manipulabilityCost(
+    const WholeBodyState & state, const std::vector<std::shared_ptr<TaskBase>> & tasks,
+    const std::vector<TaskComputation> & computations, const HierarchySolver::Prefix & prefix) const
+  {
+    const auto task = blocking(state, tasks, computations);
+    if (!task) {return 0;}
+    double sigma_min = 0.0;
+    if (prefix.basis.cols()) {
+      const Eigen::JacobiSVD<Eigen::MatrixXd> svd(projectedJacobian(*task, prefix));
+      sigma_min = svd.singularValues().tail<1>()(0);
+    }
+    // The projected rows of a strict prefix task can be exactly zero.
+    return -std::log(std::clamp(sigma_min, 1e-6, 1.0));
+  }
 
   Segment knots(
     const std::vector<double> & times, const std::vector<double> & progress,
@@ -221,7 +493,7 @@ private:
     return out;
   }
 
-  Segment reference(double speed, bool follow) const
+  Segment reference(const ProgressProfile & profile) const
   {
     const int count = std::max(2, static_cast<int>(std::ceil(p_.horizon / options_.dt)));
     const double low = std::max(0.0, p_.maximum_progress - p_.retreat_window);
@@ -235,27 +507,25 @@ private:
     }
     for (int i = 0; i <= count; ++i) {
       const double u = static_cast<double>(i) / count, t = p_.horizon * u;
-      double s =
-        std::clamp(
-        p_.start_progress + speed * advance_ * u, std::min(
-          low,
-          p_.start_progress), 1.0);
+      double s = profile.at(p_.start_progress, advance_, u, low);
       sm::WholeBodyNominalSample sample;
-      if (follow && !incumbent_.empty() && p_.incumbent_elapsed + t < incumbent_.duration()) {
+      if (profile.follow_incumbent && !incumbent_.empty() &&
+        p_.incumbent_elapsed + t < incumbent_.duration())
+      {
         const double local = p_.incumbent_elapsed + t;
         s = sm::segmentPhase(p_.incumbent, local).s;
         std::string error;
         if (!incumbent_.sample(local, sample, error)) {throw std::runtime_error(error);}
       } else {
-        if (follow && !incumbent_.empty()) {
+        if (profile.follow_incumbent && !incumbent_.empty()) {
           const double extra = p_.incumbent_elapsed + t - incumbent_.duration();
           const double end = p_.incumbent.progress.back();
           s = std::clamp(end + advance_ * extra / p_.horizon, 0.0, 1.0);
         }
-        sample = global_.sample(s, 0.0);
+        sample = global_->sample(s, 0.0);
       }
       if (!incumbent_.empty() &&
-        (i == 0 || (follow && p_.incumbent_elapsed + t >= incumbent_.duration())))
+        (i == 0 || (profile.follow_incumbent && p_.incumbent_elapsed + t >= incumbent_.duration())))
       {
         // Join the previous segment continuously. Replay validates the entire
         // transition back to the global reference and its following interval.
@@ -293,6 +563,7 @@ private:
     Vector out(scales_.size());
     const auto & axes = start_.model->active_base_dofs();
     for (size_t i = 0; i < axes.size(); ++i) {out(i) = base(axes[i]);}
+    if (facing_reference_) {out.head(axes.size()).setZero();}
     out.tail(state.joint_positions.size()) = velocity ? sample.joint_velocities :
       (sample.joints - state.joint_positions).eval();
     if (!velocity) {
@@ -304,12 +575,148 @@ private:
     return out.cwiseQuotient(scales_);
   }
 
-  bool rejoined(double progress, const Eigen::Isometry3d & pose) const
+  double instantaneousCost(
+    const WholeBodyState & state, const sm::WholeBodyNominalSample & nominal,
+    const sm::WholeBodyNominalSample & streamed, const sm::PathPhase & phase) const
   {
-    const auto target = path_.atProgress(progress);
-    return (pose.translation() - target.translation()).norm() <= options_.rejoin_position_tolerance &&
-      Eigen::Quaterniond(pose.rotation()).angularDistance(Eigen::Quaterniond(target.rotation())) <=
-      options_.rejoin_orientation_tolerance;
+    double cost = weights_[0] * tangent(nominal, state, false).squaredNorm();
+    if (!weights_[1] && !weights_[3] && !weights_[6]) {return cost;}
+    // Independent samples keep safety latches and backend caches out of the gradient.
+    auto snap = StpikTaskAccess::capture(state, start_.model, start_.backend, start_.solver, start_.tasks);
+    if (!snap.unavailable_reason.empty()) {return std::numeric_limits<double>::quiet_NaN();}
+    const TaskContext context{snap.model, snap.backend, {}, [this] {return start_.captured;}};
+    std::vector<TaskComputation> computations(snap.tasks.size());
+    for (size_t i = 0; i < snap.tasks.size(); ++i) {
+      StpikTaskAccess::bind(*snap.tasks[i], context);
+      snap.tasks[i]->prepare_computation(computations[i]);
+    }
+    const auto task = find_robot_nominal_task(snap.tasks);
+    Eigen::Isometry3d desired;
+    std::string reason;
+    if (facing_reference_) {
+      const auto reference = facing_reference_->geometry().command(phase.s, phase.rate);
+      for (const auto i : reference_tasks_) {
+        auto & follower = static_cast<FacingTaskCommon &>(*snap.tasks[i]);
+        if (!follower.set_facing_reference(reference, reason)) {
+          return std::numeric_limits<double>::quiet_NaN();
+        }
+      }
+    } else {
+      const auto tip = std::dynamic_pointer_cast<PoseTaskCommon>(snap.tasks[primary_]);
+      sm::BaseCoordinates feedforward;
+      pose_reference_->sample(phase.s, phase.rate, desired, feedforward);
+      geometry_msgs::msg::PoseStamped target;
+      target.header.frame_id = start_.model->world_frame();
+      target.pose = poseMessage(desired);
+      if (!tip || !tip->set_feedforward_option("auto_update_target_pose",
+          rclcpp::Parameter("auto_update_target_pose", false), reason) ||
+        !tip->set_pose_goal(target) || !tip->set_feedforward(feedforward, tip->feedforward_epoch()))
+      {return std::numeric_limits<double>::quiet_NaN();}
+    }
+    if (!task || !apply_robot_nominal_reference(snap.tasks, *task, streamed.base, streamed.base_rates,
+        streamed.joints, streamed.joint_velocities, reason, nominal_activation_))
+    {return std::numeric_limits<double>::quiet_NaN();}
+    snap.backend->update(state);
+    TaskManager::update_tasks_into(snap.tasks, computations, state, *snap.backend);
+    if (facing_reference_) {
+      for (auto & computation : computations) {
+        if (computation.jacobian.cols() == scales_.size()) {
+          computation.jacobian.leftCols(start_.model->base_dofs()).setZero();
+        }
+      }
+    }
+    if (weights_[1]) {
+      sm::BaseCoordinates error;
+      if (facing_reference_) {
+        const auto & primary = static_cast<const FacingTaskCommon &>(*snap.tasks[primary_]);
+        using Side = FacingTaskCommon::Side;
+        FrameState left, right;
+        if (!primary.side_state(*snap.backend, Side::Left, left, reason) ||
+          !primary.side_state(*snap.backend, Side::Right, right, reason))
+        {return std::numeric_limits<double>::quiet_NaN();}
+        const auto rows = facing_reference_->geometry().error(phase.s, {left.pose, right.pose});
+        if (!rows.valid) {return std::numeric_limits<double>::quiet_NaN();}
+        error = rows.error;
+      } else {
+        if (!computations[primary_].has_frame_pose) {return std::numeric_limits<double>::quiet_NaN();}
+        const auto & q = goal_.tolerance_orientation;
+        const auto axes = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
+        error = sm::cartesianTrackingError(desired, computations[primary_].frame_pose, axes, activation_);
+      }
+      cost += weights_[1] * task_reference_->normalizedErrorSquared(phase.s, error);
+    }
+    if (weights_[3]) {
+      double margin = 1.0 / (1.0 + scene_->clearance(state) / p_.position_scale);
+      for (const auto & task : snap.tasks) {
+        for (const auto & m : StpikTaskAccess::preventive_margins(*task, state)) {
+          margin += std::pow(std::max(0.0, m.deficit), 2);
+        }
+      }
+      cost += weights_[3] * margin;
+    }
+    if (weights_[6]) {
+      HierarchySolver::Prefix prefix;
+      prefix.before_task = cut_;
+      prefix.locked_leading_dofs = facing_reference_ ? start_.model->base_dofs() : 0;
+      prefix.scales = scales_;
+      snap.solver.solve(computations, nullptr, options_.singular_value_tolerance, &prefix);
+      cost += weights_[6] * manipulabilityCost(state, snap.tasks, computations, prefix);
+    }
+    return cost;
+  }
+
+  Vector descentDirection(const Segment & continuation) const
+  {
+    const auto phase = sm::segmentPhase(continuation, 0.0);
+    const auto nominal = global_->sample(phase.s, phase.rate);
+    sm::WholeBodyNominal reference;
+    sm::WholeBodyNominalSample streamed;
+    std::string reason;
+    if (!reference.init(continuation.joints, continuation.base, reason) ||
+      !reference.sample(0.0, streamed, reason))
+    {return {};}
+    const auto cost_at = [&](const Vector & delta) {
+        auto state = start_.initial_state;
+        auto pose = pose_math::base_pose_from_state(state);
+        Eigen::Vector3d rotation = Eigen::Vector3d::Zero();
+        const auto & axes = start_.model->active_base_dofs();
+        for (size_t i = 0; i < axes.size(); ++i) {
+          if (axes[i] < 3) {pose.translation()(axes[i]) += delta(i);}
+          else {rotation(axes[i] - 3) = delta(i);}
+        }
+        const double angle = rotation.norm();
+        if (angle > 0) {
+          pose.linear() = Eigen::AngleAxisd(angle, rotation / angle) * pose.linear();
+        }
+        state.base_position = pose.translation();
+        state.base_rpy = sm::baseCoordinates(pose).tail<3>();
+        state.joint_positions += delta.tail(state.joint_positions.size());
+        try {
+          return instantaneousCost(state, nominal, streamed, phase);
+        } catch (const std::exception &) {
+          // A perturbed state can leave a task's kinematic domain.
+          return std::numeric_limits<double>::quiet_NaN();
+        }
+      };
+    // Central differences along Z directly estimate Z^T grad(c), so no
+    // evaluations are spent on constrained coordinates. Bound scene evaluations.
+    constexpr double step = 1e-3;
+    Vector descent = Vector::Zero(initial_basis_.cols());
+    const Eigen::Index directions = std::min<Eigen::Index>(descent.size(), 12);
+    for (Eigen::Index i = 0; i < directions && !strategyExpired(); ++i) {
+      const Vector delta = step * scales_.cwiseProduct(initial_basis_.col(i));
+      const double plus = cost_at(delta);
+      if (strategyExpired()) {break;}
+      const double minus = cost_at(-delta);
+      if (std::isfinite(plus) && std::isfinite(minus)) {descent(i) = (minus - plus) / (2 * step);}
+    }
+    return initial_basis_ * descent;
+  }
+
+  void appendToolPoses(sm::msg::LocalCandidatePath & path, const sm::ToolPoses & measured) const
+  {
+    path.poses.push_back(poseMessage(measured.left));
+    if (facing_reference_) {path.right_poses.push_back(poseMessage(measured.right));}
   }
 
   void recover(ExploredPath & candidate, const StpikCheck::Canceled & canceled)
@@ -332,7 +739,7 @@ private:
       if (canceled()) {return;}
       const double time = duration * (static_cast<double>(i) / count);
       const double s = progress(time);
-      auto sample = global_.sample(s, 0.0);
+      auto sample = global_->sample(s, 0.0);
       for (auto j : continuous_) {
         sample.joints(j) = initial_joints(j) +
           std::remainder(sample.joints(j) - initial_joints(j), 2.0 * std::acos(-1.0));
@@ -353,18 +760,29 @@ private:
     tracking.samples.clear();
     tracking.trajectory.duration = duration;
     tracking.goal_time_tolerance = 0.0;
-    tracking.nominal_joints = std::move(ref.joints);
-    tracking.nominal_base = std::move(ref.base);
     StpikCheck::Rollout rollout;
     rollout.prefix.scales = scales_;
-    rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
-        const double s = progress(time);
-        pose = path_.atProgress(s);
-        velocity = path_.progressTangent() * (s < 1.0 ? rate : 0.0);
-      };
+    if (facing_reference_) {
+      rollout.prefix.before_task = cut_;
+      rollout.prefix.locked_leading_dofs = start_.model->base_dofs();
+      rollout.facing_phase = [&](double time) {
+          const double s = progress(time);
+          return sm::PathPhase{s, s < 1.0 ? rate : 0.0};
+        };
+      tracking.facing_timing.clear();
+      tracking.nominal_activation = nominal_activation_;
+      tracking.nominal_progress = ref.progress;
+    } else {
+      rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
+          const double s = progress(time);
+          pose_reference_->sample(s, s < 1.0 ? rate : 0.0, pose, velocity);
+        };
+    }
+    tracking.nominal_joints = std::move(ref.joints);
+    tracking.nominal_base = std::move(ref.base);
     rollout.command = [&](double, const WholeBodyState & state,
         const std::vector<TaskComputation> &, const sm::BaseCoordinates &,
-        const HierarchySolver::Prefix &, WholeBodyCommand & command) {
+        const sm::ToolPoses &, const HierarchySolver::Prefix &, WholeBodyCommand & command) {
         if (!scene_->within_model_limits(
             state, command.generalized_velocity.tail(state.joint_positions.size())))
         {throw std::runtime_error("MoveIt joint position or velocity bound exceeded");}
@@ -372,19 +790,22 @@ private:
           throw std::runtime_error(scene_->collision_diagnostic());
         }
       };
-    rollout.stop_when = [&](double time, const Eigen::Isometry3d & pose) {
-        if (time > 0.0) {candidate.path.poses.push_back(poseMessage(pose));}
-        return rejoined(progress(time), pose);
+    rollout.stop_when = [&](double time, const sm::ToolPoses & pose) {
+        if (time > 0.0) {appendToolPoses(candidate.path, pose);}
+        return task_reference_->rejoined(progress(time), pose);
       };
     auto result = StpikCheck::run(
       std::move(endpoint), tracking, options_, canceled, {}, {}, {}, {}, &rollout);
     candidate.path.rejoined = result.outcome == result.SUCCESS;
   }
 
-  Trial simulate(const Segment & ref, const Vector * perturbation, bool shooting)
+  Trial simulate(
+    const Segment & ref, const ExplorationCandidate & candidate, const std::string & strategy,
+    bool shooting, bool inspect_only = false)
   {
     Trial trial;
-    ++trials_;
+    trial.strategy = strategy;
+    if (!inspect_only) {++trials_;}
     auto snap = StpikTaskAccess::capture(
       start_.initial_state, start_.model, start_.backend,
       start_.solver, start_.tasks);
@@ -398,12 +819,40 @@ private:
     tracking.nominal_joints = ref.joints; tracking.nominal_base = ref.base;
     StpikCheck::Rollout rollout;
     rollout.prefix.before_task = cut_; rollout.prefix.scales = scales_;
-    rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
-        const auto phase = sm::segmentPhase(ref, time);
-        pose = path_.atProgress(phase.s); velocity = path_.progressTangent() * phase.rate;
-      };
+    if (facing_reference_) {
+      tracking.facing_timing.clear();
+      tracking.nominal_activation = nominal_activation_;
+      tracking.nominal_progress = ref.progress;
+      rollout.prefix.locked_leading_dofs = start_.model->base_dofs();
+      rollout.facing_phase = [&](double time) {return sm::segmentPhase(ref, time);};
+    } else {
+      rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
+          const auto phase = sm::segmentPhase(ref, time);
+          pose_reference_->sample(phase.s, phase.rate, pose, velocity);
+        };
+    }
+    if (rho_.empty()) {
+      rollout.inspect_initial = [&](const WholeBodyState & state,
+          const std::vector<TaskComputation> & computations, const HierarchySolver::Prefix & prefix) {
+          measureInitial(state, tasks, computations, prefix);
+        };
+    }
+    if (inspect_only) {
+      rollout.command = [](double, const WholeBodyState &, const std::vector<TaskComputation> &,
+          const sm::BaseCoordinates &, const sm::ToolPoses &, const HierarchySolver::Prefix &,
+          WholeBodyCommand &) {};
+      rollout.stop_when = [](double, const sm::ToolPoses &) {return true;};
+      trial.report = StpikCheck::run(
+        std::move(snap), tracking, options_, [this] {return expired();}, {}, {}, {}, {}, &rollout);
+      if (trial.report.outcome == trial.report.SUCCESS) {
+        trial.report.code = "NO_FEASIBLE_EXPLORATION";
+        trial.report.message = "No enabled exploration strategy found a continuation";
+      }
+      return trial;
+    }
     double sum = 0, terminal = 0, terminal_cartesian = 0,
       min_clearance = std::numeric_limits<double>::infinity();
+    double continuability = 0;
     double last_time = 0, confirmed = p_.start_progress;
     Vector previous;
     size_t rank = 0;
@@ -413,46 +862,45 @@ private:
     std::vector<sm::BaseCoordinates> base;
     std::vector<Vector> joints;
     ExploredPath explored;
+    explored.path.strategy = strategy;
     size_t rejoin_sample = 1;
-    rollout.observe_pose = [&](double time, const Eigen::Isometry3d & pose) {
-        explored.path.poses.push_back(poseMessage(pose));
-        if (!rejoined(sm::segmentPhase(ref, time).s, pose)) {
+    rollout.observe_pose = [&](double time, const sm::ToolPoses & pose) {
+        appendToolPoses(explored.path, pose);
+        if (!task_reference_->rejoined(sm::segmentPhase(ref, time).s, pose)) {
           rejoin_sample = explored.path.poses.size() + 1;
         }
       };
     rollout.command = [&](double time, const WholeBodyState & state,
         const std::vector<TaskComputation> & computations,
-        const sm::BaseCoordinates & tip_error, const HierarchySolver::Prefix & prefix,
+        const sm::BaseCoordinates & tip_error, const sm::ToolPoses & measured,
+        const HierarchySolver::Prefix & prefix,
         WholeBodyCommand & cmd) {
         const auto phase = sm::segmentPhase(ref, time);
-        const auto nominal = global_.sample(phase.s, phase.rate);
+        const auto nominal = global_->sample(phase.s, phase.rate);
         const Vector deviation = tangent(nominal, state, false);
         if (time == 0) {trial.initial_basis = prefix.basis; trial.first_error = deviation.norm();}
         rank = prefix.rank;
         const double dt = time - last_time;
         last_time = time;
-        confirmed = sm::measuredProgress(
-          path_, confirmed, computations[tip_].frame_pose, axes_,
-          activation_, tolerance_, 1.0);
-        if (phase.s != p_.start_progress &&
-          path_.progressTangent().cwiseProduct(activation_).norm() < 1e-12)
-        {
-          throw std::runtime_error("Progress unobservable on active task axes");
-        }
-        const auto lead =
-          sm::cartesianTrackingError(
-          path_.atProgress(phase.s), path_.atProgress(
-            confirmed), axes_, activation_);
-        if ((lead.cwiseAbs().array() > tolerance_.array() + options_.numerical_tolerance).any()) {
-          throw std::runtime_error("Progress exceeds measured tip tracking tube");
-        }
+        confirmed = task_reference_->measuredProgress(confirmed, measured);
+        task_reference_->checkTrackingTube(phase.s, confirmed, p_.start_progress);
         double effort = 0;
         if (shooting) {
           Vector particular = prefix.particular.cwiseQuotient(scales_);
           Vector bias = tangent(nominal, state, true) + p_.gain * deviation - particular;
-          if (perturbation) {
-            bias += *perturbation;
-            effort = (prefix.basis.transpose() * *perturbation).squaredNorm();
+          if (candidate.posture_offset != 0.0) {
+            const double target = phase.s + candidate.posture_offset;
+            const double s = std::clamp(target, 0.0, 1.0);
+            const bool saturated = target != s || (s == 0.0 && phase.rate < 0.0) ||
+              (s == 1.0 && phase.rate > 0.0);
+            const double rate = saturated ? 0.0 : phase.rate;
+            const auto posture = global_->sample(s, rate);
+            bias = tangent(posture, state, true) + p_.gain * tangent(posture, state, false) -
+              particular;
+          }
+          if (candidate.perturbation) {
+            bias += *candidate.perturbation;
+            effort = (prefix.basis.transpose() * *candidate.perturbation).squaredNorm();
           }
           cmd.generalized_velocity =
             scales_.cwiseProduct(particular + prefix.basis * (prefix.basis.transpose() * bias));
@@ -500,25 +948,34 @@ private:
           dt > 0 ? ((normalized - previous) / dt).squaredNorm() : 0;
         previous = normalized;
         terminal = deviation.norm();
-        terminal_cartesian = tip_error.cwiseQuotient(tolerance_.cwiseMax(1e-6)).squaredNorm();
+        terminal_cartesian = task_reference_->normalizedErrorSquared(phase.s, tip_error);
         sm::msg::PredictionSample record;
-        record.tip_pose = poseMessage(computations[tip_].frame_pose);
+        record.tip_pose = poseMessage(measured.left);
+        if (facing_reference_) {record.right_tool_pose = poseMessage(measured.right);}
         record.elapsed = time; record.progress = phase.s; record.confirmed_progress = confirmed;
         record.hierarchy_rank = rank; record.configuration_error = terminal;
         record.active_constraints = std::move(active_now); record.clearance = clearance;
         std::copy_n(tip_error.data(), 6, record.cartesian_error.begin());
         trace.push_back(std::move(record));
-        trial.exploration_cost += dt * p_.weights[5] * effort / p_.horizon;
-        sum += dt * (p_.weights[0] * deviation.squaredNorm() + p_.weights[1] * terminal_cartesian +
-          p_.weights[3] * margin + p_.weights[4] * smooth + p_.weights[5] * effort);
+        trial.exploration_cost += dt * weights_[5] * effort / p_.horizon;
+        sum += dt * (weights_[0] * deviation.squaredNorm() + weights_[1] * terminal_cartesian +
+          weights_[3] * margin + weights_[4] * smooth + weights_[5] * effort);
+        if (weights_[6] && dt > 0) {
+          sum += dt * weights_[6] * manipulabilityCost(state, tasks, computations, prefix);
+        }
+        if (weights_[7] && time >= p_.horizon) {
+          // Use the first configured lookahead as the terminal continuability target.
+          const double offset = p_.posture_offsets.empty() ? 0.0 : p_.posture_offsets.front();
+          continuability = 1.0 - postureRho(std::min(1.0, phase.s + offset), state, prefix.basis);
+        }
       };
     auto settings = options_;
     if (!shooting) {settings.dt = std::max(1e-6, 0.5 * settings.dt);}
     WholeBodyState terminal_state;
     trial.report = StpikCheck::run(
-      snap, tracking, settings, [this] {return expired();}, {},
+      snap, tracking, settings, [this] {return strategyExpired();}, {},
       [&](const WholeBodyState & state, double time) {
-        if (time >= p_.horizon) {terminal_state = state;}
+        if (time >= p_.horizon - (facing_reference_ ? 1e-9 : 0.0)) {terminal_state = state;}
       }, {}, {}, &rollout);
     trial.report.trace = std::move(trace);
     trial.report.hierarchy_rank = rank;
@@ -528,6 +985,7 @@ private:
     if (trial.report.outcome == trial.report.SUCCESS) {
       if (rejoin_sample <= explored.path.poses.size()) {
         explored.path.poses.resize(rejoin_sample);
+        if (facing_reference_) {explored.path.right_poses.resize(rejoin_sample);}
         explored.path.rejoined = true;
       } else {
         snap.initial_state = std::move(terminal_state);
@@ -553,18 +1011,29 @@ private:
       }
       trial.segment = shooting ? knots(times, phases, base, joints) : ref;
       const double missed = std::min(1.0, p_.start_progress + advance_) - ref.progress.back();
-      trial.cost = sum / p_.horizon + p_.weights[2] *
+      trial.cost = sum / p_.horizon + weights_[2] *
         (terminal * terminal + terminal_cartesian + missed * missed);
+      if (weights_[7]) {trial.cost += weights_[7] * continuability;}
+    }
+    explored.path.cost = trial.cost;
+    explored.path.rho = std::numeric_limits<double>::quiet_NaN();
+    if (!rho_.empty()) {
+      const double target = std::clamp(ref.progress.front() + candidate.posture_offset, 0.0, 1.0);
+      const auto cached = std::find(rho_progress_.begin(), rho_progress_.end(), target);
+      explored.path.rho = cached == rho_progress_.end() ?
+        postureRho(target, start_.initial_state, initial_basis_) :
+        rho_[cached - rho_progress_.begin()];
     }
     explored_.push_back(std::move(explored));
     return trial;
   }
 
-  void consider(const Trial & shot, Trial & best)
+  void consider(const Trial & shot, const ExplorationCandidate & candidate, Trial & best)
   {
-    if (!std::isfinite(shot.cost) || expired()) {return;}
-    auto replay = simulate(shot.segment, nullptr, false);
+    if (!std::isfinite(shot.cost) || strategyExpired()) {return;}
+    auto replay = simulate(shot.segment, candidate, shot.strategy, false);
     replay.cost += shot.exploration_cost;
+    explored_.back().path.cost = replay.cost;
     if (!std::isfinite(replay.cost)) {return;}
     // Exploration energy also belongs to the reference being ranked on replay.
     if (std::isfinite(best.cost) && !(replay.cost < best.cost - p_.improvement)) {return;}
@@ -574,21 +1043,31 @@ private:
   const StpikSnapshot & start_;
   const StpikAction::Goal & goal_;
   const sm::msg::LocalPrediction & p_;
+  std::array<double, 8> weights_{};
   StpikOptions options_;
   StpikCheck::Canceled canceled_;
   Clock::time_point started_ = Clock::now();
-  sm::CartesianPosePath path_;
-  sm::ProgressNominal global_;
+  double strategy_deadline_ = std::numeric_limits<double>::infinity();
+  std::unique_ptr<ProgressReference> task_reference_;
+  const FramePoseReference * pose_reference_ = nullptr;
+  const FacingReference * facing_reference_ = nullptr;
+  const sm::ProgressNominal * global_ = nullptr;
+  std::vector<size_t> reference_tasks_;
+  std::vector<bool> nominal_activation_;
   sm::WholeBodyNominal incumbent_;
   std::unique_ptr<PostureScene> scene_;
-  size_t cut_ = 0, tip_ = 0;
+  size_t cut_ = 0, primary_ = 0;
   unsigned trials_ = 0;
   std::vector<ExploredPath> explored_;
   std::vector<std::string> names_;
   std::vector<size_t> continuous_;
   Vector scales_;
-  sm::BaseCoordinates activation_ = sm::BaseCoordinates::Ones(), tolerance_;
-  Eigen::Matrix3d axes_;
+  sm::BaseCoordinates activation_ = sm::BaseCoordinates::Ones();
+  Eigen::MatrixXd initial_basis_, svd_directions_;
+  size_t initial_rank_ = 0;
+  std::vector<double> rho_, rho_progress_, singular_values_;
+  std::string blocking_task_, blocking_reason_;
+  std::vector<uint32_t> successes_;
   double advance_ = 0;
 };
 }

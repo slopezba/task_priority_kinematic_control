@@ -774,6 +774,27 @@ TEST_F(FacingNominalTest, FacingNominalFollowsTheFacingPathWithTheBaseHeld)
   EXPECT_EQ(tasks, original);
 }
 
+TEST_F(FacingNominalTest, NominalKnotProgressMatchesTheFacingTimeLaw)
+{
+  const auto plan = optimize();
+  ASSERT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
+  const auto check = nominal_tracking_goal(goal, plan);
+  facing::Timing timing;
+  std::string reason;
+  ASSERT_TRUE(timing.init(goal.facing_timing, reason)) << reason;
+  ASSERT_EQ(timing.phases().size(), 2u);
+  ASSERT_EQ(check.nominal_progress.size(), check.nominal_joints.points.size());
+  ASSERT_FALSE(check.nominal_progress.empty());
+  EXPECT_DOUBLE_EQ(check.nominal_progress.front(), 0.0);
+  EXPECT_DOUBLE_EQ(check.nominal_progress.back(), 1.0);
+  EXPECT_TRUE(std::is_sorted(check.nominal_progress.begin(), check.nominal_progress.end()));
+  for (size_t i = 0; i < check.nominal_progress.size(); ++i) {
+    const double t = sura_manipulation_actions::baseTrajectorySeconds(
+      check.nominal_joints.points[i].time_from_start);
+    EXPECT_NEAR(check.nominal_progress[i], timing.progress(t), 1e-8) << "knot " << i;
+  }
+}
+
 TEST_F(FacingNominalTest, PrimaryPathUsesTheReferenceTaskControlledPoints)
 {
   using Side = FacingTaskCommon::Side;

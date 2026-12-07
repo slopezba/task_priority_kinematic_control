@@ -41,6 +41,11 @@ WholeBodyCommand HierarchySolver::solve(const std::vector<TaskComputation> & tas
   out.generalized_velocity = Eigen::VectorXd::Zero(dofs_);
   Eigen::MatrixXd projector = Eigen::MatrixXd::Identity(dofs_, dofs_);
 
+  if (prefix && prefix->locked_leading_dofs) {
+    if (prefix->locked_leading_dofs > dofs_) {throw std::invalid_argument("Invalid locked DOFs");}
+    projector.diagonal().head(prefix->locked_leading_dofs).setZero();
+  }
+
   if (diagnostic) {
     *diagnostic = Diagnostic{};
     diagnostic->minimum_singular_values.assign(tasks.size(), std::numeric_limits<double>::infinity());
@@ -55,7 +60,7 @@ WholeBodyCommand HierarchySolver::solve(const std::vector<TaskComputation> & tas
       prefix->particular = out.generalized_velocity;
       Eigen::JacobiSVD<Eigen::MatrixXd> svd(projector, Eigen::ComputeFullU);
       const Eigen::Index free = (svd.singularValues().array() > 0.5).count();
-      prefix->rank = dofs_ - free;
+      prefix->rank = dofs_ - prefix->locked_leading_dofs - free;
       const Eigen::MatrixXd scaled = prefix->scales.cwiseInverse().asDiagonal() * svd.matrixU().leftCols(free);
       prefix->basis.resize(projector.rows(), free);
       if (free) {

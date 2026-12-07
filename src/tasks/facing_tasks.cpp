@@ -138,9 +138,9 @@ bool FacingPointingTask::set_gain(const std::vector<double> & gain, std::string 
   return true;
 }
 
-void FacingPointingTask::append_state(std::ostream & out) const
+void FacingPointingTask::append_state(std::ostream & out, bool streamed) const
 {
-  FacingTaskCommon::append_state(out);
+  FacingTaskCommon::append_state(out, streamed);
   out << mode_name(mode_) << ';' << gains_.transpose() << ';' << max_velocity_ << ';'
       << left_band_.activate_at() << ';' << left_band_.hold_at() << ';'
       << left_band_.active() << ';' << right_band_.active() << ';';
@@ -227,9 +227,9 @@ bool FacingRollTask::set_gain(const std::vector<double> & gain, std::string & me
   return true;
 }
 
-void FacingRollTask::append_state(std::ostream & out) const
+void FacingRollTask::append_state(std::ostream & out, bool streamed) const
 {
-  FacingTaskCommon::append_state(out);
+  FacingTaskCommon::append_state(out, streamed);
   out << mode_name(mode_) << ';' << gain_ << ';' << max_velocity_ << ';' << align_activate_ << ';'
       << align_release_ << ';' << aligned_ << ';' << band_.activate_at() << ';'
       << band_.hold_at() << ';' << band_.active() << ';' << band_.side() << ';';
@@ -328,9 +328,9 @@ bool FacingDistanceTask::set_gain(const std::vector<double> & gain, std::string 
   return true;
 }
 
-void FacingDistanceTask::append_state(std::ostream & out) const
+void FacingDistanceTask::append_state(std::ostream & out, bool streamed) const
 {
-  FacingTaskCommon::append_state(out);
+  FacingTaskCommon::append_state(out, streamed);
   out << mode_name(mode_) << ';' << (measure_ == Measure::Signed ? "signed" : "euclidean") << ';'
       << gain_ << ';' << max_velocity_ << ';' << band_.activate_at() << ';' << band_.hold_at()
       << ';' << band_.limit() << ';' << band_.active() << ';';

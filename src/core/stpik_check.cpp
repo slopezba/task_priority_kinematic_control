@@ -6,7 +6,8 @@
 #include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
 #include "sura_manipulation_actions/facing_timing.hpp"
-#include "sura_manipulation_actions/facing_tracking.hpp"
+#include "sura_manipulation_actions/facing_progress_reference.hpp"
+#include "sura_manipulation_actions/progress_nominal.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
 #include "sura_manipulation_actions/cartesian_tracking.hpp"
@@ -92,13 +93,27 @@ bool integrate(const WholeBodyModel & model, const Eigen::VectorXd & velocity, d
   return state.joint_positions.allFinite() && state.base_position.allFinite() && state.base_rpy.allFinite();
 }
 
+// The final command, including clamping and task stops, must retain the
+// velocities already achieved by higher-priority rows.
+std::optional<size_t> changed_prefix_task(const std::vector<TaskComputation> & computations,
+  const HierarchySolver::Prefix & prefix, const Eigen::VectorXd & velocity, double tolerance)
+{
+  for (size_t i = 0; i < prefix.before_task; ++i) {
+    const auto & task = computations[i];
+    if (task.active && task.jacobian.rows() &&
+      (task.jacobian * (velocity - prefix.particular)).lpNorm<Eigen::Infinity>() > tolerance)
+    {return i;}
+  }
+  return std::nullopt;
+}
+
 // Every enabled facing task follows the progress path. The primary supplies the tracking geometry.
 // Tracking rows are [left pointing(2), right pointing(2), roll, distance].
 StpikAction::Result run_facing(
   StpikSnapshot & snapshot, const StpikAction::Goal & goal, const StpikOptions & options,
   const StpikCheck::Canceled & canceled, const StpikCheck::Progress & progress,
   const std::function<void(const WholeBodyState &, double)> & observe,
-  const StpikCheck::ValidateTasks & validate_tasks, const StpikCheck::Rollout * rollout,
+  const StpikCheck::ValidateTasks & validate_tasks, StpikCheck::Rollout * rollout,
   StpikAction::Result out)
 {
   namespace facing = sura_manipulation_actions::facing;
@@ -114,6 +129,7 @@ StpikAction::Result run_facing(
   if (!facing::fromMessage(goal.facing_path, left_goal, right_goal, path, reason))
   {return fail("INVALID_TRAJECTORY", reason);}
   const bool geometric = !goal.facing_timing.empty();
+  const bool predictive = rollout && rollout->facing_phase;
   facing::Timing timing;
   sura_manipulation_actions::WholeBodyNominal nominal;
   std::vector<Eigen::Index> nominal_columns;
@@ -152,7 +168,7 @@ StpikAction::Result run_facing(
       if (times.size() < 2 || times.front() != 0.0 || values.size() != times.size())
       {return fail("INVALID_TRAJECTORY", "Facing needs a timed nominal trajectory with one progress per point");}
       for (size_t i = 0; i < values.size(); ++i) {
-        if (!std::isfinite(values[i]) || values[i] < 0.0 || values[i] > 1.0 || (i && values[i] < values[i - 1]))
+        if (!std::isfinite(values[i]) || values[i] < 0.0 || values[i] > 1.0 || (!predictive && i && values[i] < values[i - 1]))
         {return fail("INVALID_TRAJECTORY", "nominal_progress must be nondecreasing in [0, 1]");}
       }
     }
@@ -348,8 +364,14 @@ StpikAction::Result run_facing(
     const bool path_ended = time >= path_end;
     const double path_time = path_ended ? duration + (time - path_end) : time - path_start;
     double rate = 0.0;
-    const double s = geometric ? timing.progress(path_time, &rate) :
-      facing::progressAtTime(times, values, path_time, &rate);
+    double s;
+    if (predictive) {
+      const auto phase = rollout->facing_phase(path_time);
+      s = phase.s; rate = phase.rate;
+    } else {
+      s = geometric ? timing.progress(path_time, &rate) :
+        facing::progressAtTime(times, values, path_time, &rate);
+    }
     if (!transitioning) {
       const auto reference = facing::referenceMessage(left_goal, right_goal, path, s, rate);
       for (const auto & task : followers) {
@@ -360,6 +382,20 @@ StpikAction::Result run_facing(
       }
     }
     TaskManager::update_tasks_into(snapshot.tasks, computations, state, *snapshot.backend);
+    HierarchySolver::Diagnostic diagnostic;
+    std::optional<WholeBodyCommand> initial_command;
+    if (predictive) {
+      for (auto & computation : computations) {
+        if (computation.jacobian.cols() == dofs) {
+          computation.jacobian.leftCols(snapshot.model->base_dofs()).setZero();
+        }
+      }
+      if (time == 0.0 && rollout->inspect_initial) {
+        initial_command = snapshot.solver.solve(computations, &diagnostic,
+          options.singular_value_tolerance, &rollout->prefix);
+        if (diagnostic.valid) {rollout->inspect_initial(state, computations, rollout->prefix);}
+      }
+    }
     for (const auto & task : snapshot.tasks) {
       if (!StpikTaskAccess::safety(*task, state, options.numerical_tolerance, out)) {
         return fail(out.code, out.message.empty() ?
@@ -380,8 +416,8 @@ StpikAction::Result run_facing(
     }
     if (validate_tasks) {validate_tasks(computations);}
     if (observe) {observe(state, time);}
-    const bool fixed_base = options.fixed_base || transitioning;
-    if (fixed_base) {
+    const bool fixed_base = options.fixed_base || transitioning || predictive;
+    if (fixed_base && !predictive) {
       const auto base_dofs = snapshot.model->base_dofs();
       for (auto & computation : computations) {
         if (computation.jacobian.cols() == dofs) {
@@ -389,8 +425,9 @@ StpikAction::Result run_facing(
         }
       }
     }
-    HierarchySolver::Diagnostic diagnostic;
-    auto command = snapshot.solver.solve(computations, &diagnostic, options.singular_value_tolerance, nullptr);
+    auto command = initial_command ? std::move(*initial_command) :
+      snapshot.solver.solve(computations, &diagnostic, options.singular_value_tolerance,
+        predictive ? &rollout->prefix : nullptr);
     if (!diagnostic.valid) {
       if (diagnostic.failing_task < snapshot.tasks.size()) {
         out.task_id = snapshot.tasks[diagnostic.failing_task]->id();
@@ -401,6 +438,16 @@ StpikAction::Result run_facing(
       out.minimum_singular_value = std::min(out.minimum_singular_value,
         diagnostic.minimum_singular_values[primary_index]);
     }
+    const sura_manipulation_actions::ToolPoses measured{left.pose, right.pose};
+    const auto rows = !transitioning ? facing::evaluate(left.pose, right.pose, {}, {},
+      left_goal, right_goal, path.sample(s), primary->min_distance()) : facing::Rows{};
+    if (predictive) {
+      if (rollout->observe_pose) {rollout->observe_pose(time, measured);}
+      if (!rows.valid || !rows.error.allFinite()) {
+        return fail("FACING_UNDEFINED", "Invalid facing tracking geometry");
+      }
+      rollout->command(time, state, computations, rows.error, measured, rollout->prefix, command);
+    }
     TaskManager::finalize_tasks_command(snapshot.tasks, computations, *snapshot.model,
       command, state.ros_time_ns);
     auto & velocity = command.generalized_velocity;
@@ -409,6 +456,11 @@ StpikAction::Result run_facing(
     }
     if (velocity.size() != dofs || !velocity.allFinite()) {
       return fail("NONFINITE_COMMAND", "Invalid final generalized velocity");
+    }
+    if (predictive) {
+      if (const auto failed = changed_prefix_task(computations, rollout->prefix, velocity,
+          options.numerical_tolerance))
+      {out.task_id = snapshot.tasks[*failed]->id(); return fail("PRIORITY_RESIDUAL", "Higher task velocity changed");}
     }
     for (Eigen::Index i = 0; i < dofs; ++i) {
       out.maximum_velocity_ratio = std::max(out.maximum_velocity_ratio, std::abs(velocity(i)) / limits(i));
@@ -419,12 +471,9 @@ StpikAction::Result run_facing(
     }
     const double end = duration + goal.goal_time_tolerance;
     if (!transitioning) {
-      const auto target = path.sample(s);
-      const auto rows = facing::evaluate(left.pose, right.pose, {}, {},
-        left_goal, right_goal, target, primary->min_distance());
       std::copy(rows.error.data(), rows.error.data() + 6, out.tracking_error.begin());
       const auto tracking = checker.check(rows, s, !roll_task || roll_task->aligned(),
-        path_time, path_ended);
+        path_time, path_ended && !predictive);
       if (tracking.failure) {
         out.task_id = goal.task_id;
         out.constraint = tracking.failure->phase;
@@ -433,12 +482,17 @@ StpikAction::Result run_facing(
       if (rollout && rollout->observe_facing) {
         rollout->observe_facing(rows.error, checker.pathBands(rows, s));
       }
-      if (tracking.reached_goal) {
+      const bool reached = predictive ?
+        (rollout->stop_when ? rollout->stop_when(time, measured) : path_ended) : tracking.reached_goal;
+      if (reached) {
         if (time != last_sample) {append_paths(left, right, state.ros_time_ns);}
         out.outcome = StpikAction::Result::SUCCESS; out.code = "SUCCESS";
         out.message = "Offline Task Priority simulation reached the facing goal within all constraints";
         recordState(out, state); return out;
       }
+    }
+    if (predictive && path_ended) {
+      return fail("GOAL_TOLERANCE", "Facing rollout did not rejoin the path before its deadline");
     }
     if (progress) {progress(time, transitioning ? goal.transition_timeout + end : path_start + end);}
     const double boundary = transitioning ? goal.transition_timeout :
@@ -657,12 +711,20 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
       if (reference_update) {reference_update(state, time);}
       snapshot.backend->update(state);
       TaskManager::update_tasks_into(snapshot.tasks, computations, state, *snapshot.backend);
+      HierarchySolver::Diagnostic diagnostic;
+      std::optional<WholeBodyCommand> initial_command;
+      if (time == 0.0 && rollout && rollout->inspect_initial) {
+        // Capture diagnostics even if initial safety or tracking subsequently rejects this trial.
+        initial_command = snapshot.solver.solve(computations, &diagnostic,
+          options.singular_value_tolerance, &rollout->prefix);
+        if (diagnostic.valid) {rollout->inspect_initial(state, computations, rollout->prefix);}
+      }
       const auto & pose_computation = computations[selected_index];
       if (!pose_computation.active || !pose_computation.has_frame_pose ||
         pose_computation.frame_id != goal.tip_frame || !pose_computation.frame_pose.matrix().allFinite())
       {return fail("POSE_TASK_INACTIVE", "Selected task cannot evaluate the requested end-effector frame");}
       const auto measured = pose_computation.frame_pose;
-      if (rollout && rollout->observe_pose) {rollout->observe_pose(time, measured);}
+      if (rollout && rollout->observe_pose) {rollout->observe_pose(time, {measured});}
       const Vector6 raw_tracking = error(desired, measured, axes);
       const Vector6 tracking = error(desired, measured, axes, activation);
       std::copy(raw_tracking.data(), raw_tracking.data() + 6, out.tracking_error.begin());
@@ -678,9 +740,9 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
       if (time == 0.0 && !within(tracking, path_tolerance, options.numerical_tolerance)) {
         return fail("INITIAL_STATE_MISMATCH", "Trajectory start does not match the controller snapshot");
       }
-      HierarchySolver::Diagnostic diagnostic;
-      auto command = snapshot.solver.solve(computations, &diagnostic, options.singular_value_tolerance,
-        rollout ? &rollout->prefix : nullptr);
+      auto command = initial_command ? std::move(*initial_command) :
+        snapshot.solver.solve(computations, &diagnostic, options.singular_value_tolerance,
+          rollout ? &rollout->prefix : nullptr);
       if (!diagnostic.valid) {
         if (diagnostic.failing_task < snapshot.tasks.size()) {
           out.task_id = snapshot.tasks[diagnostic.failing_task]->id();
@@ -690,20 +752,14 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
       rank_deficient = diagnostic.rank_deficient[selected_index];
       out.minimum_singular_value = std::min(out.minimum_singular_value,
         diagnostic.minimum_singular_values[selected_index]);
-      if (rollout) {rollout->command(time, state, computations, tracking, rollout->prefix, command);}
+      if (rollout) {rollout->command(time, state, computations, tracking, {measured}, rollout->prefix, command);}
       TaskManager::finalize_tasks_command(snapshot.tasks, computations, *snapshot.model,
         command, state.ros_time_ns);
       const auto & velocity = command.generalized_velocity;
       if (rollout) {
-        // The actual (possibly saturated/stopped) command must preserve each
-        // higher task's achieved velocity, including damping in the particular.
-        for (size_t i = 0; i < rollout->prefix.before_task; ++i) {
-          const auto & task = computations[i];
-          if (task.active && task.jacobian.rows() &&
-            (task.jacobian * (velocity - rollout->prefix.particular)).lpNorm<Eigen::Infinity>() >
-            options.numerical_tolerance)
-          {out.task_id = snapshot.tasks[i]->id(); return fail("PRIORITY_RESIDUAL", "Higher task velocity changed");}
-        }
+        if (const auto failed = changed_prefix_task(computations, rollout->prefix, velocity,
+            options.numerical_tolerance))
+        {out.task_id = snapshot.tasks[*failed]->id(); return fail("PRIORITY_RESIDUAL", "Higher task velocity changed");}
       }
       if (velocity.size() != dofs || !velocity.allFinite()) {
         return fail("NONFINITE_COMMAND", "Invalid final generalized velocity");
@@ -720,7 +776,7 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
         return fail(rank_deficient ? "TRACKING_SINGULARITY" : "PATH_TRACKING",
           "Cartesian path tolerance exceeded" + std::string(rank_deficient ? " with deficient projected Jacobian" : ""));
       }
-      const bool reached = rollout && rollout->stop_when ? rollout->stop_when(time, measured) :
+      const bool reached = rollout && rollout->stop_when ? rollout->stop_when(time, {measured}) :
         time >= path.duration() && within(tracking, goal_tolerance, options.numerical_tolerance);
       if (reached) {
         out.outcome = StpikAction::Result::SUCCESS; out.code = "SUCCESS";
