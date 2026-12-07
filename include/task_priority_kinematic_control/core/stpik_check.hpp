@@ -113,6 +113,8 @@ public:
   static bool posture_region(const TaskBase &, PostureRegion &, bool linearize = false);
   static std::vector<PreventiveMargin> preventive_margins(
     const TaskBase &, const WholeBodyState &);
+  static std::optional<double> active_set_margin(
+    const TaskBase &, const WholeBodyState &, const Eigen::MatrixXd & active_jacobian);
   static PostureSafetyCosts posture_safety_costs(
     const TaskBase &, const WholeBodyState &, double active_penalty);
 
@@ -134,6 +136,8 @@ public:
     // Exact geometric reference and spatial velocity at local execution time.
     std::function<void(double, Eigen::Isometry3d &, Eigen::Matrix<double, 6, 1> &)> target;
     HierarchySolver::Prefix prefix;
+    std::function<void(const WholeBodyState &, const std::vector<TaskComputation> &,
+      const HierarchySolver::Prefix &)> inspect_initial;
     std::function<void(double, const WholeBodyState &, const std::vector<TaskComputation> &,
       const Eigen::Matrix<double, 6, 1> &, const HierarchySolver::Prefix &, WholeBodyCommand &)> command;
     std::function<void(double, const Eigen::Isometry3d &)> observe_pose;

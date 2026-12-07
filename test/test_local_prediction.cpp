@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -161,6 +162,137 @@ TEST(ExplorationStrategyTest, PreservesBudgetChecksAndZeroAdvance)
   ASSERT_EQ(candidates.size(), 1u);
   ASSERT_TRUE(candidates.front().perturbation);
   EXPECT_EQ(*candidates.front().perturbation, 0.25 * basis.col(0));
+}
+
+TEST(ExplorationStrategyTest, ShiftsOnlyThePostureTargetInOffsetOrder)
+{
+  const std::vector<double> offsets{0.05, 0.1, 0.2};
+  for (const double sign : {1.0, -1.0}) {
+    std::vector<ExplorationCandidate> candidates;
+    PostureStrategy(offsets, sign).generate(
+      [&](const auto & candidate) {candidates.push_back(candidate);}, [] {return false;});
+    ASSERT_EQ(candidates.size(), offsets.size());
+    for (size_t i = 0; i < offsets.size(); ++i) {
+      EXPECT_TRUE(candidates[i].progress.follow_incumbent);
+      EXPECT_DOUBLE_EQ(candidates[i].progress.speed, 1.0);
+      EXPECT_DOUBLE_EQ(candidates[i].posture_offset, sign * offsets[i]);
+      EXPECT_FALSE(candidates[i].perturbation);
+    }
+  }
+}
+
+TEST(ExplorationStrategyTest, RandomDirectionsAreSeededAndStayInTheBasis)
+{
+  const Eigen::MatrixXd basis = Eigen::MatrixXd::Identity(3, 2);
+  const auto collect = [&](uint32_t seed) {
+      std::vector<Eigen::VectorXd> directions;
+      FreeRandomStrategy(basis, 0.3, 5, seed).generate(
+        [&](const auto & candidate) {directions.push_back(*candidate.perturbation);},
+        [] {return false;});
+      return directions;
+    };
+  const auto first = collect(13);
+  ASSERT_EQ(first.size(), 5u);
+  EXPECT_EQ(first, collect(13));
+  EXPECT_NE(first, collect(14));
+  std::mt19937 engine(13);
+  std::normal_distribution<double> gaussian;
+  const double scale = 0.3 / std::sqrt(2.0);
+  for (const auto & direction : first) {
+    EXPECT_DOUBLE_EQ(direction(0), scale * gaussian(engine));
+    EXPECT_DOUBLE_EQ(direction(1), scale * gaussian(engine));
+    EXPECT_DOUBLE_EQ(direction(2), 0.0);
+  }
+}
+
+TEST(ExplorationStrategyTest, CapsCombinationsAndVisitsBothSignsOfEachSingularVector)
+{
+  const Eigen::MatrixXd basis = Eigen::MatrixXd::Identity(3, 3);
+  std::vector<Eigen::VectorXd> directions;
+  const auto collect = [&](const auto & candidate) {directions.push_back(*candidate.perturbation);};
+  const auto available = [] {return false;};
+  const double amplitude = 0.5;
+  FreeCombinationStrategy(basis, amplitude, 5).generate(collect, available);
+  ASSERT_EQ(directions.size(), 5u);
+  const double a = amplitude / std::sqrt(2.0);
+  EXPECT_EQ(directions[0], Eigen::Vector3d(a, a, 0));
+  EXPECT_EQ(directions[1], Eigen::Vector3d(-a, -a, 0));
+  EXPECT_EQ(directions[2], Eigen::Vector3d(a, -a, 0));
+  EXPECT_EQ(directions[3], Eigen::Vector3d(-a, a, 0));
+  EXPECT_EQ(directions[4], Eigen::Vector3d(a, 0, a));
+  directions.clear();
+  Eigen::MatrixXd singular_directions(3, 3);
+  singular_directions << basis.col(2), -basis.col(0), basis.col(1);
+  SvdStrategy(singular_directions, amplitude, 2).generate(collect, available);
+  ASSERT_EQ(directions.size(), 4u);
+  EXPECT_EQ(directions[0], amplitude * basis.col(2));
+  EXPECT_EQ(directions[1], -amplitude * basis.col(2));
+  EXPECT_EQ(directions[2], -amplitude * basis.col(0));
+  EXPECT_EQ(directions[3], amplitude * basis.col(0));
+  directions.clear();
+  CostGradientStrategy([] {return Eigen::Vector3d(0, -3, 0);}, amplitude)
+  .generate(collect, available);
+  ASSERT_EQ(directions.size(), 1u);
+  EXPECT_EQ(directions.front(), Eigen::Vector3d(0, -amplitude, 0));
+}
+
+TEST(ExplorationStrategyTest, ReprojectedPhysicalDirectionsPreserveThePrefix)
+{
+  HierarchySolver solver;
+  solver.configure(4);
+  TaskComputation task;
+  task.active = true;
+  task.jacobian.resize(2, 4);
+  task.jacobian << 1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0;
+  task.desired_velocity = Eigen::Vector2d::Zero();
+  HierarchySolver::Prefix prefix;
+  prefix.before_task = 1;
+  prefix.scales = Eigen::Vector4d(0.1, 0.2, 0.5, 1.0);
+  const TaskComputation inactive;
+  solver.solve({task, inactive}, nullptr, 1e-6, &prefix);
+  const Eigen::Vector4d d(1.0, -2.0, 0.5, 3.0);
+  ASSERT_EQ(prefix.basis.cols(), 2);
+  const Eigen::MatrixXd scaled_prefix = task.jacobian * prefix.scales.asDiagonal();
+  EXPECT_LE((scaled_prefix * prefix.basis * (prefix.basis.transpose() * d)).norm(), 1e-12);
+}
+
+TEST(ExplorationStrategyTest, ProjectionRatioCoversAlignedOrthogonalMixedAndZeroTargets)
+{
+  const Eigen::MatrixXd basis = Eigen::Vector3d::UnitX();
+  EXPECT_DOUBLE_EQ(projectionRatio(basis, Eigen::Vector3d(2, 0, 0)), 1.0);
+  EXPECT_DOUBLE_EQ(projectionRatio(basis, Eigen::Vector3d(0, 2, 0)), 0.0);
+  EXPECT_DOUBLE_EQ(projectionRatio(basis, Eigen::Vector3d(3, 4, 0)), 0.6);
+  EXPECT_DOUBLE_EQ(projectionRatio(basis, Eigen::Vector3d::Zero()), 1.0);
+  EXPECT_DOUBLE_EQ(projectionRatio(Eigen::MatrixXd(3, 0), Eigen::Vector3d::UnitX()), 0.0);
+}
+
+TEST(ExplorationStrategyTest, AdaptiveOrderAndBudgetWeightsUseDiagnosticsAndSuccessHistory)
+{
+  const std::vector<std::string> names{"nominal", "svd", "free_random", "forward_posture",
+    "backward_posture", "physical_progress"};
+  const std::vector<uint32_t> zeros(names.size(), 0);
+  auto order = adaptiveStrategyOrder(names, zeros, 0.9, 0.8, 0.1, 1e-6);
+  ASSERT_EQ(order.size(), 5u);
+  EXPECT_EQ(order[0].index, 3u);
+  EXPECT_EQ(order[1].index, 4u);
+  EXPECT_NEAR(order[0].weight, 4.6, 1e-12);
+  EXPECT_NEAR(order[2].weight, 1.4, 1e-12);
+  EXPECT_DOUBLE_EQ(order.back().weight, 1.0);
+
+  order = adaptiveStrategyOrder(names, zeros, 0.1, 0.2, 0.0, 1e-6);
+  EXPECT_EQ(order[0].index, 1u);
+  EXPECT_EQ(order[1].index, 2u);
+  EXPECT_DOUBLE_EQ(order[0].weight, 6.0);
+  auto history = zeros;
+  history[2] = 3;
+  const auto learned = adaptiveStrategyOrder(names, history, 0.1, 0.2, 0.0, 1e-6);
+  EXPECT_EQ(learned.front().index, 2u);
+  EXPECT_NEAR(learned.front().weight, 6.0 * (1.0 + std::log(4.0)), 1e-12);
+  EXPECT_GT(learned.front().weight / (learned.front().weight + learned[1].weight), 0.5);
+
+  const auto backward_only = adaptiveStrategyOrder(
+    {"backward_posture", "free_random"}, {0, 0}, 0.95, 0.2, 0.1, 1e-6);
+  EXPECT_EQ(backward_only.front().index, 1u);
 }
 }  // namespace
 }  // namespace task_priority_kinematic_control

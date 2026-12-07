@@ -906,6 +906,157 @@ TEST_F(StpikTest, LocalActivatedRestrictionAndNoLocalSolution)
   EXPECT_TRUE(local.segment.progress.empty());
 }
 
+TEST_F(StpikTest, LocalForwardPostureRecoversWithoutSlowingCartesianProgress)
+{
+  auto request = local_goal(true);
+  auto & prediction = request.prediction;
+  prediction.start_progress = prediction.maximum_progress = 0.4;
+  prediction.posture_offsets = {0.7};
+  request.nominal_joints.points.back().positions[1] = 1.0;
+  const auto right_joint = prediction.robot_description.find("<joint name=\"r\"");
+  ASSERT_NE(right_joint, std::string::npos);
+  const auto velocity = prediction.robot_description.find("velocity=\"1\"", right_joint);
+  ASSERT_NE(velocity, std::string::npos);
+  prediction.robot_description.replace(velocity, std::string("velocity=\"1\"").size(),
+    "velocity=\"0.1\"");
+  state.base_position.z() = 0.02;
+  state.joint_positions(1) = 1.0;
+  prediction.scene.robot_state.joint_state.position[1] = 1.0;
+
+  prediction.strategies = {"nominal"};
+  const auto captured = snapshot();
+  const auto nominal = predict_local_segment(captured, request, options);
+  ASSERT_EQ(nominal.code, "NO_LOCAL_CONTINUATION") << nominal.message;
+  EXPECT_NE(nominal.message.find("MoveIt joint position or velocity bound"), std::string::npos);
+  prediction.strategies.push_back("forward_posture");
+  const auto result = predict_local_segment(captured, request, options);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.message;
+  EXPECT_EQ(result.selected_strategy, "forward_posture");
+  EXPECT_NEAR(result.segment.progress.front(), 0.4, 1e-12);
+  EXPECT_NEAR(result.segment.progress.back(), 0.5, 1e-12);
+  EXPECT_EQ(result.strategy_successes, (std::vector<uint32_t>{0, 1}));
+  EXPECT_EQ(result.rho_progress, (std::vector<double>{0.4, 1.0, 0.0}));
+  ASSERT_EQ(result.rho.size(), 3u);
+  EXPECT_NEAR(result.rho[1], 0.0, 1e-12);
+  EXPECT_EQ(result.prefix_rank + result.null_space_dimension, model->total_dofs());
+  EXPECT_EQ(result.blocking_task, "left_pose");
+  EXPECT_EQ(result.blocking_reason, "largest_normalized_prefix_error");
+}
+
+TEST_F(StpikTest, LocalCostGradientTracksSuccessByName)
+{
+  state.joint_positions(1) = 0.06;
+  auto request = local_goal(false);
+  auto & prediction = request.prediction;
+  prediction.strategies = {"nominal", "cost_gradient"};
+  prediction.strategy_names = {"cost_gradient", "nominal"};
+  prediction.strategy_successes = {2, 4};
+  prediction.weights = {1, 0, 8, 0, 0, 0};
+  const auto result = predict_local_segment(snapshot(), request, options);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.message;
+  EXPECT_EQ(result.selected_strategy, "cost_gradient");
+  EXPECT_LT(result.segment_cost, result.continuation_cost);
+  EXPECT_EQ(result.strategy_names, prediction.strategies);
+  EXPECT_EQ(result.strategy_successes, (std::vector<uint32_t>{4, 3}));
+  ASSERT_EQ(result.explored_paths.size(), 3u);
+  EXPECT_EQ(result.explored_paths.back().strategy, result.selected_strategy);
+  EXPECT_DOUBLE_EQ(result.explored_paths.back().cost, result.segment_cost);
+  EXPECT_DOUBLE_EQ(result.explored_paths.back().rho, result.rho.front());
+}
+
+TEST_F(StpikTest, LocalAdaptiveSearchReordersOnlyEnabledStrategies)
+{
+  auto request = local_goal(false);
+  auto & prediction = request.prediction;
+  prediction.strategies = {"backward_posture", "forward_posture"};
+  prediction.posture_offsets = {0.1};
+  prediction.strategy_names = {"forward_posture"};
+  prediction.strategy_successes = {2};
+  const auto captured = snapshot();
+  const auto ordered = predict_local_segment(captured, request, options);
+  ASSERT_EQ(ordered.outcome, ordered.SUCCESS) << ordered.message;
+  ASSERT_EQ(ordered.explored_paths.size(), 4u);
+  EXPECT_EQ(ordered.explored_paths.front().strategy, "backward_posture");
+  EXPECT_EQ(ordered.explored_paths.back().strategy, "forward_posture");
+
+  prediction.adaptive = true;
+  const auto adaptive = predict_local_segment(captured, request, options);
+  ASSERT_EQ(adaptive.outcome, adaptive.SUCCESS) << adaptive.message;
+  ASSERT_EQ(adaptive.explored_paths.size(), 4u);
+  EXPECT_EQ(adaptive.explored_paths.front().strategy, "forward_posture");
+  EXPECT_EQ(adaptive.explored_paths.back().strategy, "backward_posture");
+  EXPECT_EQ(adaptive.selected_strategy, "forward_posture");
+  EXPECT_EQ(adaptive.strategy_successes, (std::vector<uint32_t>{0, 3}));
+}
+
+TEST_F(StpikTest, LocalRejoinRequiresConsecutiveFeasibleNominalChecks)
+{
+  auto request = local_goal(false);
+  auto & prediction = request.prediction;
+  prediction.strategies = {"nominal", "backward_posture"};
+  prediction.posture_offsets = {0.1};
+  prediction.incumbent_strategy = "backward_posture";
+  prediction.rejoin_periods = 2;
+  const auto captured = snapshot();
+  const auto first = predict_local_segment(captured, request, options);
+  ASSERT_EQ(first.outcome, first.SUCCESS) << first.message;
+  EXPECT_EQ(first.rejoin_streak, 1u);
+  EXPECT_EQ(first.selected_strategy, "backward_posture");
+  prediction.rejoin_streak = first.rejoin_streak;
+  const auto second = predict_local_segment(captured, request, options);
+  ASSERT_EQ(second.outcome, second.SUCCESS) << second.message;
+  EXPECT_EQ(second.rejoin_streak, 2u);
+  EXPECT_EQ(second.selected_strategy, "nominal");
+  EXPECT_EQ(second.candidates, 1u);
+}
+
+TEST_F(StpikTest, LocalCostWeightsAddManipulabilityAndTerminalContinuability)
+{
+  auto request = local_goal(true);
+  request.prediction.explore = false;
+  const auto captured = snapshot();
+  const auto legacy = predict_local_segment(captured, request, options);
+  ASSERT_EQ(legacy.outcome, legacy.SUCCESS) << legacy.message;
+  request.prediction.weights.resize(8, 0.0);
+  const auto padded = predict_local_segment(captured, request, options);
+  ASSERT_EQ(padded.outcome, padded.SUCCESS) << padded.message;
+  EXPECT_DOUBLE_EQ(legacy.segment_cost, padded.segment_cost);
+  EXPECT_EQ(legacy.segment, padded.segment);
+  request.prediction.weights[6] = 2.0;
+  request.prediction.weights[7] = 3.0;
+  const auto weighted = predict_local_segment(captured, request, options);
+  ASSERT_EQ(weighted.outcome, weighted.SUCCESS) << weighted.message;
+  EXPECT_EQ(weighted.segment, padded.segment);
+  EXPECT_NEAR(weighted.segment_cost - padded.segment_cost, -2.0 * std::log(1e-6) + 3.0, 1e-8);
+}
+
+TEST_F(StpikTest, LocalBlockingDiagnosticsSurviveRejectionAtTheCapturedState)
+{
+  collision(0.01);
+  auto request = local_goal(false);
+  request.prediction.strategies = {"nominal"};
+  state.joint_positions(0) = 0.06;
+  const auto result = predict_local_segment(snapshot(), request, options);
+  ASSERT_EQ(result.code, "NO_LOCAL_CONTINUATION");
+  EXPECT_EQ(result.blocking_task, "collision");
+  EXPECT_EQ(result.blocking_reason, "smallest_active_constraint_margin");
+  EXPECT_EQ(result.prefix_rank + result.null_space_dimension, model->total_dofs());
+  EXPECT_FALSE(result.projected_singular_values.empty());
+  EXPECT_EQ(result.rho.size(), 7u);
+}
+
+TEST_F(StpikTest, LocalBlockingUsesTheSmallestActiveMarginAcrossPriorities)
+{
+  collision(0.01, "closest");
+  collision(0.007, "higher_priority");
+  auto request = local_goal(false);
+  request.prediction.strategies = {"nominal"};
+  state.joint_positions(0) = 0.02;
+  const auto result = predict_local_segment(snapshot(), request, options);
+  EXPECT_EQ(result.blocking_task, "closest");
+  EXPECT_EQ(result.blocking_reason, "smallest_active_constraint_margin");
+}
+
 TEST(PostureCostTest, ProximityActivationAndZeroActivationDistance)
 {
   EXPECT_DOUBLE_EQ(posture_limit_cost(0.3, 0.1, 0.2, false, 100), 0);

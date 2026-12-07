@@ -899,6 +899,31 @@ std::vector<PreventiveMargin> StpikTaskAccess::preventive_margins(
   return out;
 }
 
+std::optional<double> StpikTaskAccess::active_set_margin(
+  const TaskBase & task, const WholeBodyState & state, const Eigen::MatrixXd & active_jacobian)
+{
+  if (const auto * arm = dynamic_cast<const ArmManipulabilityTask *>(&task)) {
+    return (arm->last_w_ - arm->w_des_) / std::max(arm->w_des_ - arm->w_min_, 1e-6);
+  }
+  std::optional<double> smallest;
+  for (const auto & margin : preventive_margins(task, state)) {
+    const double norm = margin.gradient.norm();
+    if (!std::isfinite(margin.deficit) || norm <= 0 ||
+      margin.gradient.size() != active_jacobian.cols()) {continue;}
+    // Preventive margins include inactive boundaries. Match to a nonzero solver row.
+    for (Eigen::Index row = 0; row < active_jacobian.rows(); ++row) {
+      const auto jacobian = active_jacobian.row(row);
+      if (jacobian.squaredNorm() > 0 &&
+        std::abs(jacobian.dot(margin.gradient)) >= (1 - 1e-6) * jacobian.norm() * norm)
+      {
+        if (!smallest || -margin.deficit < *smallest) {smallest = -margin.deficit;}
+        break;
+      }
+    }
+  }
+  return smallest;
+}
+
 double posture_limit_cost(
   double distance, double activation, double preventive, bool active, double active_penalty)
 {

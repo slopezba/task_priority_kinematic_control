@@ -1,6 +1,8 @@
 #include "task_priority_kinematic_control/core/exploration_strategy.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <random>
 #include <utility>
 
 namespace task_priority_kinematic_control
@@ -35,5 +37,99 @@ void AxisStrategy::generate(const Visit & visit, const Expired & expired) const
       if (expired()) {break;}
     }
   }
+}
+
+void PostureStrategy::generate(const Visit & visit, const Expired & expired) const
+{
+  for (const double offset : offsets_) {
+    if (expired()) {break;}
+    visit({{1.0, true}, std::nullopt, sign_ * offset});
+  }
+}
+
+void FreeRandomStrategy::generate(const Visit & visit, const Expired & expired) const
+{
+  if (!basis_.cols()) {return;}
+  std::mt19937 engine(seed_);
+  std::normal_distribution<double> gaussian;
+  Eigen::VectorXd coordinates(basis_.cols());
+  // Keep the coordinates Gaussian with an RMS direction norm of amplitude.
+  const double scale = amplitude_ / std::sqrt(static_cast<double>(coordinates.size()));
+  for (uint32_t i = 0; i < count_ && !expired(); ++i) {
+    for (Eigen::Index j = 0; j < coordinates.size(); ++j) {coordinates(j) = gaussian(engine);}
+    Eigen::VectorXd direction = basis_ * (scale * coordinates);
+    visit({{1.0, true}, std::move(direction)});
+  }
+}
+
+void FreeCombinationStrategy::generate(const Visit & visit, const Expired & expired) const
+{
+  uint32_t remaining = count_;
+  for (Eigen::Index i = 0; i < basis_.cols(); ++i) {
+    for (Eigen::Index j = i + 1; j < basis_.cols(); ++j) {
+      for (double relative : {1.0, -1.0}) {
+        for (double sign : {1.0, -1.0}) {
+          if (!remaining || expired()) {return;}
+          Eigen::VectorXd direction =
+            (sign * amplitude_ / std::sqrt(2.0)) * (basis_.col(i) + relative * basis_.col(j));
+          visit({{1.0, true}, std::move(direction)});
+          --remaining;
+        }
+      }
+    }
+  }
+}
+
+void SvdStrategy::generate(const Visit & visit, const Expired & expired) const
+{
+  // Count singular vectors. Each contributes a positive and a negative probe.
+  AxisStrategy({1.0, true}, directions_.leftCols(std::min<Eigen::Index>(count_, directions_.cols())),
+    amplitude_).generate(visit, expired);
+}
+
+void CostGradientStrategy::generate(const Visit & visit, const Expired & expired) const
+{
+  if (expired()) {return;}
+  Eigen::VectorXd direction = direction_();
+  if (direction.norm() > 1e-12 && !expired()) {
+    direction *= amplitude_ / direction.norm();
+    visit({{1.0, true}, std::move(direction)});
+  }
+}
+
+double projectionRatio(const Eigen::MatrixXd & basis, const Eigen::VectorXd & displacement)
+{
+  const double norm = displacement.norm();
+  // Since Z is orthonormal, ||Z^T dq|| equals ||Z Z^T dq||.
+  return norm <= 1e-12 ? 1.0 : std::clamp((basis.transpose() * displacement).norm() / norm, 0.0, 1.0);
+}
+
+std::vector<StrategyShare> adaptiveStrategyOrder(
+  const std::vector<std::string> & names, const std::vector<uint32_t> & successes,
+  double forward_rho, double backward_rho, double sigma_min, double singular_tolerance)
+{
+  const double weak_spectrum = 1.0 - std::clamp(sigma_min / (10 * singular_tolerance), 0.0, 1.0);
+  const bool forward_enabled = std::find(names.begin(), names.end(), "forward_posture") != names.end();
+  const bool backward_enabled = std::find(names.begin(), names.end(), "backward_posture") != names.end();
+  const double posture_rho =
+    std::max(forward_enabled ? forward_rho : 0.0, backward_enabled ? backward_rho : 0.0);
+  const double free_bias = std::max(1.0 - posture_rho, weak_spectrum);
+  std::vector<StrategyShare> order;
+  for (size_t i = 0; i < names.size(); ++i) {
+    const auto & name = names[i];
+    if (name == "nominal") {continue;}  // Always evaluate the enabled baseline before exploration.
+    double bias = 0;
+    if (name == "forward_posture") {bias = forward_rho;}
+    else if (name == "backward_posture") {bias = backward_rho;}
+    else if (name == "svd" || name == "axis" || name == "free_random" ||
+      name == "free_combination" || name == "cost_gradient")
+    {bias = free_bias + 0.25 * weak_spectrum;}
+    // Give each strategy a nonzero share. Near-singularity tips a tie toward
+    // free probes. A logarithmic bonus rewards accepted segments with diminishing returns.
+    order.push_back({i, (1.0 + 4.0 * bias) * (1.0 + std::log1p(successes[i]))});
+  }
+  std::stable_sort(order.begin(), order.end(),
+    [](const StrategyShare & a, const StrategyShare & b) {return a.weight > b.weight;});
+  return order;
 }
 }  // namespace task_priority_kinematic_control

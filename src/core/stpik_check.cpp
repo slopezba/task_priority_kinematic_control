@@ -653,6 +653,14 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
       if (reference_update) {reference_update(state, time);}
       snapshot.backend->update(state);
       TaskManager::update_tasks_into(snapshot.tasks, computations, state, *snapshot.backend);
+      HierarchySolver::Diagnostic diagnostic;
+      std::optional<WholeBodyCommand> initial_command;
+      if (time == 0.0 && rollout && rollout->inspect_initial) {
+        // Capture diagnostics even if initial safety or tracking subsequently rejects this trial.
+        initial_command = snapshot.solver.solve(computations, &diagnostic,
+          options.singular_value_tolerance, &rollout->prefix);
+        if (diagnostic.valid) {rollout->inspect_initial(state, computations, rollout->prefix);}
+      }
       const auto & pose_computation = computations[selected_index];
       if (!pose_computation.active || !pose_computation.has_frame_pose ||
         pose_computation.frame_id != goal.tip_frame || !pose_computation.frame_pose.matrix().allFinite())
@@ -674,9 +682,9 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
       if (time == 0.0 && !within(tracking, path_tolerance, options.numerical_tolerance)) {
         return fail("INITIAL_STATE_MISMATCH", "Trajectory start does not match the controller snapshot");
       }
-      HierarchySolver::Diagnostic diagnostic;
-      auto command = snapshot.solver.solve(computations, &diagnostic, options.singular_value_tolerance,
-        rollout ? &rollout->prefix : nullptr);
+      auto command = initial_command ? std::move(*initial_command) :
+        snapshot.solver.solve(computations, &diagnostic, options.singular_value_tolerance,
+          rollout ? &rollout->prefix : nullptr);
       if (!diagnostic.valid) {
         if (diagnostic.failing_task < snapshot.tasks.size()) {
           out.task_id = snapshot.tasks[diagnostic.failing_task]->id();
