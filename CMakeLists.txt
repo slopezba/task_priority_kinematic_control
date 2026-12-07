@@ -68,6 +68,8 @@ add_library(${core_target} SHARED
   src/core/arm_manipulability_markers.cpp
   src/core/stpik_snapshot.cpp
   src/core/local_prediction.cpp
+  src/core/progress_reference.cpp
+  src/core/exploration_strategy.cpp
   src/core/stpik_check.cpp
   src/core/initial_posture.cpp
   src/core/nominal_trajectory.cpp
@@ -229,6 +231,12 @@ if(BUILD_TESTING)
   if(TARGET test_stpik_check)
     target_link_libraries(test_stpik_check ${core_target})
     ament_target_dependencies(test_stpik_check rclcpp sura_manipulation_actions)
+  endif()
+
+  ament_add_gtest(test_local_prediction test/test_local_prediction.cpp)
+  if(TARGET test_local_prediction)
+    target_link_libraries(test_local_prediction ${core_target})
+    ament_target_dependencies(test_local_prediction rclcpp sura_manipulation_actions)
   endif()
 
   foreach(collision_test IN ITEMS capsule_geometry plane_geometry self_collision_avoidance_task capsule_visualization joint_limits_markers stabilize_limits_markers)

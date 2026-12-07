@@ -1,8 +1,8 @@
 #include "task_priority_kinematic_control/core/local_prediction.hpp"
+#include "task_priority_kinematic_control/core/exploration_strategy.hpp"
 #include "task_priority_kinematic_control/core/posture_scene.hpp"
+#include "task_priority_kinematic_control/core/progress_reference.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
-#include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
-#include "sura_manipulation_actions/progress_nominal.hpp"
 
 #include <optional>
 #include <set>
@@ -59,8 +59,10 @@ public:
     if (!start.unavailable_reason.empty() || !start.model || !start.backend) {
       throw std::runtime_error("Snapshot unavailable: " + start.unavailable_reason);
     }
-    if (!options.valid(reason) || !path_.initTimed(goal.trajectory, reason) ||
-      !global_.init(goal.nominal_joints, goal.nominal_base, p_.global_progress, reason))
+    sm::CartesianPosePath path;
+    sm::ProgressNominal global;
+    if (!options.valid(reason) || !path.initTimed(goal.trajectory, reason) ||
+      !global.init(goal.nominal_joints, goal.nominal_base, p_.global_progress, reason))
     {throw std::invalid_argument(reason);}
     names_ = start.model->all_joint_names();
     if (goal.nominal_joints.joint_names != names_ ||
@@ -101,15 +103,6 @@ public:
       });
     if (selected == cut) {throw std::invalid_argument("Tip task must precede robot_nominal");}
     tip_ = selected - start.tasks.begin();
-    if (auto pose = std::dynamic_pointer_cast<FramePoseTask>(*selected)) {
-      activation_ = pose->activation();
-    }
-    const auto & orientation = goal.tolerance_orientation;
-    axes_ =
-      Eigen::Quaterniond(
-      orientation.w, orientation.x, orientation.y,
-      orientation.z).toRotationMatrix();
-    tolerance_ = Eigen::Map<const sm::BaseCoordinates>(goal.path_tolerance.data());
     scales_ = Vector::Constant(start.model->total_dofs(), p_.angle_scale);
     for (size_t i = 0; i < start.model->base_dofs(); ++i) {
       if (start.model->active_base_dofs()[i] < 3) {scales_(i) = p_.position_scale;}
@@ -133,15 +126,23 @@ public:
       if (scene_->prismatic(j)) {scales_(start.model->base_dofs() + j) = p_.position_scale;}
       if (scene_->continuous(j)) {continuous_.push_back(j);}
     }
-    global_.unwrapContinuous(continuous_);
-    const double rate = path_.duration() > 0 ? 1.0 / path_.duration() : 0.0;
+    global.unwrapContinuous(continuous_);
+    task_reference_ = std::make_unique<FramePoseReference>(
+      std::move(path), goal, options, selected->get(), std::move(global));
+    global_ = task_reference_->wholeBodyNominal();
+    const double duration = task_reference_->duration();
+    const double rate = duration > 0 ? 1.0 / duration : 0.0;
     advance_ = std::min(1.0, rate * p_.horizon * p_.progress_rate_scale);
   }
 
   StpikAction::Result run()
   {
-    const Segment continuation = reference(1.0, true);
-    Trial incumbent = simulate(continuation, nullptr, false);
+    const ExplorationStrategy::Expired budget_expired = [this] {return expired();};
+    Segment continuation;
+    NominalStrategy().generate(
+      [&](const ExplorationCandidate & candidate) {continuation = reference(candidate.progress);},
+      budget_expired);
+    Trial incumbent = simulate(continuation, std::nullopt, false);
     const double continuation_cost = incumbent.cost;
     Trial best = std::move(incumbent);
     const bool recovering = best.report.configuration_error > p_.recovery_threshold &&
@@ -149,23 +150,17 @@ public:
     if (p_.explore && (!std::isfinite(best.cost) || recovering ||
       (advance_ > 0 && continuation.progress.back() <= p_.start_progress && p_.start_progress < 1)))
     {
-      // Visit nominal first, then both signs in each direction. A physical probe
-      // remains fixed while every subsequent step reprojects it into its current basis.
-      for (double speed : {1.0, 0.5, 0.0, -0.5}) {
-        if (advance_ == 0 && speed != 1.0) {continue;}
-        if (expired()) {break;}
-        const Segment guide = reference(speed, false);
-        auto nominal = simulate(guide, nullptr, true);
-        consider(nominal, best);
-        for (Eigen::Index i = 0; i < nominal.initial_basis.cols() && !expired(); ++i) {
-          for (double sign : {1.0, -1.0}) {
-            const Vector direction = sign * p_.amplitude * nominal.initial_basis.col(i);
-            auto shot = simulate(guide, &direction, true);
-            consider(shot, best);
-            if (expired()) {break;}
-          }
-        }
-      }
+      PhysicalProgressStrategy(advance_).generate(
+        [&](const ExplorationCandidate & candidate) {
+          const Segment guide = reference(candidate.progress);
+          auto nominal = simulate(guide, candidate.perturbation, true);
+          consider(nominal, best);
+          AxisStrategy(candidate.progress, nominal.initial_basis, p_.amplitude).generate(
+            [&](const ExplorationCandidate & probe) {
+              auto shot = simulate(guide, probe.perturbation, true);
+              consider(shot, best);
+            }, budget_expired);
+        }, budget_expired);
     }
     auto out = std::move(best.report);
     out.continuation_cost = continuation_cost;
@@ -221,7 +216,7 @@ private:
     return out;
   }
 
-  Segment reference(double speed, bool follow) const
+  Segment reference(const ProgressProfile & profile) const
   {
     const int count = std::max(2, static_cast<int>(std::ceil(p_.horizon / options_.dt)));
     const double low = std::max(0.0, p_.maximum_progress - p_.retreat_window);
@@ -235,27 +230,25 @@ private:
     }
     for (int i = 0; i <= count; ++i) {
       const double u = static_cast<double>(i) / count, t = p_.horizon * u;
-      double s =
-        std::clamp(
-        p_.start_progress + speed * advance_ * u, std::min(
-          low,
-          p_.start_progress), 1.0);
+      double s = profile.at(p_.start_progress, advance_, u, low);
       sm::WholeBodyNominalSample sample;
-      if (follow && !incumbent_.empty() && p_.incumbent_elapsed + t < incumbent_.duration()) {
+      if (profile.follow_incumbent && !incumbent_.empty() &&
+        p_.incumbent_elapsed + t < incumbent_.duration())
+      {
         const double local = p_.incumbent_elapsed + t;
         s = sm::segmentPhase(p_.incumbent, local).s;
         std::string error;
         if (!incumbent_.sample(local, sample, error)) {throw std::runtime_error(error);}
       } else {
-        if (follow && !incumbent_.empty()) {
+        if (profile.follow_incumbent && !incumbent_.empty()) {
           const double extra = p_.incumbent_elapsed + t - incumbent_.duration();
           const double end = p_.incumbent.progress.back();
           s = std::clamp(end + advance_ * extra / p_.horizon, 0.0, 1.0);
         }
-        sample = global_.sample(s, 0.0);
+        sample = global_->sample(s, 0.0);
       }
       if (!incumbent_.empty() &&
-        (i == 0 || (follow && p_.incumbent_elapsed + t >= incumbent_.duration())))
+        (i == 0 || (profile.follow_incumbent && p_.incumbent_elapsed + t >= incumbent_.duration())))
       {
         // Join the previous segment continuously. Replay validates the entire
         // transition back to the global reference and its following interval.
@@ -304,14 +297,6 @@ private:
     return out.cwiseQuotient(scales_);
   }
 
-  bool rejoined(double progress, const Eigen::Isometry3d & pose) const
-  {
-    const auto target = path_.atProgress(progress);
-    return (pose.translation() - target.translation()).norm() <= options_.rejoin_position_tolerance &&
-      Eigen::Quaterniond(pose.rotation()).angularDistance(Eigen::Quaterniond(target.rotation())) <=
-      options_.rejoin_orientation_tolerance;
-  }
-
   void recover(ExploredPath & candidate, const StpikCheck::Canceled & canceled)
   {
     auto & endpoint = *candidate.endpoint;
@@ -332,7 +317,7 @@ private:
       if (canceled()) {return;}
       const double time = duration * (static_cast<double>(i) / count);
       const double s = progress(time);
-      auto sample = global_.sample(s, 0.0);
+      auto sample = global_->sample(s, 0.0);
       for (auto j : continuous_) {
         sample.joints(j) = initial_joints(j) +
           std::remainder(sample.joints(j) - initial_joints(j), 2.0 * std::acos(-1.0));
@@ -359,8 +344,7 @@ private:
     rollout.prefix.scales = scales_;
     rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
         const double s = progress(time);
-        pose = path_.atProgress(s);
-        velocity = path_.progressTangent() * (s < 1.0 ? rate : 0.0);
+        task_reference_->sample(s, s < 1.0 ? rate : 0.0, pose, velocity);
       };
     rollout.command = [&](double, const WholeBodyState & state,
         const std::vector<TaskComputation> &, const sm::BaseCoordinates &,
@@ -374,14 +358,14 @@ private:
       };
     rollout.stop_when = [&](double time, const Eigen::Isometry3d & pose) {
         if (time > 0.0) {candidate.path.poses.push_back(poseMessage(pose));}
-        return rejoined(progress(time), pose);
+        return task_reference_->rejoined(progress(time), pose);
       };
     auto result = StpikCheck::run(
       std::move(endpoint), tracking, options_, canceled, {}, {}, {}, {}, &rollout);
     candidate.path.rejoined = result.outcome == result.SUCCESS;
   }
 
-  Trial simulate(const Segment & ref, const Vector * perturbation, bool shooting)
+  Trial simulate(const Segment & ref, const std::optional<Vector> & perturbation, bool shooting)
   {
     Trial trial;
     ++trials_;
@@ -400,7 +384,7 @@ private:
     rollout.prefix.before_task = cut_; rollout.prefix.scales = scales_;
     rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
         const auto phase = sm::segmentPhase(ref, time);
-        pose = path_.atProgress(phase.s); velocity = path_.progressTangent() * phase.rate;
+        task_reference_->sample(phase.s, phase.rate, pose, velocity);
       };
     double sum = 0, terminal = 0, terminal_cartesian = 0,
       min_clearance = std::numeric_limits<double>::infinity();
@@ -416,7 +400,7 @@ private:
     size_t rejoin_sample = 1;
     rollout.observe_pose = [&](double time, const Eigen::Isometry3d & pose) {
         explored.path.poses.push_back(poseMessage(pose));
-        if (!rejoined(sm::segmentPhase(ref, time).s, pose)) {
+        if (!task_reference_->rejoined(sm::segmentPhase(ref, time).s, pose)) {
           rejoin_sample = explored.path.poses.size() + 1;
         }
       };
@@ -425,27 +409,14 @@ private:
         const sm::BaseCoordinates & tip_error, const HierarchySolver::Prefix & prefix,
         WholeBodyCommand & cmd) {
         const auto phase = sm::segmentPhase(ref, time);
-        const auto nominal = global_.sample(phase.s, phase.rate);
+        const auto nominal = global_->sample(phase.s, phase.rate);
         const Vector deviation = tangent(nominal, state, false);
         if (time == 0) {trial.initial_basis = prefix.basis; trial.first_error = deviation.norm();}
         rank = prefix.rank;
         const double dt = time - last_time;
         last_time = time;
-        confirmed = sm::measuredProgress(
-          path_, confirmed, computations[tip_].frame_pose, axes_,
-          activation_, tolerance_, 1.0);
-        if (phase.s != p_.start_progress &&
-          path_.progressTangent().cwiseProduct(activation_).norm() < 1e-12)
-        {
-          throw std::runtime_error("Progress unobservable on active task axes");
-        }
-        const auto lead =
-          sm::cartesianTrackingError(
-          path_.atProgress(phase.s), path_.atProgress(
-            confirmed), axes_, activation_);
-        if ((lead.cwiseAbs().array() > tolerance_.array() + options_.numerical_tolerance).any()) {
-          throw std::runtime_error("Progress exceeds measured tip tracking tube");
-        }
+        confirmed = task_reference_->measuredProgress(confirmed, computations[tip_].frame_pose);
+        task_reference_->checkTrackingTube(phase.s, confirmed, p_.start_progress);
         double effort = 0;
         if (shooting) {
           Vector particular = prefix.particular.cwiseQuotient(scales_);
@@ -500,7 +471,7 @@ private:
           dt > 0 ? ((normalized - previous) / dt).squaredNorm() : 0;
         previous = normalized;
         terminal = deviation.norm();
-        terminal_cartesian = tip_error.cwiseQuotient(tolerance_.cwiseMax(1e-6)).squaredNorm();
+        terminal_cartesian = task_reference_->normalizedErrorSquared(tip_error);
         sm::msg::PredictionSample record;
         record.tip_pose = poseMessage(computations[tip_].frame_pose);
         record.elapsed = time; record.progress = phase.s; record.confirmed_progress = confirmed;
@@ -563,7 +534,7 @@ private:
   void consider(const Trial & shot, Trial & best)
   {
     if (!std::isfinite(shot.cost) || expired()) {return;}
-    auto replay = simulate(shot.segment, nullptr, false);
+    auto replay = simulate(shot.segment, std::nullopt, false);
     replay.cost += shot.exploration_cost;
     if (!std::isfinite(replay.cost)) {return;}
     // Exploration energy also belongs to the reference being ranked on replay.
@@ -577,8 +548,8 @@ private:
   StpikOptions options_;
   StpikCheck::Canceled canceled_;
   Clock::time_point started_ = Clock::now();
-  sm::CartesianPosePath path_;
-  sm::ProgressNominal global_;
+  std::unique_ptr<ProgressReference> task_reference_;
+  const sm::ProgressNominal * global_ = nullptr;
   sm::WholeBodyNominal incumbent_;
   std::unique_ptr<PostureScene> scene_;
   size_t cut_ = 0, tip_ = 0;
@@ -587,8 +558,6 @@ private:
   std::vector<std::string> names_;
   std::vector<size_t> continuous_;
   Vector scales_;
-  sm::BaseCoordinates activation_ = sm::BaseCoordinates::Ones(), tolerance_;
-  Eigen::Matrix3d axes_;
   double advance_ = 0;
 };
 }
