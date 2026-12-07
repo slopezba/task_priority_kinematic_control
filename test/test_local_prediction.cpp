@@ -101,6 +101,58 @@ TEST_F(FramePoseReferenceTest, PreservesProgressWhenPathMotionIsUnobservable)
   EXPECT_THROW(reference.checkTrackingTube(0.75, 0.25, 0.25), std::runtime_error);
 }
 
+TEST(FacingReferenceTest, SamplesOrientationAndDistancePhasesWithCyclicRoll)
+{
+  namespace facing = sm::facing;
+  StpikAction::Goal goal;
+  const facing::PureAxis left{0, 1}, right{0, -1};
+  facing::Reference start{Eigen::Vector3d(std::cos(0.2), std::sin(0.2), 0.0),
+    right.vector(), facing::kPi - 0.03, 0.10};
+  facing::Reference split{left.vector(), right.vector(), -facing::kPi + 0.03, 0.10};
+  auto end = split;
+  end.distance = 0.16;
+  facing::ToleranceRamp ramp;
+  ramp.ramp = 1.0;
+  goal.facing_path = facing::toMessage(left, right, {{0.0, start}, {0.5, split}, {1.0, end}}, ramp);
+  goal.nominal_joints.points.resize(2);
+  goal.nominal_joints.points.back().time_from_start.sec = 2;
+  goal.path_tolerance.fill(0.05);
+  goal.path_tolerance[5] = 0.005;
+  goal.goal_tolerance = goal.path_tolerance;
+
+  const FacingReference reference(goal, StpikOptions{}, 0.02, std::nullopt, {});
+  const auto & geometry = reference.geometry();
+  const auto turn = geometry.sample(0.25);
+  EXPECT_NEAR(turn.left_axis.y(), std::sin(0.1), 1e-12);
+  EXPECT_NEAR(std::abs(turn.roll), facing::kPi, 1e-12);
+  EXPECT_DOUBLE_EQ(turn.distance, start.distance);
+  const auto separate = geometry.command(0.75, -0.5);
+  EXPECT_NEAR(separate.distance, 0.13, 1e-12);
+  EXPECT_NEAR(separate.distance_rate, -0.06, 1e-12);
+  EXPECT_DOUBLE_EQ(separate.roll_rate, 0.0);
+  EXPECT_GT(geometry.tolerance(0.25)(0), geometry.tolerance(1.0)(0));
+  EXPECT_DOUBLE_EQ(geometry.tolerance(0.25)(5), geometry.tolerance(1.0)(5));
+
+  sm::ToolPoses measured;
+  measured.right.translation().x() = separate.distance;
+  measured.right.linear() = Eigen::AngleAxisd(0.03, Eigen::Vector3d::UnitX()).toRotationMatrix();
+  EXPECT_NEAR(reference.measuredProgress(0.3, measured), 0.75, 1e-9);
+  EXPECT_NEAR(reference.measuredProgress(0.6, measured), 0.75, 1e-9);
+  EXPECT_NEAR(reference.measuredProgress(0.85, measured), 0.75, 1e-9);
+  EXPECT_NO_THROW(reference.checkTrackingTube(0.78, 0.75, 0.6));
+  EXPECT_THROW(reference.checkTrackingTube(0.85, 0.75, 0.6), std::runtime_error);
+  EXPECT_TRUE(reference.rejoined(0.75, measured));
+  EXPECT_FALSE(reference.rejoined(0.85, measured));
+
+  measured.right.translation().x() = end.distance;
+  measured.right.linear() = Eigen::AngleAxisd(-0.01, Eigen::Vector3d::UnitX()).toRotationMatrix();
+  EXPECT_NEAR(geometry.error(1.0, measured).error(4), 0.04, 1e-12);
+  EXPECT_NEAR(reference.normalizedErrorSquared(1.0, geometry.error(1.0, measured).error), 0.64, 1e-10);
+  EXPECT_TRUE(reference.rejoined(1.0, measured));
+  measured.right.linear() = Eigen::AngleAxisd(-0.08, Eigen::Vector3d::UnitX()).toRotationMatrix();
+  EXPECT_FALSE(reference.rejoined(1.0, measured));
+}
+
 TEST(ExplorationStrategyTest, GeneratesContinuationThenPhysicalGuidesAndSignedBasisColumns)
 {
   Eigen::MatrixXd basis(2, 2);

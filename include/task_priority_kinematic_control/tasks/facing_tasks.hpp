@@ -20,7 +20,7 @@ class FacingPointingTask : public FacingTaskCommon
 
 public:
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
-  void append_state(std::ostream & out) const override;
+  void append_state(std::ostream & out, bool streamed = false) const override;
   FacingMode mode() const {return mode_;}
 
 protected:
@@ -44,7 +44,7 @@ class FacingRollTask : public FacingTaskCommon
 
 public:
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
-  void append_state(std::ostream & out) const override;
+  void append_state(std::ostream & out, bool streamed = false) const override;
   FacingMode mode() const {return mode_;}
   bool aligned() const {return aligned_;}
   double align_activate() const {return align_activate_;}
@@ -80,7 +80,7 @@ public:
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
   bool requires_positive_distance() const override
   {return measure_ == Measure::Euclidean && mode_ == FacingMode::Equality;}
-  void append_state(std::ostream & out) const override;
+  void append_state(std::ostream & out, bool streamed = false) const override;
   FacingMode mode() const {return mode_;}
   Measure measure_type() const {return measure_;}
   const SetBand & band() const {return band_;}

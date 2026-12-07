@@ -315,6 +315,112 @@ protected:
   std::shared_ptr<FacingDistanceTask> max_distance = std::make_shared<FacingDistanceTask>();
 };
 
+class FacingPredictionTest : public SplitFacingStpikTest
+{
+protected:
+  StpikAction::Goal predictive_goal(double velocity_cap)
+  {
+    auto request = split_goal();
+    request.facing_guard_tasks = {max_distance->id()};
+    auto & prediction = request.prediction;
+    prediction.robot_description = robot;
+    const std::string old_cap = "velocity=\"0.001\"";
+    const std::string new_cap = "velocity=\"" + std::to_string(velocity_cap) + "\"";
+    for (auto i = prediction.robot_description.find(old_cap); i != std::string::npos;
+      i = prediction.robot_description.find(old_cap, i + new_cap.size()))
+    {prediction.robot_description.replace(i, old_cap.size(), new_cap);}
+    prediction.robot_description_semantic = R"(<robot name="stpik_fixture"><virtual_joint
+      name="root" type="floating" parent_frame="world" child_link="base"/></robot>)";
+    prediction.scene.robot_model_name = "stpik_fixture";
+    prediction.scene.robot_state.joint_state.name = {"l", "r"};
+    prediction.scene.robot_state.joint_state.position = {state.joint_positions(0), state.joint_positions(1)};
+    prediction.global_progress = request.nominal_progress;
+    prediction.horizon = 0.2;
+    prediction.budget = 5.0;
+    prediction.improvement = 0.0;
+    prediction.recovery_threshold = 0.05;
+    options.dt = 0.025;
+    return request;
+  }
+};
+
+TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothTools)
+{
+  const auto request = predictive_goal(1.0);
+  const auto result = predict_local_segment(snapshot(), request, options);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
+  EXPECT_EQ(result.selected_strategy, "nominal");
+  EXPECT_EQ(result.candidates, 1u);
+  EXPECT_NEAR(result.segment.progress.back(), 0.1, 1e-12);
+  EXPECT_EQ(result.prefix_rank, 2u);
+  EXPECT_EQ(result.null_space_dimension, 0u);
+  EXPECT_NEAR(result.base_pose.position.x, 0.0, 1e-12);
+  ASSERT_FALSE(result.trace.empty());
+  const auto & first = result.trace.front();
+  EXPECT_NEAR(first.right_tool_pose.position.x - first.tip_pose.position.x, 0.13, 1e-12);
+  ASSERT_EQ(result.explored_paths.size(), 1u);
+  EXPECT_EQ(result.explored_paths.front().poses.size(), result.explored_paths.front().right_poses.size());
+  EXPECT_EQ(result.explored_paths.front().right_poses.front(), first.right_tool_pose);
+}
+
+TEST_F(FacingPredictionTest, StartsFromTheFirstMovingPhase)
+{
+  auto request = predictive_goal(1.0);
+  auto stationary = request.facing_path.points.front();
+  stationary.progress = 0.4;
+  request.facing_path.points.insert(request.facing_path.points.begin() + 1, stationary);
+  request.prediction.global_progress.front() = 0.4;
+  request.prediction.start_progress = request.prediction.maximum_progress = 0.4;
+  const auto result = predict_local_segment(snapshot(), request, options);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
+  EXPECT_EQ(result.selected_strategy, "nominal");
+  EXPECT_NEAR(result.segment.progress.front(), 0.4, 1e-12);
+  EXPECT_NEAR(result.segment.progress.back(), 0.5, 1e-12);
+}
+
+TEST_F(FacingPredictionTest, SnapshotAllowsStreamedFollowerTargetsButChecksGuardTargets)
+{
+  namespace facing = sura_manipulation_actions::facing;
+  using Side = FacingTaskCommon::Side;
+  const auto captured = StpikTaskAccess::capture(state, model, backend, solver, tasks, {},
+    std::nullopt, {pointing->id(), roll->id(), distance->id()});
+  const auto request = predictive_goal(1.0);
+  facing::PureAxis left, right;
+  facing::Path path;
+  std::string reason;
+  ASSERT_TRUE(facing::fromMessage(request.facing_path, left, right, path, reason)) << reason;
+  const auto command = facing::referenceMessage(left, right, path, 0.5, 0.1);
+  ASSERT_TRUE(pointing->set_facing_reference(command, reason)) << reason;
+  ASSERT_TRUE(roll->set_facing_reference(command, reason)) << reason;
+  ASSERT_TRUE(distance->set_facing_reference(command, reason)) << reason;
+  const auto compatible = [&] {
+      return StpikTaskAccess::compatible(captured, state, *model, backend.get(), solver, tasks, options, reason);
+    };
+  EXPECT_TRUE(compatible()) << reason;
+  auto & guard_offset = max_distance->offset(Side::Right);
+  ASSERT_TRUE(guard_offset.set(Eigen::Isometry3d::Identity()));
+  ASSERT_TRUE(guard_offset.set_use(true, reason)) << reason;
+  EXPECT_FALSE(compatible());
+}
+
+TEST_F(FacingPredictionTest, SlowsTheFacingProgressWhenAFullSpeedContinuationExceedsAJointLimit)
+{
+  state.joint_positions(0) = 0.001;
+  auto request = predictive_goal(0.012);
+  request.prediction.weights = {1, 1, 20, 0, 0, 0, 0, 0};
+  request.prediction.strategies = {"nominal"};
+  const auto captured = snapshot();
+  const auto baseline = predict_local_segment(captured, request, options);
+  ASSERT_EQ(baseline.code, "NO_LOCAL_CONTINUATION") << baseline.message;
+  EXPECT_NE(baseline.message.find("MoveIt joint position or velocity bound"), std::string::npos);
+  request.prediction.strategies.push_back("physical_progress");
+  const auto result = predict_local_segment(captured, request, options);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
+  EXPECT_EQ(result.selected_strategy, "physical_progress");
+  EXPECT_NEAR(result.segment.progress.back(), 0.05, 1e-12);
+  EXPECT_NEAR(result.base_pose.position.x, 0.0, 1e-12);
+}
+
 TEST_F(SplitFacingStpikTest, ScoresDistanceAndAlignedRollBands)
 {
   const auto cost = [&](const TaskBase & task) {

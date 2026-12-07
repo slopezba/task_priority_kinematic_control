@@ -16,7 +16,7 @@ class StpikCheckIO
 {
 public:
   using Handle = rclcpp_action::ServerGoalHandle<StpikAction>;
-  using Capture = std::function<StpikSnapshot(const std::string &, std::chrono::steady_clock::time_point)>;
+  using Capture = std::function<StpikSnapshot(const StpikAction::Goal &, std::chrono::steady_clock::time_point)>;
   using Validate = std::function<bool(const StpikSnapshot &, const StpikOptions &, std::string &)>;
   ~StpikCheckIO()
   {
@@ -105,15 +105,24 @@ public:
     std::function<bool()> ready)
   {
     configure(node, [&mutex, &state, &model, &backend, &solver, &manager, ready](
-        const std::string & streamed_pose, std::chrono::steady_clock::time_point request_time) {
+        const StpikAction::Goal & goal, std::chrono::steady_clock::time_point request_time) {
         std::scoped_lock lock(mutex);
         if (!ready() || !manager || !backend || !model) {
           StpikSnapshot unavailable;
           unavailable.unavailable_reason = "Controller is inactive, busy, changing parameters or has stale state";
           return unavailable;
         }
+        std::string streamed_pose;
+        std::vector<std::string> streamed_facing;
+        if (!goal.prediction.global_progress.empty()) {
+          if (goal.facing_path.points.empty()) {
+            streamed_pose = goal.task_id;
+          } else {
+            streamed_facing = streamedFacingTasks(goal, manager->tasks());
+          }
+        }
         return StpikTaskAccess::capture(state, model, backend, solver, manager->tasks(),
-          streamed_pose, request_time);
+          streamed_pose, request_time, streamed_facing);
       }, [&mutex, &state, &model, &backend, &solver, &manager, ready](
         const StpikSnapshot & snapshot, const StpikOptions & settings, std::string & reason) {
         std::scoped_lock lock(mutex);
@@ -135,6 +144,8 @@ public:
   }
 
 private:
+  static std::vector<std::string> streamedFacingTasks(
+    const StpikAction::Goal &, const std::vector<std::shared_ptr<TaskBase>> &);
   void accept(const std::shared_ptr<Handle> &);
   void poll();
   void complete(StpikAction::Result);

@@ -508,21 +508,25 @@ std::vector<double> FacingTaskCommon::current_target() const
     target_roll_, target_distance_};
 }
 
-void FacingTaskCommon::append_state(std::ostream & out) const
+void FacingTaskCommon::append_state(std::ostream & out, bool streamed) const
 {
   const auto put = [&out](const auto & value) {out << value << ';';};
   out << left_frame_.size() << ':' << left_frame_ << ';';
   out << right_frame_.size() << ':' << right_frame_ << ';';
-  put(left_goal_.vector().transpose());
-  put(right_goal_.vector().transpose());
-  put(left_reference_axis_.transpose());
-  put(right_reference_axis_.transpose());
+  if (!streamed) {
+    put(left_goal_.vector().transpose());
+    put(right_goal_.vector().transpose());
+    put(left_reference_axis_.transpose());
+    put(right_reference_axis_.transpose());
+  }
   put(feedforward_timeout_);
-  put(target_roll_);
-  put(target_distance_);
-  put(capture_roll_pending_);
-  put(capture_distance_pending_);
-  put(awaiting_target_);
+  if (!streamed) {
+    put(target_roll_);
+    put(target_distance_);
+    put(capture_roll_pending_);
+    put(capture_distance_pending_);
+    put(awaiting_target_);
+  }
   put(min_distance_);
 }
 

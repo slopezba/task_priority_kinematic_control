@@ -72,6 +72,20 @@ bool StpikCheckIO::facing_ready(
   return true;
 }
 
+std::vector<std::string> StpikCheckIO::streamedFacingTasks(
+  const StpikAction::Goal & goal, const std::vector<std::shared_ptr<TaskBase>> & tasks)
+{
+  std::vector<std::string> streamed;
+  for (const auto & task : tasks) {
+    const auto * facing = dynamic_cast<const FacingTaskCommon *>(task.get());
+    if (facing && task->enabled() && !StpikTaskAccess::facing_guard(*facing, goal.facing_guard_tasks) &&
+      (goal.facing_tasks.empty() || task->id() == goal.task_id ||
+      std::find(goal.facing_tasks.begin(), goal.facing_tasks.end(), task->id()) != goal.facing_tasks.end()))
+    {streamed.push_back(task->id());}
+  }
+  return streamed;
+}
+
 void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
 {
   const auto request_time = std::chrono::steady_clock::now();
@@ -98,8 +112,7 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
       complete(std::move(result)); return;
     }
     validated_snapshot_.reset(); validated_id_ = 0;
-    auto snapshot = capture_(request_.prediction.global_progress.empty() ? "" : request_.task_id,
-      request_time);
+    auto snapshot = capture_(request_, request_time);
     // Metadata is immutable; the worker receives owning copies of all mutable tasks/backend.
     snapshot_ = snapshot;
     progress_time_.store(0.0); progress_total_.store(1.0);

@@ -401,7 +401,7 @@ std::string StpikTaskAccess::key(const TaskBase & task, bool streamed)
     append(out, source.has_target_relative_pose_);
   }
   if (const auto * facing = dynamic_cast<const FacingTaskCommon *>(&task)) {
-    facing->append_state(out);
+    facing->append_state(out, streamed);
   }
   if (typeid(task) == typeid(JointNominalTask)) {
     const auto & source = static_cast<const JointNominalTask &>(task);
@@ -523,15 +523,19 @@ std::string StpikTaskAccess::key(const TaskBase & task, bool streamed)
 }
 
 static bool streamed_task(const TaskBase & task, const std::string & pose,
-  const std::shared_ptr<RobotNominalTask> & nominal)
+  const std::vector<std::string> & facing, const std::shared_ptr<RobotNominalTask> & nominal)
 {
-  return !pose.empty() && (task.id() == pose || (nominal && (&task == nominal.get() ||
-    std::find(nominal->sync_tasks().begin(), nominal->sync_tasks().end(), task.id()) != nominal->sync_tasks().end())));
+  if (pose.empty() && facing.empty()) {return false;}
+  if (dynamic_cast<const FacingTaskCommon *>(&task)) {
+    return std::find(facing.begin(), facing.end(), task.id()) != facing.end();
+  }
+  return task.id() == pose || (nominal && (&task == nominal.get() ||
+    std::find(nominal->sync_tasks().begin(), nominal->sync_tasks().end(), task.id()) != nominal->sync_tasks().end()));
 }
 
 std::string StpikTaskAccess::configuration(const WholeBodyModel & model,
   const HierarchySolver & solver, const std::vector<std::shared_ptr<TaskBase>> & tasks,
-  const std::string & streamed_pose)
+  const std::string & streamed_pose, const std::vector<std::string> & streamed_facing)
 {
   std::ostringstream out;
   append(out, model.world_frame()); append(out, model.base_frame());
@@ -539,7 +543,7 @@ std::string StpikTaskAccess::configuration(const WholeBodyModel & model,
   append(out, model.all_joint_names()); append(out, model.active_base_dofs());
   append(out, solver.configuration_key());
   const auto nominal = find_robot_nominal_task(tasks);
-  for (const auto & task : tasks) {append(out, key(*task, streamed_task(*task,streamed_pose,nominal)));}
+  for (const auto & task : tasks) {append(out, key(*task, streamed_task(*task, streamed_pose, streamed_facing, nominal)));}
   return out.str();
 }
 
@@ -547,7 +551,8 @@ StpikSnapshot StpikTaskAccess::capture(const WholeBodyState & state,
   const std::shared_ptr<WholeBodyModel> & model, const KinematicsBackendPtr & backend,
   const HierarchySolver & solver, const std::vector<std::shared_ptr<TaskBase>> & tasks,
   const std::string & streamed_pose,
-  std::optional<std::chrono::steady_clock::time_point> request_time)
+  std::optional<std::chrono::steady_clock::time_point> request_time,
+  const std::vector<std::string> & streamed_facing)
 {
   StpikSnapshot out;
   out.initial_state = state;
@@ -557,7 +562,8 @@ StpikSnapshot StpikTaskAccess::capture(const WholeBodyState & state,
   out.source_backend = backend.get();
   out.solver = solver;
   out.streamed_pose = streamed_pose;
-  out.configuration = configuration(*model, solver, tasks, streamed_pose);
+  out.streamed_facing = streamed_facing;
+  out.configuration = configuration(*model, solver, tasks, streamed_pose, streamed_facing);
   out.backend = backend->clone();
   if (!out.backend || out.backend.get() == backend.get()) {
     out.unavailable_reason = "Backend does not support an independent offline clone"; return out;
@@ -590,7 +596,7 @@ bool StpikTaskAccess::compatible(const StpikSnapshot & snapshot, const WholeBody
   std::string & reason)
 {
   if (snapshot.source_backend != backend) {reason = "Kinematics backend changed since validation"; return false;}
-  if (snapshot.configuration != configuration(model, solver, tasks, snapshot.streamed_pose)) {
+  if (snapshot.configuration != configuration(model, solver, tasks, snapshot.streamed_pose, snapshot.streamed_facing)) {
     reason = "Effective task hierarchy, targets, gains, safety latches or solver changed"; return false;
   }
   const auto same_offset = [&](const std::optional<Eigen::Isometry3d> & before,
@@ -637,7 +643,7 @@ bool StpikTaskAccess::compatible(const StpikSnapshot & snapshot, const WholeBody
   // Once it has expired, a new snapshot simulates zero from the correct start.
   // Returning unavailable here avoids approving a simulation with an earlier expiry.
   for (const auto & task : tasks) {
-    if (!task->enabled() || streamed_task(*task,snapshot.streamed_pose,nominal)) {continue;}
+    if (!task->enabled() || streamed_task(*task, snapshot.streamed_pose, snapshot.streamed_facing, nominal)) {continue;}
     if (const auto * pose = dynamic_cast<const PoseTaskCommon *>(task.get())) {
       std::scoped_lock lock(pose->feedforward_mutex_);
       if (pose->feedforward_timeout_ > 0.0 && pose->feedforward_.norm() > 0.0 &&

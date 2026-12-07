@@ -1,6 +1,8 @@
 #include "task_priority_kinematic_control/core/progress_reference.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 
+#include "sura_manipulation_actions/facing_timing.hpp"
+
 #include <stdexcept>
 #include <utility>
 
@@ -34,14 +36,14 @@ void FramePoseReference::sample(
   velocity = path_.progressTangent() * rate;
 }
 
-double FramePoseReference::normalizedErrorSquared(const sm::BaseCoordinates & tracking_error) const
+double FramePoseReference::normalizedErrorSquared(double, const sm::BaseCoordinates & tracking_error) const
 {
   return tracking_error.cwiseQuotient(tolerance_.cwiseMax(1e-6)).squaredNorm();
 }
 
-double FramePoseReference::measuredProgress(double previous, const Eigen::Isometry3d & measured) const
+double FramePoseReference::measuredProgress(double previous, const sm::ToolPoses & measured) const
 {
-  return sm::measuredProgress(path_, previous, measured, axes_, activation_, tolerance_, 1.0);
+  return sm::measuredProgress(path_, previous, measured.left, axes_, activation_, tolerance_, 1.0);
 }
 
 void FramePoseReference::checkTrackingTube(double progress, double confirmed, double start) const
@@ -56,16 +58,54 @@ void FramePoseReference::checkTrackingTube(double progress, double confirmed, do
   }
 }
 
-bool FramePoseReference::rejoined(double progress, const Eigen::Isometry3d & measured) const
+bool FramePoseReference::rejoined(double progress, const sm::ToolPoses & measured) const
 {
   const auto target = path_.atProgress(progress);
-  return (measured.translation() - target.translation()).norm() <= rejoin_position_tolerance_ &&
-    Eigen::Quaterniond(measured.rotation()).angularDistance(Eigen::Quaterniond(target.rotation())) <=
+  return (measured.left.translation() - target.translation()).norm() <= rejoin_position_tolerance_ &&
+    Eigen::Quaterniond(measured.left.rotation()).angularDistance(Eigen::Quaterniond(target.rotation())) <=
     rejoin_orientation_tolerance_;
 }
 
 const sm::ProgressNominal * FramePoseReference::wholeBodyNominal() const
 {
   return nominal_ ? &*nominal_ : nullptr;
+}
+FacingReference::FacingReference(const StpikAction::Goal & goal, const StpikOptions & options,
+  double min_distance, std::optional<double> roll_band, sm::ProgressNominal nominal)
+: nominal_(std::move(nominal)),
+  duration_(goal.nominal_joints.points.empty() ? 0.0 :
+    sm::baseTrajectorySeconds(goal.nominal_joints.points.back().time_from_start))
+{
+  std::string reason;
+  if (!geometry_.init(goal, min_distance, roll_band, options.numerical_tolerance, reason)) {
+    throw std::invalid_argument(reason);
+  }
+  if (!goal.facing_timing.empty()) {
+    sm::facing::Timing timing;
+    if (!timing.init(goal.facing_timing, reason)) {throw std::invalid_argument(reason);}
+    duration_ = timing.duration();
+  }
+}
+
+double FacingReference::normalizedErrorSquared(double progress, const sm::BaseCoordinates & error) const
+{
+  return geometry_.normalizedErrorSquared(progress, error);
+}
+
+double FacingReference::measuredProgress(double previous, const sm::ToolPoses & measured) const
+{
+  return geometry_.measuredProgress(previous, measured);
+}
+
+void FacingReference::checkTrackingTube(double progress, double confirmed, double) const
+{
+  if (!geometry_.withinLead(progress, confirmed)) {
+    throw std::runtime_error("Progress exceeds measured facing tracking tube");
+  }
+}
+
+bool FacingReference::rejoined(double progress, const sm::ToolPoses & measured) const
+{
+  return geometry_.rejoined(progress, measured);
 }
 }  // namespace task_priority_kinematic_control

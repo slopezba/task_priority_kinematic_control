@@ -31,7 +31,7 @@ class EndEffectorsFacingTask : public FacingTaskCommon
 public:
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
   bool requires_positive_distance() const override {return true;}
-  void append_state(std::ostream & out) const override;
+  void append_state(std::ostream & out, bool streamed = false) const override;
 
 protected:
   void configure_rows(const std::map<std::string, rclcpp::Parameter> & parameters) override;

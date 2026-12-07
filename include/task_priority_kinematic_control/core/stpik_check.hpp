@@ -7,6 +7,12 @@
 #include <functional>
 #include <optional>
 
+namespace sura_manipulation_actions
+{
+struct PathPhase;
+struct ToolPoses;
+}
+
 namespace task_priority_kinematic_control
 {
 using StpikAction = sura_manipulation_actions::action::CheckCartesianTrajectory;
@@ -46,6 +52,7 @@ struct StpikSnapshot
   std::chrono::steady_clock::time_point captured;
   std::string configuration;
   std::string streamed_pose;
+  std::vector<std::string> streamed_facing;
   std::string unavailable_reason;
   const KinematicsBackend * source_backend = nullptr;  // Identity only; never dereferenced.
 };
@@ -94,7 +101,8 @@ public:
   static StpikSnapshot capture(const WholeBodyState &, const std::shared_ptr<WholeBodyModel> &,
     const KinematicsBackendPtr &, const HierarchySolver &,
     const std::vector<std::shared_ptr<TaskBase>> &, const std::string & streamed_pose = {},
-    std::optional<std::chrono::steady_clock::time_point> request_time = std::nullopt);
+    std::optional<std::chrono::steady_clock::time_point> request_time = std::nullopt,
+    const std::vector<std::string> & streamed_facing = {});
   static bool compatible(const StpikSnapshot &, const WholeBodyState &, const WholeBodyModel &,
     const KinematicsBackend *,
     const HierarchySolver &, const std::vector<std::shared_ptr<TaskBase>> &,
@@ -122,7 +130,7 @@ private:
   static std::shared_ptr<TaskBase> copy(const TaskBase &, std::string &);
   static std::string key(const TaskBase &, bool streamed);
   static std::string configuration(const WholeBodyModel &, const HierarchySolver &,
-    const std::vector<std::shared_ptr<TaskBase>> &, const std::string & streamed_pose);
+    const std::vector<std::shared_ptr<TaskBase>> &, const std::string & streamed_pose, const std::vector<std::string> & streamed_facing);
 };
 
 class StpikCheck
@@ -135,13 +143,16 @@ public:
   {
     // Exact geometric reference and spatial velocity at local execution time.
     std::function<void(double, Eigen::Isometry3d &, Eigen::Matrix<double, 6, 1> &)> target;
+    // A facing path uses the same local progress profile for both tools.
+    std::function<sura_manipulation_actions::PathPhase(double)> facing_phase;
     HierarchySolver::Prefix prefix;
     std::function<void(const WholeBodyState &, const std::vector<TaskComputation> &,
       const HierarchySolver::Prefix &)> inspect_initial;
     std::function<void(double, const WholeBodyState &, const std::vector<TaskComputation> &,
-      const Eigen::Matrix<double, 6, 1> &, const HierarchySolver::Prefix &, WholeBodyCommand &)> command;
-    std::function<void(double, const Eigen::Isometry3d &)> observe_pose;
-    std::function<bool(double, const Eigen::Isometry3d &)> stop_when;
+      const Eigen::Matrix<double, 6, 1> &, const sura_manipulation_actions::ToolPoses &,
+      const HierarchySolver::Prefix &, WholeBodyCommand &)> command;
+    std::function<void(double, const sura_manipulation_actions::ToolPoses &)> observe_pose;
+    std::function<bool(double, const sura_manipulation_actions::ToolPoses &)> stop_when;
   };
   // Consumes its private snapshot. Integration is purely kinematic, never hardware IO.
   static StpikAction::Result run(StpikSnapshot, const StpikAction::Goal &,

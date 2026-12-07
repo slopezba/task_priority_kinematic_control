@@ -3,6 +3,7 @@
 #include "task_priority_kinematic_control/core/posture_scene.hpp"
 #include "task_priority_kinematic_control/core/progress_reference.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 
 #include <Eigen/SVD>
@@ -72,10 +73,11 @@ public:
     if (!start.unavailable_reason.empty() || !start.model || !start.backend) {
       throw std::runtime_error("Snapshot unavailable: " + start.unavailable_reason);
     }
+    const bool facing = !goal.facing_path.points.empty();
     sm::CartesianPosePath path;
     sm::ProgressNominal global;
-    if (!options.valid(reason) || !path.initTimed(goal.trajectory, reason) ||
-      !global.init(goal.nominal_joints, goal.nominal_base, p_.global_progress, reason))
+    if (!options.valid(reason) || (!facing && !path.initTimed(goal.trajectory, reason)) ||
+      !global.init(goal.nominal_joints, goal.nominal_base, p_.global_progress, reason, facing))
     {throw std::invalid_argument(reason);}
     names_ = start.model->all_joint_names();
     if (goal.nominal_joints.joint_names != names_ ||
@@ -138,8 +140,11 @@ public:
       start.tasks.begin(), cut, [&](const auto & t) {
         return t->id() == goal.task_id;
       });
-    if (selected == cut) {throw std::invalid_argument("Tip task must precede robot_nominal");}
-    tip_ = selected - start.tasks.begin();
+    if (selected == cut) {
+      throw std::invalid_argument(facing ? "Facing reference task must precede robot_nominal" :
+        "Tip task must precede robot_nominal");
+    }
+    primary_ = selected - start.tasks.begin();
     if (const auto * frame = dynamic_cast<const FramePoseTask *>(selected->get())) {
       activation_ = frame->activation();
     }
@@ -167,8 +172,50 @@ public:
       if (scene_->continuous(j)) {continuous_.push_back(j);}
     }
     global.unwrapContinuous(continuous_);
-    task_reference_ = std::make_unique<FramePoseReference>(
-      std::move(path), goal, options, selected->get(), std::move(global));
+    if (facing) {
+      const auto primary = dynamic_cast<const FacingTaskCommon *>(selected->get());
+      if (!primary || !primary->enabled()) {throw std::invalid_argument("Enabled facing reference task is required");}
+      std::optional<double> roll_band;
+      size_t roll_order = goal.facing_tasks.size();
+      for (size_t i = 0; i < start.tasks.size(); ++i) {
+        const auto follower = dynamic_cast<const FacingTaskCommon *>(start.tasks[i].get());
+        if (!follower || !follower->enabled()) {continue;}
+        const auto listed = std::find(goal.facing_tasks.begin(), goal.facing_tasks.end(), follower->id());
+        if (!goal.facing_tasks.empty() && listed == goal.facing_tasks.end() &&
+          follower->id() != goal.task_id) {continue;}
+        if (i >= cut_) {
+          throw std::invalid_argument("Facing task must precede robot_nominal: " + follower->id());
+        }
+        if (StpikTaskAccess::facing_guard(*follower, goal.facing_guard_tasks)) {continue;}
+        reference_tasks_.push_back(i);
+        const auto roll = dynamic_cast<const FacingRollTask *>(follower);
+        if (roll && (goal.facing_tasks.empty() ? roll_order == 0 :
+          static_cast<size_t>(listed - goal.facing_tasks.begin()) < roll_order))
+        {
+          roll_order = goal.facing_tasks.empty() ? 1 : listed - goal.facing_tasks.begin();
+          if (roll->mode() == FacingMode::SetBased) {roll_band = roll->band().activate_at();}
+          else {roll_band.reset();}
+        }
+      }
+      if (std::find(reference_tasks_.begin(), reference_tasks_.end(), primary_) == reference_tasks_.end()) {
+        throw std::invalid_argument("The primary facing reference must be a follower");
+      }
+      nominal_activation_ = goal.nominal_activation;
+      if (nominal_activation_.empty()) {nominal_activation_.assign(6 + names_.size(), true);}
+      if (nominal_activation_.size() != 6 + names_.size()) {
+        throw std::invalid_argument("Facing nominal activation must include six base rows and both arms");
+      }
+      std::fill_n(nominal_activation_.begin(), 6, false);
+      auto reference = std::make_unique<FacingReference>(goal, options, primary->min_distance(),
+        roll_band, std::move(global));
+      facing_reference_ = reference.get();
+      task_reference_ = std::move(reference);
+    } else {
+      auto reference = std::make_unique<FramePoseReference>(
+        std::move(path), goal, options, selected->get(), std::move(global));
+      pose_reference_ = reference.get();
+      task_reference_ = std::move(reference);
+    }
     global_ = task_reference_->wholeBodyNominal();
     const double duration = task_reference_->duration();
     const double rate = duration > 0 ? 1.0 / duration : 0.0;
@@ -516,6 +563,7 @@ private:
     Vector out(scales_.size());
     const auto & axes = start_.model->active_base_dofs();
     for (size_t i = 0; i < axes.size(); ++i) {out(i) = base(axes[i]);}
+    if (facing_reference_) {out.head(axes.size()).setZero();}
     out.tail(state.joint_positions.size()) = velocity ? sample.joint_velocities :
       (sample.joints - state.joint_positions).eval();
     if (!velocity) {
@@ -529,8 +577,7 @@ private:
 
   double instantaneousCost(
     const WholeBodyState & state, const sm::WholeBodyNominalSample & nominal,
-    const sm::WholeBodyNominalSample & streamed, const Eigen::Isometry3d & desired,
-    const sm::BaseCoordinates & feedforward) const
+    const sm::WholeBodyNominalSample & streamed, const sm::PathPhase & phase) const
   {
     double cost = weights_[0] * tangent(nominal, state, false).squaredNorm();
     if (!weights_[1] && !weights_[3] && !weights_[6]) {return cost;}
@@ -543,26 +590,60 @@ private:
       StpikTaskAccess::bind(*snap.tasks[i], context);
       snap.tasks[i]->prepare_computation(computations[i]);
     }
-    const auto tip = std::dynamic_pointer_cast<PoseTaskCommon>(snap.tasks[tip_]);
     const auto task = find_robot_nominal_task(snap.tasks);
-    geometry_msgs::msg::PoseStamped target;
-    target.header.frame_id = start_.model->world_frame();
-    target.pose = poseMessage(desired);
+    Eigen::Isometry3d desired;
     std::string reason;
-    if (!tip || !task || !tip->set_feedforward_option("auto_update_target_pose",
-        rclcpp::Parameter("auto_update_target_pose", false), reason) ||
-      !tip->set_pose_goal(target) || !tip->set_feedforward(feedforward, tip->feedforward_epoch()) ||
-      !apply_robot_nominal_reference(snap.tasks, *task, streamed.base, streamed.base_rates,
-        streamed.joints, streamed.joint_velocities, reason))
+    if (facing_reference_) {
+      const auto reference = facing_reference_->geometry().command(phase.s, phase.rate);
+      for (const auto i : reference_tasks_) {
+        auto & follower = static_cast<FacingTaskCommon &>(*snap.tasks[i]);
+        if (!follower.set_facing_reference(reference, reason)) {
+          return std::numeric_limits<double>::quiet_NaN();
+        }
+      }
+    } else {
+      const auto tip = std::dynamic_pointer_cast<PoseTaskCommon>(snap.tasks[primary_]);
+      sm::BaseCoordinates feedforward;
+      pose_reference_->sample(phase.s, phase.rate, desired, feedforward);
+      geometry_msgs::msg::PoseStamped target;
+      target.header.frame_id = start_.model->world_frame();
+      target.pose = poseMessage(desired);
+      if (!tip || !tip->set_feedforward_option("auto_update_target_pose",
+          rclcpp::Parameter("auto_update_target_pose", false), reason) ||
+        !tip->set_pose_goal(target) || !tip->set_feedforward(feedforward, tip->feedforward_epoch()))
+      {return std::numeric_limits<double>::quiet_NaN();}
+    }
+    if (!task || !apply_robot_nominal_reference(snap.tasks, *task, streamed.base, streamed.base_rates,
+        streamed.joints, streamed.joint_velocities, reason, nominal_activation_))
     {return std::numeric_limits<double>::quiet_NaN();}
     snap.backend->update(state);
     TaskManager::update_tasks_into(snap.tasks, computations, state, *snap.backend);
+    if (facing_reference_) {
+      for (auto & computation : computations) {
+        if (computation.jacobian.cols() == scales_.size()) {
+          computation.jacobian.leftCols(start_.model->base_dofs()).setZero();
+        }
+      }
+    }
     if (weights_[1]) {
-      if (!computations[tip_].has_frame_pose) {return std::numeric_limits<double>::quiet_NaN();}
-      const auto & q = goal_.tolerance_orientation;
-      const auto axes = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
-      cost += weights_[1] * task_reference_->normalizedErrorSquared(
-        sm::cartesianTrackingError(desired, computations[tip_].frame_pose, axes, activation_));
+      sm::BaseCoordinates error;
+      if (facing_reference_) {
+        const auto & primary = static_cast<const FacingTaskCommon &>(*snap.tasks[primary_]);
+        using Side = FacingTaskCommon::Side;
+        FrameState left, right;
+        if (!primary.side_state(*snap.backend, Side::Left, left, reason) ||
+          !primary.side_state(*snap.backend, Side::Right, right, reason))
+        {return std::numeric_limits<double>::quiet_NaN();}
+        const auto rows = facing_reference_->geometry().error(phase.s, {left.pose, right.pose});
+        if (!rows.valid) {return std::numeric_limits<double>::quiet_NaN();}
+        error = rows.error;
+      } else {
+        if (!computations[primary_].has_frame_pose) {return std::numeric_limits<double>::quiet_NaN();}
+        const auto & q = goal_.tolerance_orientation;
+        const auto axes = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
+        error = sm::cartesianTrackingError(desired, computations[primary_].frame_pose, axes, activation_);
+      }
+      cost += weights_[1] * task_reference_->normalizedErrorSquared(phase.s, error);
     }
     if (weights_[3]) {
       double margin = 1.0 / (1.0 + scene_->clearance(state) / p_.position_scale);
@@ -576,6 +657,7 @@ private:
     if (weights_[6]) {
       HierarchySolver::Prefix prefix;
       prefix.before_task = cut_;
+      prefix.locked_leading_dofs = facing_reference_ ? start_.model->base_dofs() : 0;
       prefix.scales = scales_;
       snap.solver.solve(computations, nullptr, options_.singular_value_tolerance, &prefix);
       cost += weights_[6] * manipulabilityCost(state, snap.tasks, computations, prefix);
@@ -593,9 +675,6 @@ private:
     if (!reference.init(continuation.joints, continuation.base, reason) ||
       !reference.sample(0.0, streamed, reason))
     {return {};}
-    Eigen::Isometry3d desired;
-    sm::BaseCoordinates velocity;
-    task_reference_->sample(phase.s, phase.rate, desired, velocity);
     const auto cost_at = [&](const Vector & delta) {
         auto state = start_.initial_state;
         auto pose = pose_math::base_pose_from_state(state);
@@ -613,7 +692,7 @@ private:
         state.base_rpy = sm::baseCoordinates(pose).tail<3>();
         state.joint_positions += delta.tail(state.joint_positions.size());
         try {
-          return instantaneousCost(state, nominal, streamed, desired, velocity);
+          return instantaneousCost(state, nominal, streamed, phase);
         } catch (const std::exception &) {
           // A perturbed state can leave a task's kinematic domain.
           return std::numeric_limits<double>::quiet_NaN();
@@ -632,6 +711,12 @@ private:
       if (std::isfinite(plus) && std::isfinite(minus)) {descent(i) = (minus - plus) / (2 * step);}
     }
     return initial_basis_ * descent;
+  }
+
+  void appendToolPoses(sm::msg::LocalCandidatePath & path, const sm::ToolPoses & measured) const
+  {
+    path.poses.push_back(poseMessage(measured.left));
+    if (facing_reference_) {path.right_poses.push_back(poseMessage(measured.right));}
   }
 
   void recover(ExploredPath & candidate, const StpikCheck::Canceled & canceled)
@@ -675,17 +760,29 @@ private:
     tracking.samples.clear();
     tracking.trajectory.duration = duration;
     tracking.goal_time_tolerance = 0.0;
-    tracking.nominal_joints = std::move(ref.joints);
-    tracking.nominal_base = std::move(ref.base);
     StpikCheck::Rollout rollout;
     rollout.prefix.scales = scales_;
-    rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
-        const double s = progress(time);
-        task_reference_->sample(s, s < 1.0 ? rate : 0.0, pose, velocity);
-      };
+    if (facing_reference_) {
+      rollout.prefix.before_task = cut_;
+      rollout.prefix.locked_leading_dofs = start_.model->base_dofs();
+      rollout.facing_phase = [&](double time) {
+          const double s = progress(time);
+          return sm::PathPhase{s, s < 1.0 ? rate : 0.0};
+        };
+      tracking.facing_timing.clear();
+      tracking.nominal_activation = nominal_activation_;
+      tracking.nominal_progress = ref.progress;
+    } else {
+      rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
+          const double s = progress(time);
+          pose_reference_->sample(s, s < 1.0 ? rate : 0.0, pose, velocity);
+        };
+    }
+    tracking.nominal_joints = std::move(ref.joints);
+    tracking.nominal_base = std::move(ref.base);
     rollout.command = [&](double, const WholeBodyState & state,
         const std::vector<TaskComputation> &, const sm::BaseCoordinates &,
-        const HierarchySolver::Prefix &, WholeBodyCommand & command) {
+        const sm::ToolPoses &, const HierarchySolver::Prefix &, WholeBodyCommand & command) {
         if (!scene_->within_model_limits(
             state, command.generalized_velocity.tail(state.joint_positions.size())))
         {throw std::runtime_error("MoveIt joint position or velocity bound exceeded");}
@@ -693,8 +790,8 @@ private:
           throw std::runtime_error(scene_->collision_diagnostic());
         }
       };
-    rollout.stop_when = [&](double time, const Eigen::Isometry3d & pose) {
-        if (time > 0.0) {candidate.path.poses.push_back(poseMessage(pose));}
+    rollout.stop_when = [&](double time, const sm::ToolPoses & pose) {
+        if (time > 0.0) {appendToolPoses(candidate.path, pose);}
         return task_reference_->rejoined(progress(time), pose);
       };
     auto result = StpikCheck::run(
@@ -722,10 +819,18 @@ private:
     tracking.nominal_joints = ref.joints; tracking.nominal_base = ref.base;
     StpikCheck::Rollout rollout;
     rollout.prefix.before_task = cut_; rollout.prefix.scales = scales_;
-    rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
-        const auto phase = sm::segmentPhase(ref, time);
-        task_reference_->sample(phase.s, phase.rate, pose, velocity);
-      };
+    if (facing_reference_) {
+      tracking.facing_timing.clear();
+      tracking.nominal_activation = nominal_activation_;
+      tracking.nominal_progress = ref.progress;
+      rollout.prefix.locked_leading_dofs = start_.model->base_dofs();
+      rollout.facing_phase = [&](double time) {return sm::segmentPhase(ref, time);};
+    } else {
+      rollout.target = [&](double time, Eigen::Isometry3d & pose, sm::BaseCoordinates & velocity) {
+          const auto phase = sm::segmentPhase(ref, time);
+          pose_reference_->sample(phase.s, phase.rate, pose, velocity);
+        };
+    }
     if (rho_.empty()) {
       rollout.inspect_initial = [&](const WholeBodyState & state,
           const std::vector<TaskComputation> & computations, const HierarchySolver::Prefix & prefix) {
@@ -734,8 +839,9 @@ private:
     }
     if (inspect_only) {
       rollout.command = [](double, const WholeBodyState &, const std::vector<TaskComputation> &,
-          const sm::BaseCoordinates &, const HierarchySolver::Prefix &, WholeBodyCommand &) {};
-      rollout.stop_when = [](double, const Eigen::Isometry3d &) {return true;};
+          const sm::BaseCoordinates &, const sm::ToolPoses &, const HierarchySolver::Prefix &,
+          WholeBodyCommand &) {};
+      rollout.stop_when = [](double, const sm::ToolPoses &) {return true;};
       trial.report = StpikCheck::run(
         std::move(snap), tracking, options_, [this] {return expired();}, {}, {}, {}, {}, &rollout);
       if (trial.report.outcome == trial.report.SUCCESS) {
@@ -758,15 +864,16 @@ private:
     ExploredPath explored;
     explored.path.strategy = strategy;
     size_t rejoin_sample = 1;
-    rollout.observe_pose = [&](double time, const Eigen::Isometry3d & pose) {
-        explored.path.poses.push_back(poseMessage(pose));
+    rollout.observe_pose = [&](double time, const sm::ToolPoses & pose) {
+        appendToolPoses(explored.path, pose);
         if (!task_reference_->rejoined(sm::segmentPhase(ref, time).s, pose)) {
           rejoin_sample = explored.path.poses.size() + 1;
         }
       };
     rollout.command = [&](double time, const WholeBodyState & state,
         const std::vector<TaskComputation> & computations,
-        const sm::BaseCoordinates & tip_error, const HierarchySolver::Prefix & prefix,
+        const sm::BaseCoordinates & tip_error, const sm::ToolPoses & measured,
+        const HierarchySolver::Prefix & prefix,
         WholeBodyCommand & cmd) {
         const auto phase = sm::segmentPhase(ref, time);
         const auto nominal = global_->sample(phase.s, phase.rate);
@@ -775,7 +882,7 @@ private:
         rank = prefix.rank;
         const double dt = time - last_time;
         last_time = time;
-        confirmed = task_reference_->measuredProgress(confirmed, computations[tip_].frame_pose);
+        confirmed = task_reference_->measuredProgress(confirmed, measured);
         task_reference_->checkTrackingTube(phase.s, confirmed, p_.start_progress);
         double effort = 0;
         if (shooting) {
@@ -841,9 +948,10 @@ private:
           dt > 0 ? ((normalized - previous) / dt).squaredNorm() : 0;
         previous = normalized;
         terminal = deviation.norm();
-        terminal_cartesian = task_reference_->normalizedErrorSquared(tip_error);
+        terminal_cartesian = task_reference_->normalizedErrorSquared(phase.s, tip_error);
         sm::msg::PredictionSample record;
-        record.tip_pose = poseMessage(computations[tip_].frame_pose);
+        record.tip_pose = poseMessage(measured.left);
+        if (facing_reference_) {record.right_tool_pose = poseMessage(measured.right);}
         record.elapsed = time; record.progress = phase.s; record.confirmed_progress = confirmed;
         record.hierarchy_rank = rank; record.configuration_error = terminal;
         record.active_constraints = std::move(active_now); record.clearance = clearance;
@@ -867,7 +975,7 @@ private:
     trial.report = StpikCheck::run(
       snap, tracking, settings, [this] {return strategyExpired();}, {},
       [&](const WholeBodyState & state, double time) {
-        if (time >= p_.horizon) {terminal_state = state;}
+        if (time >= p_.horizon - (facing_reference_ ? 1e-9 : 0.0)) {terminal_state = state;}
       }, {}, {}, &rollout);
     trial.report.trace = std::move(trace);
     trial.report.hierarchy_rank = rank;
@@ -877,6 +985,7 @@ private:
     if (trial.report.outcome == trial.report.SUCCESS) {
       if (rejoin_sample <= explored.path.poses.size()) {
         explored.path.poses.resize(rejoin_sample);
+        if (facing_reference_) {explored.path.right_poses.resize(rejoin_sample);}
         explored.path.rejoined = true;
       } else {
         snap.initial_state = std::move(terminal_state);
@@ -940,10 +1049,14 @@ private:
   Clock::time_point started_ = Clock::now();
   double strategy_deadline_ = std::numeric_limits<double>::infinity();
   std::unique_ptr<ProgressReference> task_reference_;
+  const FramePoseReference * pose_reference_ = nullptr;
+  const FacingReference * facing_reference_ = nullptr;
   const sm::ProgressNominal * global_ = nullptr;
+  std::vector<size_t> reference_tasks_;
+  std::vector<bool> nominal_activation_;
   sm::WholeBodyNominal incumbent_;
   std::unique_ptr<PostureScene> scene_;
-  size_t cut_ = 0, tip_ = 0;
+  size_t cut_ = 0, primary_ = 0;
   unsigned trials_ = 0;
   std::vector<ExploredPath> explored_;
   std::vector<std::string> names_;

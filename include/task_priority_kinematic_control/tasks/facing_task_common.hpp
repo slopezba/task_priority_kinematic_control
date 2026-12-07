@@ -97,7 +97,7 @@ public:
     const Eigen::Vector3d & axis, int & index, double & sign, std::string & message);
 
   // Internal state that changes the commanded velocity (STPIK snapshot key).
-  virtual void append_state(std::ostream & out) const;
+  virtual void append_state(std::ostream & out, bool streamed = false) const;
 
 protected:
   // Reads the subclass parameters; called at the end of configure.
