@@ -98,7 +98,8 @@ StpikAction::Result run_facing(
   StpikSnapshot & snapshot, const StpikAction::Goal & goal, const StpikOptions & options,
   const StpikCheck::Canceled & canceled, const StpikCheck::Progress & progress,
   const std::function<void(const WholeBodyState &, double)> & observe,
-  const StpikCheck::ValidateTasks & validate_tasks, StpikAction::Result out)
+  const StpikCheck::ValidateTasks & validate_tasks, const StpikCheck::Rollout * rollout,
+  StpikAction::Result out)
 {
   namespace facing = sura_manipulation_actions::facing;
   WholeBodyState state = snapshot.initial_state;
@@ -429,6 +430,9 @@ StpikAction::Result run_facing(
         out.constraint = tracking.failure->phase;
         return fail(tracking.failure->code, tracking.failure->message());
       }
+      if (rollout && rollout->observe_facing) {
+        rollout->observe_facing(rows.error, checker.pathBands(rows, s));
+      }
       if (tracking.reached_goal) {
         if (time != last_sample) {append_paths(left, right, state.ros_time_ns);}
         out.outcome = StpikAction::Result::SUCCESS; out.code = "SUCCESS";
@@ -524,7 +528,7 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
   }
   if (!goal.facing_path.points.empty()) {
     try {
-      return run_facing(snapshot, goal, options, canceled, progress, observe, validate_tasks, out);
+      return run_facing(snapshot, goal, options, canceled, progress, observe, validate_tasks, rollout, out);
     } catch (const std::exception & exception) {
       return fail("SIMULATION_ERROR", exception.what());
     }

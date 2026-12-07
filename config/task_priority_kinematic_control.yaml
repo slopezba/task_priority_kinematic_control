@@ -24,6 +24,8 @@ task_priority_runtime:
     posture.nominal.equality_tolerance: 0.02
     # initial posture check only, per equality row: m / rad
     posture.equality_tolerance: 0.02
+    posture.facing_margin_weight: 1.0
+    posture.collision_margin_weight: 1.0
     stpik.dt: 0.01
     # Cartesian path/goal tolerances come exclusively from the action goal.
     stpik.stall_window: 1.0

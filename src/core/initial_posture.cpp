@@ -488,11 +488,13 @@ struct FacingPostureSearch
 {
   FacingPostureSearch(
     StpikSnapshot & snapshot, const Preparation::Goal & goal, const PostureOptions & options)
-  : primary(std::dynamic_pointer_cast<FacingTaskCommon>(find(snapshot.tasks, goal.task_id))),
-    motion{goal.facing_motion_limits[1], goal.facing_motion_limits[0],
-      goal.facing_motion_limits[3], goal.facing_motion_limits[2]}
+  : primary(std::dynamic_pointer_cast<FacingTaskCommon>(find(snapshot.tasks, goal.task_id)))
   {
+    const facing::MotionLimits motion{goal.facing_motion_limits[1], goal.facing_motion_limits[0],
+      goal.facing_motion_limits[3], goal.facing_motion_limits[2]};
     std::string reason;
+    facing::Timing timing;
+    if (!timing.init(goal.facing_timing, reason)) {throw std::runtime_error(reason);}
     if (!motion.valid() || !std::isfinite(goal.facing_angular_step) || goal.facing_angular_step <= 0 ||
       !std::isfinite(goal.facing_orientation_fraction) || goal.facing_orientation_fraction < 0 ||
       goal.facing_orientation_fraction >= 1 || !std::isfinite(goal.facing_orientation_phase_distance))
@@ -546,7 +548,6 @@ struct FacingPostureSearch
   }
 
   std::shared_ptr<FacingTaskCommon> primary;
-  facing::MotionLimits motion;
   facing::PureAxis left_goal, right_goal;
   facing::Path path;
   facing::ToleranceRamp ramp;
@@ -559,44 +560,31 @@ PostureSummary evaluate_facing(
   Scene & scene, const V & lower, const V & upper, const StpikCheck::Canceled & canceled)
 {
   auto sim = clone(p.snapshot);
-  sim.initial_state = with_coordinates(target, coords(target));
-  sim.backend->update(sim.initial_state);
+  sim.backend->update(target);
   if (!facing_search.within(facing_search.rows(*sim.backend), p.simulation.numerical_tolerance) ||
     (target.joint_positions.array() < lower.array()).any() ||
     (target.joint_positions.array() > upper.array()).any() ||
     !scene.within_model_limits(target, V::Zero(lower.size())))
   {throw std::runtime_error("Candidate violates initial facing or joint bounds");}
 
-  auto check = tracking(p.request);
-  const auto & request = p.request;
-  const auto start = facing_search.start_reference(*sim.backend);
-  const auto knots = facing::stagedKnots(start, facing_search.path.knots().back().reference,
-    request.facing_orientation_fraction, nullptr, request.facing_angular_step, 0.002, 1,
-    request.facing_orientation_phase_distance);
-  check.facing_path = facing::toMessage(facing_search.left_goal, facing_search.right_goal,
-    knots, facing_search.ramp);
-  for (size_t i = 1; i < knots.size(); ++i) {
-    check.facing_timing.push_back(facing::phaseTiming(knots[i - 1], knots[i], facing_search.motion));
-  }
-  check.facing_tasks = request.facing_tasks;
-  check.facing_guard_tasks = request.facing_guard_tasks;
-
-  // Match the arm holds after the joint transition. The nominal task itself has no active rows.
-  if (const auto nominal = find_robot_nominal_task(sim.tasks)) {
-    const V x = coords(target);
-    std::string reason;
-    if (!apply_robot_nominal_reference(sim.tasks, *nominal, x.head<6>(),
-        Eigen::Matrix<double, 6, 1>::Zero(), target.joint_positions,
-        V::Zero(target.joint_positions.size()), reason, std::vector<bool>(x.size(), false)))
-    {throw std::runtime_error(reason);}
-  }
+  const auto check = facing_posture_check_goal(p, target);
 
   PostureSummary out;
   out.minimum_clearance = out.minimum_joint_margin = std::numeric_limits<double>::infinity();
-  auto simulation = p.simulation;
-  simulation.fixed_base = true;
+  const auto & simulation = p.simulation;
   const auto & options = p.options;
   const auto tasks = sim.tasks;
+  double peak_band_ratio = 0.0;
+  StpikCheck::Rollout rollout;
+  if (options.facing_margin_weight > 0.0) {
+    rollout.observe_facing = [&](const facing::Vector6 & error, const facing::Vector6 & band) {
+        for (const int row : {0, 1, 2, 3, 5}) {
+          const double width = band(row) > 0.0 ? band(row) :
+            std::max(simulation.numerical_tolerance, 1e-12);
+          peak_band_ratio = std::max(peak_band_ratio, std::abs(error(row)) / width);
+        }
+      };
+  }
   const auto report = StpikCheck::run(std::move(sim), check, simulation, canceled, {},
     [&](const WholeBodyState & state, double) {
       const double clearance = scene.clearance(state);
@@ -610,14 +598,17 @@ PostureSummary evaluate_facing(
         const auto cost = StpikTaskAccess::posture_safety_costs(*task, state, options.active_penalty);
         out.cost += simulation.dt * (options.joints * cost.joints +
           options.self_collision * cost.self_collision +
+          options.collision_margin_weight * cost.collision_margin +
           options.facing_distance_weight * cost.facing_distance +
           options.facing_roll_weight * cost.facing_roll);
       }
-    });
+    }, {}, {}, &rollout);
   if (report.outcome != report.SUCCESS) {
     throw std::runtime_error(simulation_failure("Facing rollout failed", report));
   }
   out.minimum_clearance = std::min(out.minimum_clearance, report.minimum_clearance);
+  const double excess = std::max(0.0, peak_band_ratio - 0.7);
+  out.cost += options.facing_margin_weight * excess * excess;
   const V delta = target.joint_positions - p.snapshot.initial_state.joint_positions;
   out.cost += options.movement * (delta.array() / (upper - lower).array()).matrix().squaredNorm();
   describe_configuration(out, *p.snapshot.model, target);
@@ -845,7 +836,6 @@ PosturePlan optimize_posture(
   // Initialize any unset higher-priority goals at the measured starting state.
   std::optional<FacingPostureSearch> facing_search;
   if (facing) {
-    prepare_tasks(s.tasks, *s.model, goal);
     facing_search.emplace(preflight, goal, limits);
   } else {
     update_higher_tasks(preflight, s.initial_state, goal.task_id);
@@ -986,6 +976,31 @@ PosturePlan optimize_posture(
   p.move = !coords(p.target).isApprox(origin, 1e-10);
   return p;
 }
+
+StpikAction::Goal facing_posture_check_goal(const PosturePlan & plan, const WholeBodyState & target)
+{
+  const auto & snapshot = plan.snapshot;
+  StpikAction::Goal check;
+  facing::copyCheckSettings(plan.request, check);
+  check.simulate_tasks_enabled = true;
+  const double move = (target.joint_positions - snapshot.initial_state.joint_positions)
+    .lpNorm<Eigen::Infinity>();
+  if (facing::requiresJointTransition(move)) {
+    check.nominal_joints.header.frame_id = check.trajectory.header.frame_id;
+    check.nominal_joints.joint_names = snapshot.model->all_joint_names();
+    auto & point = check.nominal_joints.points.emplace_back();
+    point.positions.assign(target.joint_positions.data(),
+      target.joint_positions.data() + target.joint_positions.size());
+
+    // Geometric STPIK masks the base for the nominal command and rebuilds the
+    // planner's path and timing at the actual settled joint state.
+    check.nominal_base.header = check.nominal_joints.header;
+    check.nominal_base.joint_names = {"floating_base"};
+    check.nominal_base.points.push_back(plan.request.facing_transition_base);
+  }
+  return check;
+}
+
 StpikAction::Goal posture_tracking_goal(const Preparation::Goal & g) {return tracking(g);}
 
 StpikSnapshot posture_snapshot(const PosturePlan & p)

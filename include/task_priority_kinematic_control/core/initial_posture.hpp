@@ -20,6 +20,7 @@ struct PostureOptions
   double equality_tolerance = 1e-3;
   double facing_distance_band = 0.03;
   double facing_distance_weight = 1, facing_roll_weight = 1;
+  double facing_margin_weight = 1, collision_margin_weight = 1;
 };
 struct PosturePlan
 {
@@ -54,6 +55,8 @@ PosturePlan optimize_posture(
   const std::function<void(unsigned)> & feedback);
 // Cartesian tracking request equivalent to a posture preparation goal.
 StpikAction::Goal posture_tracking_goal(const Preparation::Goal &);
+// Build the check for a candidate using the measured start in plan.snapshot.
+StpikAction::Goal facing_posture_check_goal(const PosturePlan &, const WholeBodyState & target);
 // Isolated snapshot at the planned posture, with the posture holds already at it,
 // as the controller is after a successful repositioning.
 StpikSnapshot posture_snapshot(const PosturePlan &);

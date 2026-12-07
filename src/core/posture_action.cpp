@@ -22,7 +22,8 @@ PostureAction::PostureAction(
       {"equality_tolerance", 0.02},
       {"stabilize_weight", 1}, {"self_collision_weight", 1}, {"activation_penalty", 100},
       {"obstacle_activation_distance", 0.02}, {"facing_distance_band", 0.03},
-      {"facing_distance_weight", 1}, {"facing_roll_weight", 1}})
+      {"facing_distance_weight", 1}, {"facing_roll_weight", 1},
+      {"facing_margin_weight", 1}, {"collision_margin_weight", 1}})
   {
     auto name = "posture." + pair.first;
     if (!node_->has_parameter(name)) {node_->declare_parameter(name, pair.second);}
@@ -85,6 +86,8 @@ PostureOptions PostureAction::settings() const
   options.facing_distance_band = value("facing_distance_band", true);
   options.facing_distance_weight = value("facing_distance_weight", true);
   options.facing_roll_weight = value("facing_roll_weight", true);
+  options.facing_margin_weight = value("facing_margin_weight", true);
+  options.collision_margin_weight = value("collision_margin_weight", true);
   if (options.active_penalty <= 1 || options.obstacle_activation_distance >= options.collision_buffer) {
     throw std::runtime_error(
       "posture.activation_penalty must exceed 1 and obstacle_activation_distance must be below collision_buffer");

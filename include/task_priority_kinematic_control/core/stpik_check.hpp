@@ -30,7 +30,7 @@ struct StpikOptions
   double snapshot_orientation_tolerance = 0.01;
   double rejoin_position_tolerance = 0.005;
   double rejoin_orientation_tolerance = 0.01;
-  bool fixed_base = false;  // Used by the arms-only posture rollout.
+  bool fixed_base = false;  // Used by the arms-only nominal trajectory optimizer.
   bool valid(std::string & reason) const;
   std::string configuration_key() const;
 };
@@ -74,6 +74,7 @@ struct PostureSafetyCosts
   double joints = 0.0;
   double stabilize = 0.0;
   double self_collision = 0.0;
+  double collision_margin = 0.0;
   double facing_distance = 0.0;
   double facing_roll = 0.0;
 };
@@ -138,6 +139,9 @@ public:
       const Eigen::Matrix<double, 6, 1> &, const HierarchySolver::Prefix &, WholeBodyCommand &)> command;
     std::function<void(double, const Eigen::Isometry3d &)> observe_pose;
     std::function<bool(double, const Eigen::Isometry3d &)> stop_when;
+    // Tracking rows and ramped path bands during the facing phase.
+    using FacingRows = Eigen::Matrix<double, 6, 1>;
+    std::function<void(const FacingRows &, const FacingRows &)> observe_facing;
   };
   // Consumes its private snapshot. Integration is purely kinematic, never hardware IO.
   static StpikAction::Result run(StpikSnapshot, const StpikAction::Goal &,

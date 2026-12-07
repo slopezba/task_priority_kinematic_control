@@ -944,6 +944,9 @@ PostureSafetyCosts StpikTaskAccess::posture_safety_costs(
       collision->activation_distance_ - collision->safe_distance_,
       collision->release_distance_ - collision->safe_distance_,
       collision->last_.active_pairs > 0, active_penalty);
+    const double deficit = std::max(0.0, collision->release_distance_ - collision->last_.min_clearance);
+    const double normalized = deficit / (collision->release_distance_ - collision->safe_distance_);
+    costs.collision_margin = normalized * normalized;
   }
   if (dynamic_cast<const FacingDistanceTask *>(&task)) {
     facing_preventive_margins(task, &costs.facing_distance, active_penalty);

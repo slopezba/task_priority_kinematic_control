@@ -309,6 +309,30 @@ protected:
     return request;
   }
 
+  Preparation::Goal posture_goal(const StpikAction::Goal & check)
+  {
+    Preparation::Goal request;
+    sura_manipulation_actions::facing::copyCheckSettings(check, request);
+    request.facing_transition_base = check.nominal_base.points.front();
+    request.robot_description = robot;
+    request.robot_description_semantic = R"(<robot name="stpik_fixture"><virtual_joint
+      name="root" type="floating" parent_frame="world" child_link="base"/></robot>)";
+    request.scene.robot_model_name = "stpik_fixture";
+    request.scene.robot_state.joint_state.name = model->all_joint_names();
+    request.scene.robot_state.joint_state.position = {state.joint_positions(0), state.joint_positions(1)};
+    return request;
+  }
+
+  void add_joint_limits()
+  {
+    auto joint_limits = std::make_shared<JointLimitsTask>();
+    joint_limits->configure("joint_limits", "JointLimitsTask", {
+      {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-2.0, -2.0})},
+      {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{2.0, 2.0})}},
+      TaskContext{model, backend});
+    tasks.insert(tasks.begin(), joint_limits);
+  }
+
   std::shared_ptr<FacingPointingTask> pointing = std::make_shared<FacingPointingTask>();
   std::shared_ptr<FacingRollTask> roll = std::make_shared<FacingRollTask>();
   std::shared_ptr<FacingDistanceTask> distance = std::make_shared<FacingDistanceTask>();
@@ -365,40 +389,32 @@ TEST_F(SplitFacingStpikTest, ScoresDistanceAndAlignedRollBands)
 TEST_F(SplitFacingStpikTest, PostureSearchReducesGuardCostWithinMeasuredGeometryBands)
 {
   namespace facing = sura_manipulation_actions::facing;
-  auto joint_limits = std::make_shared<JointLimitsTask>();
-  joint_limits->configure("joint_limits", "JointLimitsTask", {
-    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-2.0, -2.0})},
-    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{2.0, 2.0})}},
-    TaskContext{model, backend});
-  tasks.insert(tasks.begin(), joint_limits);
-  state.joint_positions << -0.04, 0.0;
+  add_joint_limits();
+  // Start inside the guard's preventive band so robot_nominal can move inward
+  // before the guard takes over the distance row.
+  state.joint_positions << -0.033, 0.0;
   state.base_position << 0.2, 0.1, -0.1;
   backend->update(state);
   auto split = split_goal();
   auto & first = split.facing_path.points.front();
-  first.distance = 0.17;
+  first.distance = 0.163;
   // End below the guard's release distance without outrunning its settling.
   split.facing_path.points.back().distance = 0.156;
-  Preparation::Goal request;
-  request.task_id = split.task_id;
-  request.trajectory.header.frame_id = model->world_frame();
-  request.facing_path = split.facing_path;
-  request.facing_tasks = split.facing_tasks;
-  request.facing_guard_tasks = {max_distance->id()};
-  request.facing_motion_limits = {0.005, 0.2, 0.02, 0.2};
-  request.path_tolerance = {0.01, 0.01, 0.01, 0.01, 0.15, 0.025};
-  request.goal_tolerance = split.goal_tolerance;
-  request.goal_time_tolerance = 4;
-  request.robot_description = robot;
-  request.robot_description_semantic = R"(<robot name="stpik_fixture"><virtual_joint
-    name="root" type="floating" parent_frame="world" child_link="base"/></robot>)";
-  request.scene.robot_model_name = "stpik_fixture";
-  request.scene.robot_state.joint_state.name = {"l", "r"};
-  request.scene.robot_state.joint_state.position = {-0.04, 0.0};
+  split.facing_guard_tasks = {max_distance->id()};
+  split.facing_motion_limits = {0.002, 0.2, 0.02, 0.2};
+  split.transition_joint_tolerance = 0.001;
+  split.path_tolerance = {0.01, 0.01, 0.01, 0.01, 0.15, 0.025};
+  split.goal_time_tolerance = 4;
+  auto & phase = split.facing_timing.emplace_back();
+  phase.end_progress = 1.0;
+  phase.duration = 3.6;
+  phase.acceleration_time = 0.1;
+  const auto request = posture_goal(split);
   options.dt = 0.025;
   PostureOptions posture;
   posture.budget = 8;
   posture.facing_distance_band = 0.01;
+  posture.facing_margin_weight = 0.0;
   pointing->set_enabled(false);
   max_distance->set_enabled(false);
   const auto search = optimize_posture(snapshot(), request, options, posture,
@@ -473,6 +489,119 @@ TEST_F(SplitFacingStpikTest, SimulatesTheJointTransitionAndThenTheGeometricFacin
 
   request.transition_timeout = 0.1;
   EXPECT_EQ(run(request).code, "TRANSITION_TIMEOUT");
+}
+
+TEST_F(SplitFacingStpikTest, PostureCheckUsesTheSameTransitionAndFreeBaseAsFinalCheck)
+{
+  auto base = std::make_shared<FramePoseTask>();
+  base->configure("base_pose", "FramePoseTask", {
+    {"frame_id", rclcpp::Parameter("frame_id", "base")},
+    {"priority", rclcpp::Parameter("priority", 30.0)},
+    {"activation", rclcpp::Parameter("activation", std::vector<int64_t>{0, 0, 0, 1, 0, 0})}},
+    TaskContext{model, backend});
+  Eigen::Isometry3d base_target = Eigen::Isometry3d::Identity();
+  base_target.linear() = Eigen::AngleAxisd(0.05, Eigen::Vector3d::UnitX()).toRotationMatrix();
+  base->capture_measured_target(base_target);
+  tasks.push_back(base);
+
+  auto final_check = split_goal();
+  final_check.simulate_tasks_enabled = true;
+  final_check.nominal_progress.clear();
+  final_check.nominal_joints.points.resize(1);
+  final_check.nominal_joints.points.front().positions = {-0.01, 0.0};
+  final_check.nominal_base.points.resize(1);
+  final_check.facing_guard_tasks = {max_distance->id()};
+  final_check.transition_joint_tolerance = 0.001;
+  final_check.transition_timeout = 4.0;
+  final_check.facing_path.tolerance_ramp = 0.4;
+  final_check.facing_path.ramp_start_progress = 0.25;
+  auto & phase = final_check.facing_timing.emplace_back();
+  phase.end_progress = 1.0;
+  phase.duration = 2.0;
+  phase.acceleration_time = 1.0;
+
+  PosturePlan plan;
+  plan.snapshot = snapshot();
+  plan.request = posture_goal(final_check);
+  auto target = state;
+  target.joint_positions(0) = -0.01;
+  const auto posture_check = facing_posture_check_goal(plan, target);
+  EXPECT_EQ(posture_check.facing_path, final_check.facing_path);
+  EXPECT_EQ(posture_check.facing_timing, final_check.facing_timing);
+  EXPECT_EQ(posture_check.transition_joint_tolerance, final_check.transition_joint_tolerance);
+  EXPECT_EQ(posture_check.transition_timeout, final_check.transition_timeout);
+  EXPECT_EQ(posture_check.nominal_base.points, final_check.nominal_base.points);
+  EXPECT_TRUE(facing_posture_check_goal(plan, state).nominal_joints.points.empty());
+
+  // The final planner seeds its path at the proposed posture. STPIK replaces
+  // that seed after the transition, using the same settled state for both goals.
+  final_check.facing_path.points.front().distance = 0.14;
+  final_check.facing_timing.front().duration = 2.5;
+
+  bool saw_transition = false, saw_tracking = false, saw_relaxed_band = false;
+  StpikCheck::Rollout rollout;
+  unsigned tracking_samples = 0;
+  rollout.observe_facing = [&](const auto &, const auto & bands) {
+      if (tracking_samples++ == 0) {EXPECT_DOUBLE_EQ(bands(0), posture_check.path_tolerance[0]);}
+      saw_relaxed_band |= bands(0) > posture_check.path_tolerance[0];
+      EXPECT_DOUBLE_EQ(bands(5), posture_check.path_tolerance[5]);
+    };
+  auto simulation = snapshot();
+  const auto simulated_pointing = simulation.tasks.at(2);
+  const auto proposal = StpikCheck::run(std::move(simulation), posture_check, options, {}, {},
+    [&](const WholeBodyState & measured, double time) {
+      if (!simulated_pointing->enabled()) {
+        EXPECT_NEAR(measured.base_rpy.x(), 0.0, 1e-12);
+        if (!saw_transition) {
+          EXPECT_DOUBLE_EQ(time, 0.0);
+          EXPECT_DOUBLE_EQ(measured.joint_positions(0), state.joint_positions(0));
+          saw_transition = true;
+        }
+      } else if (measured.base_rpy.x() > 0.01) {
+        saw_tracking = true;
+      }
+    }, {}, {}, &rollout);
+  const auto final = run(final_check);
+  ASSERT_EQ(proposal.outcome, proposal.SUCCESS) << proposal.message;
+  ASSERT_EQ(final.outcome, final.SUCCESS) << final.message;
+  EXPECT_TRUE(saw_transition);
+  EXPECT_TRUE(saw_tracking);
+  EXPECT_TRUE(saw_relaxed_band);
+  EXPECT_EQ(proposal.left_path, final.left_path);
+  EXPECT_EQ(proposal.right_path, final.right_path);
+  EXPECT_EQ(proposal.joint_positions, final.joint_positions);
+
+  add_joint_limits();
+  const auto search = optimize_posture(snapshot(), plan.request, options, PostureOptions{},
+    [] {return false;}, [](unsigned) {});
+  ASSERT_TRUE(search.summary.baseline_feasible);
+  EXPECT_GT(search.summary.peak_tilt, 0.01);
+
+  plan.request.transition_timeout = 0.1;
+  EXPECT_EQ(run(facing_posture_check_goal(plan, target)).code, "TRANSITION_TIMEOUT");
+}
+
+TEST_F(SplitFacingStpikTest, PostureCostRisesNearTheFacingPathBand)
+{
+  add_joint_limits();
+  auto check = split_goal();
+  check.facing_path.points.front().distance = 0.136;
+  check.facing_path.points.back().distance = 0.136;
+  check.goal_tolerance[5] = 0.01;
+  check.path_tolerance[5] = 0.01;
+  auto & phase = check.facing_timing.emplace_back();
+  phase.end_progress = 1.0;
+  phase.duration = 0.0;
+  const auto baseline_cost = [&](double left_position) {
+      state.joint_positions(0) = left_position;
+      backend->update(state);
+      const auto search = optimize_posture(snapshot(), posture_goal(check), options, PostureOptions{},
+        [] {return false;}, [](unsigned) {});
+      EXPECT_TRUE(search.summary.baseline_feasible);
+      return search.summary.baseline_cost;
+    };
+  const double roomy = baseline_cost(0.0);
+  EXPECT_NEAR(baseline_cost(0.002) - roomy, 0.01, 1e-10);
 }
 
 TEST_F(SplitFacingStpikTest, SimulatesTheSplitHierarchyUsingShiftedTrackingAndPhysicalMaximum)
@@ -978,12 +1107,17 @@ TEST_F(StpikTest, CollisionPostureCostDistinguishesProximityActivationAndUnsafeC
 {
   collision(0.01);
   const auto task = tasks.front();
-  const auto at = [&](double q) {
+  const auto costs_at = [&](double q) {
       state.joint_positions(0) = q;
       backend->update(state);
       task->update(state, *backend);
-      return StpikTaskAccess::posture_safety_costs(*task, state, 100).self_collision;
+      return StpikTaskAccess::posture_safety_costs(*task, state, 100);
     };
+  const auto at = [&](double q) {return costs_at(q).self_collision;};
+  EXPECT_DOUBLE_EQ(costs_at(-0.02).collision_margin, 0.0);
+  const double near_release = costs_at(-0.005).collision_margin;
+  EXPECT_GT(near_release, 0.0);
+  EXPECT_GT(costs_at(0.0).collision_margin, near_release);
   EXPECT_NEAR(at(0), 0.25, 1e-12);
   EXPECT_GE(at(0.02), 100);
   EXPECT_DOUBLE_EQ(at(0), 100);
