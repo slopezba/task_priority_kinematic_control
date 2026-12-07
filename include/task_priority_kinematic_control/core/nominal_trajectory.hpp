@@ -32,7 +32,6 @@ struct NominalOptions
   double trust_joint = 0.3;
   double smooth_weight = 1.0;
   double soft_task_weight = 50.0;
-  double phase_weight = 1e4;
   // Per equality row, in task units: metres for position, radians for angles.
   double equality_tolerance = 0.02;
   double velocity_fraction = 0.8;
@@ -66,7 +65,7 @@ using NominalFeedback = std::function<void(const std::string &)>;
 // move fits posture.duration, and the repositioning is simulated before validating the
 // path from that posture (knots[0] is the proposal). Otherwise the path starts at the
 // snapshot state. `warm` (optional, implies a fixed start) is a previous plan to refine.
-// Facing requests can carry a local joint seed in `goal`, indexed by geometric progress.
+// Facing starts at the snapshot posture with the base fixed.
 NominalPlan optimize_nominal_trajectory(
   const StpikSnapshot & start, const Preparation::Goal & goal, const StpikOptions & simulation,
   const PostureOptions & posture, const NominalOptions & options,

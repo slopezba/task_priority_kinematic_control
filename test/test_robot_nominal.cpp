@@ -6,12 +6,13 @@
 #include "task_priority_kinematic_control/tasks/frame_orientation_norm_limits_task.hpp"
 #include "task_priority_kinematic_control/tasks/joint_limits_task.hpp"
 #include "task_priority_kinematic_control/tasks/joint_nominal_task.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
+#include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 #include "task_priority_kinematic_control/tasks/self_collision_avoidance_task.hpp"
 #include "task_priority_kinematic_control/tasks/stabilize_limits_task.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
+#include "sura_manipulation_actions/facing_timing.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
 #include <gtest/gtest.h>
 #include <limits>
@@ -55,7 +56,7 @@ protected:
   {
     auto task = std::make_shared<RobotNominalTask>();
     task->configure("robot_nominal", "task_priority_kinematic_control/RobotNominalTask", {
-      {"gain", rclcpp::Parameter("gain", std::vector<double>(8, 1.0))},
+      {"gain", rclcpp::Parameter("gain", std::vector<double>(model->total_dofs(), 1.0))},
       {"joint_command_timeout", rclcpp::Parameter("joint_command_timeout", 0.05)},
       {"sync_tasks", rclcpp::Parameter("sync_tasks", sync)}}, context);
     return task;
@@ -617,26 +618,70 @@ protected:
   void SetUp() override
   {
     NominalPlannerTest::SetUp();
-    facing_task = std::make_shared<EndEffectorsFacingTask>();
-    facing_task->configure("facing", "EndEffectorsFacingTask", {
-      {"priority", rclcpp::Parameter("priority", 5.0)},
-      {"left_frame", rclcpp::Parameter("left_frame", "left")},
-      {"right_frame", rclcpp::Parameter("right_frame", "right")},
-      {"left_pointing_axis", rclcpp::Parameter("left_pointing_axis", std::vector<double>{1, 0, 0})},
-      {"right_pointing_axis", rclcpp::Parameter("right_pointing_axis", std::vector<double>{-1, 0, 0})},
-      {"gain", rclcpp::Parameter("gain", std::vector<double>(6, 2.0))}}, context);
+    std::string facing_robot = robot;
+    const auto right_joint = facing_robot.find("<joint name=\"r\"");
+    const auto right_child = facing_robot.find("<child link=\"right\"/>", right_joint);
+    facing_robot.replace(right_child, std::string("<child link=\"right\"/>").size(),
+      "<child link=\"right_slide\"/>");
+    facing_robot.insert(facing_robot.find("</robot>"), R"(
+      <link name="right_slide"/>
+      <joint name="right_roll" type="revolute">
+        <parent link="right_slide"/><child link="right"/><axis xyz="1 0 0"/>
+        <limit lower="-2" upper="2" effort="10" velocity="1"/>
+      </joint>)");
+    model->configure("world", "base", "left", "right", {"l"}, {"r", "right_roll"}, {0, 1, 2, 3, 4, 5});
+    backend->configure(*model, facing_robot, rclcpp::get_logger("facing_nominal_test"));
+    state.joint_positions = state.joint_velocities = Eigen::VectorXd::Zero(3);
+    backend->update(state);
+    solver.configure(model->total_dofs());
+    solver.set_velocity_limits(Eigen::VectorXd::Constant(model->total_dofs(), 1.0));
+    tasks[0]->configure("joint_limits", "JointLimitsTask", {
+      {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-1, -1, -1})},
+      {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{1, 1, 1})}}, context);
+    robot_nominal = nominal_task({"base_pose"});
+
+    const auto configure = [&](FacingTaskCommon & task, const std::string & id,
+        const std::string & plugin, double priority, std::vector<double> gain,
+        std::map<std::string, rclcpp::Parameter> parameters = {}) {
+        parameters.insert({
+          {"enabled", rclcpp::Parameter("enabled", true)},
+          {"priority", rclcpp::Parameter("priority", priority)},
+          {"left_frame", rclcpp::Parameter("left_frame", "left")},
+          {"right_frame", rclcpp::Parameter("right_frame", "right")},
+          {"gain", rclcpp::Parameter("gain", gain)}});
+        task.configure(id, plugin, parameters, context);
+      };
+    configure(*facing_task, "Facing_pointing", "FacingPointingTask", 5.0, std::vector<double>(4, 2.0));
+    configure(*roll, "Facing_roll", "FacingRollTask", 6.0, {2.0}, {
+      {"mode", rclcpp::Parameter("mode", "set_based")},
+      {"align_activate", rclcpp::Parameter("align_activate", 0.3)},
+      {"activate_at", rclcpp::Parameter("activate_at", 0.4)},
+      {"hold_at", rclcpp::Parameter("hold_at", 0.3)}});
+    configure(*distance_task, "Facing_distance", "FacingDistanceTask", 7.0, {2.0}, {
+      {"mode", rclcpp::Parameter("mode", "equality")},
+      {"measure", rclcpp::Parameter("measure", "signed")}});
+    configure(*guard, "Facing_max_distance", "FacingDistanceTask", 3.0, {2.0}, {
+      {"mode", rclcpp::Parameter("mode", "set_based")},
+      {"measure", rclcpp::Parameter("measure", "euclidean")},
+      {"activate_at", rclcpp::Parameter("activate_at", 0.094)},
+      {"hold_at", rclcpp::Parameter("hold_at", 0.092)},
+      {"limit", rclcpp::Parameter("limit", 0.11)}});
     robot_nominal->set_priority(10);
-    tasks = {tasks[0], tasks[1], tasks[3], facing_task, robot_nominal};
+    tasks = {tasks[0], guard, facing_task, roll, distance_task, robot_nominal};
     std::string reason;
     ASSERT_TRUE(facing::pureAxis(Eigen::Vector3d::UnitX(), left_goal, reason));
     ASSERT_TRUE(facing::pureAxis(-Eigen::Vector3d::UnitX(), right_goal, reason));
     ASSERT_TRUE(facing::endpoints(backend->get_frame_state("left").pose, backend->get_frame_state("right").pose,
       left_goal, right_goal, std::numeric_limits<double>::quiet_NaN(), 0.06, 0.02, from, to, reason)) << reason;
     goal = request(0.0, 1.0);
-    goal.task_id = "facing";
-    goal.facing_path = facing::toMessage(left_goal, right_goal, {{0.0, from}, {1.0, to}});
-    goal.facing_duration = 2.0;
-    goal.nominal_activation = {false, false, false, false, false, false, true, true};
+    goal.robot_description = facing_robot;
+    goal.scene.robot_state.joint_state.name.push_back("right_roll");
+    goal.scene.robot_state.joint_state.position.push_back(0.0);
+    goal.task_id = "Facing_pointing";
+    goal.facing_tasks = {"Facing_pointing", "Facing_roll", "Facing_distance", "Facing_max_distance"};
+    goal.facing_guard_tasks = {"Facing_max_distance"};
+    set_path();
+    goal.nominal_activation = {false, false, false, false, false, false, true, true, true};
     goal.path_tolerance = {0.1, 0.1, 0.1, 0.1, 0.15, 0.01};
     goal.goal_tolerance = {0.05, 0.05, 0.05, 0.05, 0.1, 0.003};
     simulation.dt = 0.02;
@@ -645,27 +690,15 @@ protected:
     options.budget = 60;
   }
 
-  void set_warm(const std::vector<double> & progress, const std::vector<double> & left_positions)
+  void set_path()
   {
-    goal.warm_nominal_joints.joint_names = {"r", "l"};
-    goal.warm_nominal_progress = progress;
-    for (double position : left_positions) {
-      trajectory_msgs::msg::JointTrajectoryPoint point;
-      point.positions = {0.0, position};
-      goal.warm_nominal_joints.points.push_back(point);
-    }
-    options.global_fallback = false;
-  }
-
-  void set_phases(bool joint_phase)
-  {
-    goal.facing_path = facing::toMessage(left_goal, right_goal, {{0.0, from}, {0.5, from}, {1.0, to}});
-    goal.facing_phases.stage = 0.5;
-    goal.facing_phases.joint_phase = joint_phase;
-    goal.facing_phases.min_distance = 0.089;
-    goal.facing_phases.max_distance = 0.091;
-    goal.facing_phases.left_angle = goal.facing_phases.right_angle = 0.1;
-    goal.facing_phases.roll_half = 0.1;
+    facing::Path path;
+    facing::Timing timing;
+    std::string reason;
+    ASSERT_TRUE(facing::geometricPath(from, to, 0.5, 0.02, from.distance - 0.001, {},
+      path, timing, reason)) << reason;
+    goal.facing_path = facing::toMessage(left_goal, right_goal, path.knots());
+    goal.facing_timing = timing.phases();
   }
 
   NominalPlan optimize()
@@ -676,13 +709,16 @@ protected:
   double distance(const Eigen::VectorXd & knot) const
   {
     WholeBodyState s = state;
-    s.joint_positions = knot.tail(2);
+    s.joint_positions = knot.tail(3);
     const auto left = backend->compute_frame_state(s, "left").pose;
     const auto right = backend->compute_frame_state(s, "right").pose;
     return (right.translation() - left.translation()).norm();
   }
 
-  std::shared_ptr<EndEffectorsFacingTask> facing_task;
+  std::shared_ptr<FacingPointingTask> facing_task = std::make_shared<FacingPointingTask>();
+  std::shared_ptr<FacingRollTask> roll = std::make_shared<FacingRollTask>();
+  std::shared_ptr<FacingDistanceTask> distance_task = std::make_shared<FacingDistanceTask>();
+  std::shared_ptr<FacingDistanceTask> guard = std::make_shared<FacingDistanceTask>();
   facing::PureAxis left_goal, right_goal;
   facing::Reference from, to;
   Preparation::Goal goal;
@@ -697,23 +733,26 @@ TEST_F(FacingNominalTest, FacingNominalFollowsTheFacingPathWithTheBaseHeld)
   const auto plan = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
     [] {return false;}, {}, nullptr, true);
   EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  EXPECT_NE(plan.method.find("facing_projection"), std::string::npos);
+  EXPECT_NE(plan.method.find("stpik_rollout"), std::string::npos);
   EXPECT_EQ(plan.facing_path, goal.facing_path);
   ASSERT_GE(plan.knots.size(), 3u);
   EXPECT_DOUBLE_EQ(plan.progress.front(), 0.0);
   EXPECT_DOUBLE_EQ(plan.progress.back(), 1.0);
+  facing::Path path;
+  std::string reason;
+  ASSERT_TRUE(facing::fromMessage(plan.facing_path, left_goal, right_goal, path, reason)) << reason;
   for (size_t k = 0; k < plan.knots.size(); ++k) {
     EXPECT_LT(plan.knots[k].head<6>().norm(), 1e-12) << "base moved at knot " << k;
     WholeBodyState s = state;
-    s.joint_positions = plan.knots[k].tail(2);
+    s.joint_positions = plan.knots[k].tail(3);
     const auto left = backend->compute_frame_state(s, "left").pose;
     const auto right = backend->compute_frame_state(s, "right").pose;
     const auto rows = facing::evaluate(left, right, {}, {}, left_goal, right_goal,
-      facing::interpolate(from, to, plan.progress[k]), 0.02);
-    EXPECT_LT(std::abs(rows.error(5)), 0.0026) << "knot " << k;
+      path.sample(plan.progress[k]), 0.02);
+    EXPECT_LT(std::abs(rows.error(5)), 0.0101) << "knot " << k;
   }
   EXPECT_NEAR(plan.knots.front()(6), 0.0, 1e-12);
-  EXPECT_NEAR(plan.knots.back()(6), 0.03, 0.003);
+  EXPECT_NEAR(plan.knots.back()(6), 0.03, goal.path_tolerance[5]);
   const auto check = StpikCheck::run(snapshot(), nominal_tracking_goal(goal, plan), simulation);
   EXPECT_EQ(check.outcome, check.SUCCESS) << check.code << ": " << check.message;
   EXPECT_NEAR(check.base_pose.position.x, 0.0, 1e-9);
@@ -728,111 +767,71 @@ TEST_F(FacingNominalTest, FacingNominalFollowsTheFacingPathWithTheBaseHeld)
   const auto inactive = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
     [] {return false;}, {});
   EXPECT_EQ(inactive.validation.outcome, inactive.validation.SUCCESS) << inactive.validation.message;
-  EXPECT_NEAR(inactive.knots.back()(6), 0.03, 0.003);
+  EXPECT_NEAR(inactive.knots.back()(6), 0.03, goal.path_tolerance[5]);
   EXPECT_FALSE(facing_task->enabled());
   EXPECT_FALSE(robot_nominal->enabled());
   EXPECT_EQ(robot_nominal->priority(), 1u);
   EXPECT_EQ(tasks, original);
 }
 
-TEST_F(FacingNominalTest, JointPhaseAndPrimaryPathUseTheControlledPoints)
+TEST_F(FacingNominalTest, PrimaryPathUsesTheReferenceTaskControlledPoints)
 {
-  using Side = EndEffectorsFacingTask::Side;
-  Eigen::Isometry3d left = Eigen::Isometry3d::Identity(), right = Eigen::Isometry3d::Identity();
-  left.translation().x() = 0.01;
-  right.translation().x() = 0.03;
+  using Side = FacingTaskCommon::Side;
+  Eigen::Isometry3d shift = Eigen::Isometry3d::Identity();
+  shift.translation().x() = 0.02;
   std::string reason;
-  ASSERT_TRUE(facing_task->offset(Side::Left).set(left));
-  ASSERT_TRUE(facing_task->offset(Side::Right).set(right));
-  ASSERT_TRUE(facing_task->offset(Side::Left).set_use(true, reason));
-  ASSERT_TRUE(facing_task->offset(Side::Right).set_use(true, reason));
+  for (const auto & task : goal.facing_tasks) {
+    if (task == "Facing_max_distance") {continue;}
+    const auto follower = std::dynamic_pointer_cast<FacingTaskCommon>(
+      *std::find_if(tasks.begin(), tasks.end(), [&](const auto & candidate) {return candidate->id() == task;}));
+    ASSERT_TRUE(follower->offset(Side::Right).set(shift));
+    ASSERT_TRUE(follower->offset(Side::Right).set_use(true, reason));
+  }
+  from.distance += 0.02;
+  to.distance += 0.02;
+  set_path();
+  const auto plan = optimize();
+  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
+  EXPECT_NEAR(distance(plan.knots.back()) + 0.02, to.distance, 0.004);
+}
 
-  const double shift = right.translation().x() - left.translation().x();
-  from.distance += shift;
-  to.distance += shift;
-  set_phases(true);
-  goal.facing_phases.min_distance += shift;
-  goal.facing_phases.max_distance += shift;
-  set_warm({0.0, 0.5, 1.0}, {0.0, 0.0, 0.03});
-  facing_task->set_enabled(false);  // Planning precedes activation.
+TEST_F(FacingNominalTest, KeepsRollAndDistanceGuardInactiveWhenThePathAllowsIt)
+{
+  // The target exceeds the guard activation distance, but the path band admits
+  // postures within the release margin. Roll remains a set-based follower.
+  to.distance = 0.095;
+  to.roll += 0.45;
+  goal.goal_tolerance[5] = 0.006;
+  set_path();
   const auto plan = optimize();
   ASSERT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  ASSERT_FALSE(plan.knots.empty());
-  for (size_t k = 0; k < plan.knots.size() && plan.progress[k] < goal.facing_phases.stage; ++k) {
-    ASSERT_LT(k, plan.facing_path.points.size());
-    EXPECT_NEAR(plan.facing_path.points[k].distance, distance(plan.knots[k]) + shift, 1e-9);
+  EXPECT_LT(plan.preventive_cost, 1e-4);
+  EXPECT_GT(std::abs(plan.knots.back()(8)), 0.05);
+  facing::Path path;
+  std::string reason;
+  ASSERT_TRUE(facing::fromMessage(plan.facing_path, left_goal, right_goal, path, reason));
+  for (size_t k = 0; k < plan.knots.size(); ++k) {
+    auto sample = state;
+    sample.joint_positions = plan.knots[k].tail(3);
+    const auto left = backend->compute_frame_state(sample, "left").pose;
+    const auto right = backend->compute_frame_state(sample, "right").pose;
+    const auto rows = facing::evaluate(left, right, {}, {}, left_goal, right_goal,
+      path.sample(plan.progress[k]), 0.02);
+    ASSERT_TRUE(rows.valid && rows.roll_valid);
+    EXPECT_LT(rows.distance, 0.094);
+    EXPECT_LT(std::abs(rows.error(4)), 0.4);
   }
-  EXPECT_NEAR(distance(plan.knots.back()) + shift, to.distance, 0.003);
 }
 
-TEST_F(FacingNominalTest, FacingNominalUsesTheLocalSeedByProgress)
+TEST_F(FacingNominalTest, LayeredFallbackKeepsTheBaseFixed)
 {
-  set_warm({0.0, 0.15, 1.0}, {0.001, 0.0045, 0.03});
+  options.rollout_seed = false;
+  options.global_layers = 4;
+  options.global_samples = 8;
   const auto plan = optimize();
-  EXPECT_NE(plan.method.find("local_plan"), std::string::npos);
+  EXPECT_NE(plan.method.find("layered_dp"), std::string::npos);
   EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  ASSERT_FALSE(plan.knots.empty());
-  EXPECT_TRUE(plan.knots.front().isZero(1e-12));
-  EXPECT_NEAR(plan.knots.back()(6), 0.03, 0.003);
-  EXPECT_EQ(plan.facing_path, goal.facing_path);
-}
-
-TEST_F(FacingNominalTest, RejectsInvalidLocalSeed)
-{
-  set_warm({0.0, 0.0, 1.0}, {0.0, 0.0, 0.03});
-  EXPECT_THROW(optimize(), std::runtime_error);
-  goal.warm_nominal_progress[1] = 0.5;
-  goal.warm_nominal_joints.joint_names[0] = "l";
-  EXPECT_THROW(optimize(), std::runtime_error);
-}
-
-TEST_F(FacingNominalTest, JointPhaseRepairsTheLocalSeedAndReturnsItsMeasuredReference)
-{
-  set_phases(true);
-  auto detour = from;
-  detour.distance += 0.015;
-  goal.facing_path = facing::toMessage(left_goal, right_goal,
-    {{0.0, from}, {0.25, detour}, {0.5, from}, {1.0, to}});
-  set_warm({0.0, 0.25, 0.5, 1.0}, {0.0, -0.015, 0.0, 0.03});
-
-  const auto plan = optimize();
-  EXPECT_NE(plan.method.find("local_plan"), std::string::npos);
-  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  const auto & points = plan.facing_path.points;
-  size_t k = 0;
-  for (; k < plan.knots.size() && plan.progress[k] < goal.facing_phases.stage; ++k) {
-    const double d = distance(plan.knots[k]);
-    EXPECT_GE(d, goal.facing_phases.min_distance - 1e-6) << "knot " << k;
-    EXPECT_LE(d, goal.facing_phases.max_distance + 1e-6) << "knot " << k;
-    ASSERT_LT(k, points.size());
-    EXPECT_DOUBLE_EQ(points[k].progress, plan.progress[k]);
-    EXPECT_NEAR(points[k].distance, d, 1e-9);
-  }
-  ASSERT_GT(k, 1u);
-  ASSERT_EQ(points.size(), k + 2);
-  EXPECT_EQ(points[k], goal.facing_path.points[2]);
-  EXPECT_EQ(points[k + 1], goal.facing_path.points[3]);
-  EXPECT_EQ(nominal_tracking_goal(goal, plan).facing_path, plan.facing_path);
-}
-
-TEST_F(FacingNominalTest, PhaseCostPullsTheLocalSeedInsideTheDistanceLimits)
-{
-  set_phases(false);
-  set_warm({0.0, 0.25, 0.5, 1.0}, {0.0, -0.002, 0.0, 0.03});
-  options.smooth_weight = 0.0;
-  options.phase_weight = 0.0;
-  const auto unweighted = optimize();
-  options.phase_weight = 1e4;
-  const auto weighted = optimize();
-
-  EXPECT_EQ(weighted.validation.outcome, weighted.validation.SUCCESS) << weighted.validation.message;
-  ASSERT_EQ(weighted.knots.size(), unweighted.knots.size());
-  double peak = 0.0;
-  for (size_t k = 0; k < weighted.knots.size() && weighted.progress[k] < goal.facing_phases.stage; ++k) {
-    peak = std::max(peak, distance(unweighted.knots[k]));
-    EXPECT_LE(distance(weighted.knots[k]), goal.facing_phases.max_distance + 1e-6) << "knot " << k;
-  }
-  EXPECT_GT(peak, goal.facing_phases.max_distance + 0.0002);
+  for (const auto & knot : plan.knots) {EXPECT_TRUE(knot.head<6>().isZero(1e-12));}
 }
 
 TEST_F(NominalPlannerTest, CheckRejectsNominalWithoutRobotNominalTask)

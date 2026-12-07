@@ -30,7 +30,7 @@ PostureAction::PostureAction(
   for (const auto & pair:std::vector<std::pair<std::string, double>>{
       {"budget", 30}, {"knot_dt", 0.25}, {"max_knots", 60}, {"iterations", 8},
       {"trust_position", 0.08}, {"trust_angle", 0.15}, {"trust_joint", 0.3},
-      {"smooth_weight", 1}, {"soft_task_weight", 50}, {"phase_weight", 1e4},
+      {"smooth_weight", 1}, {"soft_task_weight", 50},
       {"equality_tolerance", 0.02}, {"velocity_fraction", 0.8},
       {"global_layers", 16}, {"global_samples", 32}, {"global_seed", 7}})
   {
@@ -157,7 +157,6 @@ NominalOptions PostureAction::nominal_settings() const
   options.trust_position = value("trust_position"); options.trust_angle = value("trust_angle");
   options.trust_joint = value("trust_joint"); options.smooth_weight = value("smooth_weight");
   options.soft_task_weight = value("soft_task_weight");
-  options.phase_weight = value("phase_weight");
   options.equality_tolerance = value("equality_tolerance");
   options.velocity_fraction = value("velocity_fraction");
   options.global_layers = value("global_layers"); options.global_samples = value("global_samples");
@@ -187,9 +186,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
       throw std::runtime_error("Facing posture preparation is PLAN only");
     }
     if (!g.facing_path.points.empty() && g.full_trajectory) {
-      // End-effectors facing: the whole trajectory starts at the measured posture, so there
-      // is no repositioning to apply; only PLAN is defined.
-      plan_.reset();
+      // Facing is planned from the current snapshot or a previously checked proposal.
       nominal_.reset();
       StpikSnapshot snapshot;
       {
@@ -198,6 +195,21 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
           throw std::runtime_error("Controller unavailable or reserved");
         }
         snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks(), {}, request_time);
+      }
+      if (g.preparation_id) {
+        if (!plan_ || plan_->summary.preparation_id != g.preparation_id ||
+          plan_->request.facing_path.points.empty() || plan_->request.task_id != g.task_id ||
+          plan_->request.facing_tasks != g.facing_tasks ||
+          plan_->request.facing_guard_tasks != g.facing_guard_tasks ||
+          plan_->snapshot.source_backend != snapshot.source_backend ||
+          plan_->snapshot.model->all_joint_names() != snapshot.model->all_joint_names())
+        {
+          throw std::runtime_error("Unknown or expired facing posture proposal");
+        }
+        snapshot.initial_state.joint_positions = plan_->target.joint_positions;
+        snapshot.initial_state.joint_velocities.setZero();
+      } else {
+        plan_.reset();
       }
       auto nominal = optimize_nominal_trajectory(
         snapshot, g, StpikCheckIO::read_options(node_.get()), settings(), nominal_settings(), canceled,
@@ -249,9 +261,10 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
       p.summary.preparation_id =
         static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
       r->proposal = p.summary;
-      if (g.facing_path.points.empty()) {plan_ = std::move(p);}
+      plan_ = std::move(p);
     } else {
-      if (!plan_ || !g.preparation_id || plan_->summary.preparation_id != g.preparation_id ||
+      if (!plan_ || !plan_->request.facing_path.points.empty() || !g.preparation_id ||
+        plan_->summary.preparation_id != g.preparation_id ||
         g.trajectory != plan_->request.trajectory || g.task_id != plan_->request.task_id ||
         g.tip_frame != plan_->request.tip_frame)
       {
