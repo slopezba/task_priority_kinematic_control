@@ -74,7 +74,7 @@ public:
     capture_ = std::move(capture); validate_ = std::move(validate);
     options_ = [node]() {return read_options(node);};
     busy_.store(false);
-    visualization_stop_.store(false);
+    visualization_epoch_.fetch_add(1);
     visualization_publisher_ = rclcpp::create_publisher<Visualization>(
       node, "task_priority/check_cartesian_trajectory/local_prediction_visualization", rclcpp::QoS(4));
     server_ = rclcpp_action::create_server<StpikAction>(node, "task_priority/check_cartesian_trajectory",
@@ -84,7 +84,9 @@ public:
           rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE : rclcpp_action::GoalResponse::REJECT;
       },
       [this](const std::shared_ptr<Handle>) {
-        cancel_.store(true); return rclcpp_action::CancelResponse::ACCEPT;
+        cancel_.store(true);
+        visualization_epoch_.fetch_add(1);
+        return rclcpp_action::CancelResponse::ACCEPT;
       },
       [this](const std::shared_ptr<Handle> handle) {accept(handle);});
     timer_ = node->create_wall_timer(std::chrono::milliseconds(20), [this]() {poll();});
@@ -95,6 +97,7 @@ public:
   void cancel_pending()
   {
     cancel_.store(true);
+    visualization_epoch_.fetch_add(1);
     std::scoped_lock lock(mutex_);
     pending_visualization_ = {}; validated_snapshot_.reset(); validated_id_ = 0;
   }
@@ -183,7 +186,7 @@ private:
   std::future<void> visualization_worker_;
   std::function<void()> pending_visualization_;
   rclcpp::Publisher<Visualization>::SharedPtr visualization_publisher_;
-  std::atomic_bool visualization_stop_{false};
+  std::atomic<uint64_t> visualization_epoch_{0};
   std::optional<StpikSnapshot> snapshot_, validated_snapshot_;
   StpikAction::Goal request_, validated_request_;
   StpikOptions settings_, validated_settings_;

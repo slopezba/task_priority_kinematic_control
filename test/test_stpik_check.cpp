@@ -10,6 +10,7 @@
 #include "sura_manipulation_actions/facing_messages.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
 #include <gtest/gtest.h>
+#include <rclcpp/executors/single_threaded_executor.hpp>
 #include "task_priority_kinematic_control/core/local_prediction.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
@@ -371,7 +372,8 @@ protected:
 TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothTools)
 {
   const auto request = predictive_goal(1.0);
-  const auto result = predict_local_segment(snapshot(), request, options);
+  PredictionVisualization visualize;
+  const auto result = predict_local_segment(snapshot(), request, options, {}, &visualize);
   ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
   EXPECT_EQ(result.selected_strategy, "nominal");
   EXPECT_EQ(result.candidates, 1u);
@@ -382,9 +384,11 @@ TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothTools)
   ASSERT_FALSE(result.trace.empty());
   const auto & first = result.trace.front();
   EXPECT_NEAR(first.right_tool_pose.position.x - first.tip_pose.position.x, 0.13, 1e-12);
-  ASSERT_EQ(result.explored_paths.size(), 1u);
-  EXPECT_EQ(result.explored_paths.front().poses.size(), result.explored_paths.front().right_poses.size());
-  EXPECT_EQ(result.explored_paths.front().right_poses.front(), first.right_tool_pose);
+  EXPECT_TRUE(result.explored_paths.empty());
+  EXPECT_FALSE(visualize);
+  ASSERT_EQ(result.trace.size(), 5u);
+  EXPECT_DOUBLE_EQ(result.trace[1].elapsed, request.prediction.dt);
+  EXPECT_LT(result.compute_seconds, 1.0);
 }
 
 TEST_F(FacingPredictionTest, ExtendsExploredAndAcceptedToolPathsUntilRejoin)
@@ -516,6 +520,8 @@ TEST_F(FacingPredictionTest, SlowsTheFacingProgressWhenAFullSpeedContinuationExc
 {
   state.joint_positions(0) = 0.001;
   auto request = predictive_goal(0.012);
+  // Resolve the narrow velocity margin of the moving recovery candidate.
+  request.prediction.dt = 0.0125;
   request.prediction.weights = {1, 1, 20, 0, 0, 0, 0, 0};
   request.prediction.strategies = {"nominal"};
   const auto captured = snapshot();
@@ -528,6 +534,85 @@ TEST_F(FacingPredictionTest, SlowsTheFacingProgressWhenAFullSpeedContinuationExc
   EXPECT_EQ(result.selected_strategy, "physical_progress");
   EXPECT_NEAR(result.segment.progress.back(), 0.05, 1e-12);
   EXPECT_NEAR(result.base_pose.position.x, 0.0, 1e-12);
+}
+
+TEST_F(FacingPredictionTest, ReplaysTheSelectedRecoveryPrefixAtTheControllerStep)
+{
+  state.joint_positions(0) = 0.001;
+  const auto captured = snapshot();
+  const auto nominal = predict_local_segment(captured, predictive_goal(1.0), options);
+  ASSERT_EQ(nominal.outcome, nominal.SUCCESS) << nominal.message;
+
+  auto request = predictive_goal(0.012);
+  request.prediction.global_continuation = nominal.segment;
+  request.prediction.strategies = {"nominal", "physical_progress"};
+  request.prediction.weights = {1, 1, 20, 0, 0, 0, 0, 0};
+  request.prediction.in_recovery = true;
+  options.dt = 0.01;
+  PredictionVisualization visualize;
+  const auto result = predict_local_segment(captured, request, options, {}, &visualize);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
+  EXPECT_EQ(result.selected_strategy, "physical_progress");
+  ASSERT_GT(result.trace.size(), 2u);
+  EXPECT_DOUBLE_EQ(result.trace[1].elapsed, options.dt);
+  EXPECT_NEAR(result.trace.back().elapsed, request.prediction.horizon, 1e-12);
+}
+
+TEST_F(FacingPredictionTest, StopsInsideTheNominalRolloutWhenCanceled)
+{
+  const auto captured = snapshot();
+  auto request = predictive_goal(1.0);
+  const auto nominal = predict_local_segment(captured, request, options);
+  ASSERT_EQ(nominal.outcome, nominal.SUCCESS) << nominal.message;
+
+  request.prediction.global_continuation = nominal.segment;
+  request.prediction.dt = 0.001;
+  unsigned polls = 0;
+  PredictionVisualization visualize;
+  const auto result = predict_local_segment(
+    captured, request, options, [&] {return ++polls >= 20;}, &visualize);
+  EXPECT_EQ(result.outcome, result.CANCELED);
+  EXPECT_LT(result.time_from_start, request.prediction.horizon);
+  EXPECT_FALSE(visualize);
+}
+
+TEST_F(FacingPredictionTest, CancelingACheckGoalFreesTheControllerForTheNextPrediction)
+{
+  using namespace std::chrono_literals;
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto node = std::make_shared<rclcpp::Node>("prediction_cancel_test", rclcpp::NodeOptions().context(context));
+  rclcpp::ExecutorOptions executor_options;
+  executor_options.context = context;
+  rclcpp::executors::SingleThreadedExecutor executor(executor_options);
+  executor.add_node(node);
+  StpikCheckIO io;
+  io.configure(node.get(), [this](const auto &, const auto &) {return snapshot();},
+    [](const auto &, const auto &, const auto &, auto &) {return true;});
+  auto client = rclcpp_action::create_client<StpikAction>(node, "task_priority/check_cartesian_trajectory");
+  ASSERT_TRUE(client->wait_for_action_server(2s));
+
+  auto request = predictive_goal(1.0);
+  auto long_prediction = request;
+  long_prediction.prediction.dt = 0.000025;
+  auto sent = client->async_send_goal(long_prediction);
+  ASSERT_EQ(executor.spin_until_future_complete(sent, 2s), rclcpp::FutureReturnCode::SUCCESS);
+  auto handle = sent.get();
+  ASSERT_TRUE(handle);
+  auto canceled = client->async_cancel_goal(handle);
+  ASSERT_EQ(executor.spin_until_future_complete(canceled, 2s), rclcpp::FutureReturnCode::SUCCESS);
+  ASSERT_FALSE(canceled.get()->goals_canceling.empty());
+  auto result = client->async_get_result(handle);
+  ASSERT_EQ(executor.spin_until_future_complete(result, 2s), rclcpp::FutureReturnCode::SUCCESS);
+  EXPECT_EQ(result.get().code, rclcpp_action::ResultCode::CANCELED);
+
+  sent = client->async_send_goal(request);
+  ASSERT_EQ(executor.spin_until_future_complete(sent, 2s), rclcpp::FutureReturnCode::SUCCESS);
+  handle = sent.get();
+  ASSERT_TRUE(handle);
+  result = client->async_get_result(handle);
+  ASSERT_EQ(executor.spin_until_future_complete(result, 2s), rclcpp::FutureReturnCode::SUCCESS);
+  EXPECT_EQ(result.get().code, rclcpp_action::ResultCode::SUCCEEDED);
 }
 
 TEST_F(SplitFacingStpikTest, ScoresDistanceAndAlignedRollBands)
@@ -1116,9 +1201,7 @@ TEST_F(StpikTest, LocalFrozenNominalIsRetained)
   ASSERT_EQ(local.outcome,local.SUCCESS) << local.message;
   ASSERT_EQ(nominal.outcome,nominal.SUCCESS) << nominal.message;
   EXPECT_EQ(local.candidates,1u);
-  ASSERT_EQ(local.explored_paths.size(), 1u);
-  EXPECT_TRUE(local.explored_paths.front().rejoined);
-  EXPECT_EQ(local.explored_paths.front().poses.size(), 1u);
+  EXPECT_TRUE(local.explored_paths.empty());
   EXPECT_EQ(local.segment,nominal.segment);
   for (const auto & point : local.trace) {EXPECT_DOUBLE_EQ(point.progress,0.4);}
 }
@@ -1188,10 +1271,11 @@ TEST_F(StpikTest, LocalMovingPathChecksBothArms)
   EXPECT_EQ(local.segment.joints.joint_names,model->all_joint_names());
 }
 
-TEST_F(StpikTest, LocalVisualizationExtendsPastAcceptedSegment)
+TEST_F(StpikTest, RecoveryVisualizationExtendsPastAcceptedSegment)
 {
   auto request = local_goal(false);
   request.prediction.explore = false;
+  request.prediction.in_recovery = true;
   state.base_position.z() = 0.015;
   options.snapshot_position_tolerance = 0.05;
   options.rejoin_position_tolerance = 0.004;

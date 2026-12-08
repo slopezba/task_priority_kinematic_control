@@ -112,6 +112,8 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
       complete(std::move(result)); return;
     }
     validated_snapshot_.reset(); validated_id_ = 0;
+    visualization_epoch_.fetch_add(1);
+    pending_visualization_ = {};
     auto snapshot = capture_(request_, request_time);
     // Metadata is immutable; the worker receives owning copies of all mutable tasks/backend.
     snapshot_ = snapshot;
@@ -123,7 +125,8 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
         Work work;
         if (!goal.prediction.global_progress.empty()) {
           work.decision = predict_local_segment(snapshot, goal, settings,
-            [this]() {return cancel_.load();}, goal.prediction.visualization_id ? &work.visualize : nullptr);
+            [this]() {return cancel_.load();}, &work.visualize);
+          if (!goal.prediction.visualization_id) {work.visualize = {};}
           return work;
         }
         work.decision = StpikCheck::run(std::move(snapshot), goal, settings,
@@ -180,6 +183,7 @@ void StpikCheckIO::poll()
   }
   if (!handle_ || !worker_.valid()) {return;}
   if (worker_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+    if (cancel_.load()) {return;}
     auto feedback = std::make_shared<StpikAction::Feedback>();
     feedback->time_from_start = progress_time_.load();
     const double total = progress_total_.load();
@@ -208,9 +212,11 @@ void StpikCheckIO::poll()
         result.validation_id = validated_id_;
         if (work.visualize) {
           pending_visualization_ = [this, publisher = visualization_publisher_,
-              id = request_.prediction.visualization_id, visualize = std::move(work.visualize)] {
-              auto paths = visualize([this] {return visualization_stop_.load();});
-              if (visualization_stop_.load()) {return;}
+              id = request_.prediction.visualization_id, epoch = visualization_epoch_.load(),
+              visualize = std::move(work.visualize)] {
+              const auto canceled = [this, epoch] {return visualization_epoch_.load() != epoch;};
+              auto paths = visualize(canceled);
+              if (canceled()) {return;}
               Visualization message;
               message.id = id;
               message.explored_paths = std::move(paths.explored_paths);
@@ -231,7 +237,7 @@ void StpikCheckIO::poll()
 void StpikCheckIO::stop()
 {
   cancel_.store(true);
-  visualization_stop_.store(true);
+  visualization_epoch_.fetch_add(1);
   timer_.reset(); server_.reset(); facing_service_.reset();
   std::scoped_lock lock(mutex_);
   if (worker_.valid()) {

@@ -71,8 +71,9 @@ public:
     StpikSnapshot snapshot, StpikAction::Goal request, const StpikOptions & options,
     const StpikCheck::Canceled & canceled)
   : start_(std::move(snapshot)), goal_(std::move(request)), p_(goal_.prediction),
-    options_(options), canceled_(canceled)
+    options_(options), validation_options_(options), canceled_(canceled)
   {
+    options_.dt = p_.dt;
     const auto & start = start_;
     const auto & goal = goal_;
     std::string reason;
@@ -82,7 +83,8 @@ public:
     const bool facing = !goal.facing_path.points.empty();
     sm::CartesianPosePath path;
     sm::ProgressNominal global;
-    if (!options.valid(reason) || (!facing && !path.initTimed(goal.trajectory, reason)) ||
+    if (!options_.valid(reason) || !validation_options_.valid(reason) ||
+      (!facing && !path.initTimed(goal.trajectory, reason)) ||
       !global.init(goal.nominal_joints, goal.nominal_base, p_.global_progress, reason, facing))
     {throw std::invalid_argument(reason);}
     names_ = start.model->all_joint_names();
@@ -134,7 +136,7 @@ public:
     if (!(0 <= p_.start_progress && p_.start_progress <= p_.maximum_progress &&
       p_.maximum_progress <= 1) ||
       !std::isfinite(p_.incumbent_elapsed) || p_.incumbent_elapsed < 0 ||
-      p_.horizon / options.dt > 10000)
+      p_.horizon / options_.dt > 10000 || p_.horizon / validation_options_.dt > 10000)
     {throw std::invalid_argument("Invalid prediction horizon or progress");}
     if (!p_.streamed_prefix.progress.empty()) {
       sm::WholeBodyNominal prefix;
@@ -263,9 +265,10 @@ public:
     }
     const bool nominal_enabled =
       std::find(p_.strategies.begin(), p_.strategies.end(), "nominal") != p_.strategies.end();
-    Trial incumbent = simulate(continuation, nominal_candidate, "nominal", false,
-      !nominal_enabled && !supervising);
+    Trial incumbent = simulate(continuation, nominal_candidate, "nominal",
+      !nominal_enabled && !supervising ? RolloutMode::Inspect : RolloutMode::Replay);
     const bool nominal_feasible = std::isfinite(incumbent.cost);
+    const bool nominal_unavailable = incumbent.report.outcome == StpikAction::Result::UNAVAILABLE;
     const double continuation_cost = incumbent.cost;
     const bool nominal_checked = nominal_feasible || incumbent.report.outcome == StpikAction::Result::FAIL;
     const bool recovering = (incumbent.report.configuration_error > p_.recovery_threshold &&
@@ -278,20 +281,22 @@ public:
     const uint32_t rejoin_streak = hysteresis && nominal_feasible && (!supervising || !recovering) ?
       std::min(p_.rejoin_streak, p_.rejoin_periods - 1) + 1 : 0;
     const bool rejoining = hysteresis && rejoin_streak >= p_.rejoin_periods;
+    visualize_ = recovery_required || p_.in_recovery || hysteresis;
     Trial best;
     if (!hysteresis || rejoining || !nominal_feasible) {best = std::move(incumbent);}
-    if (p_.explore && !rejoining && (hysteresis || recovery_required))
+    if (p_.explore && !rejoining && visualize_ && !expired() &&
+      (!nominal_unavailable || p_.in_recovery || hysteresis))
     {
       if (!p_.adaptive && p_.strategies == default_strategies) {
         // Keep the original order and each guide's own initial basis for the default search.
         PhysicalProgressStrategy(advance_).generate(
           [&](const ExplorationCandidate & candidate) {
             const Segment guide = reference(candidate.progress);
-            auto shot = simulate(guide, candidate, "physical_progress", true);
+            auto shot = simulate(guide, candidate, "physical_progress", RolloutMode::Shoot);
             consider(shot, candidate, best);
             AxisStrategy(candidate.progress, shot.initial_basis, p_.amplitude).generate(
               [&](const ExplorationCandidate & probe) {
-                consider(simulate(guide, probe, "axis", true), probe, best);
+                consider(simulate(guide, probe, "axis", RolloutMode::Shoot), probe, best);
               }, budget_expired);
           }, budget_expired);
       } else {
@@ -301,12 +306,24 @@ public:
     if (hysteresis && !rejoining && nominal_feasible && !std::isfinite(best.cost)) {
       best = std::move(incumbent);
     }
+    if (supervising && std::isfinite(best.cost) && best.strategy != "nominal" && !isCanceled()) {
+      // Replay the selected, blended prefix with the controller's validation step.
+      // Exploration has its own budget. This replay is bounded by the check timeout.
+      auto validated = simulate(best.segment, {}, best.strategy, RolloutMode::Validate);
+      best.report = std::move(validated.report);
+      best.rejoined = validated.rejoined;
+      if (!std::isfinite(validated.cost)) {
+        best.cost = validated.cost;
+        best.report.message = "Recovery prefix failed fine-step validation: " + best.report.message;
+        best.report.code = "LOCAL_REVALIDATION_FAILED";
+      }
+    }
     auto out = std::move(best.report);
     out.continuation_cost = continuation_cost;
     out.segment_cost = best.cost;
     out.candidates = trials_;
     out.compute_seconds = elapsed();
-    if (canceled_ && canceled_()) {
+    if (isCanceled()) {
       out.outcome = out.CANCELED; out.code = "CANCELED";
     } else if (std::isfinite(best.cost)) {
       out.outcome = out.SUCCESS; out.code = "SUCCESS"; out.segment = std::move(best.segment);
@@ -317,10 +334,11 @@ public:
         auto & successes = successes_[strategy - p_.strategies.begin()];
         if (successes < std::numeric_limits<uint32_t>::max()) {++successes;}
       }
-    } else {
-      out.outcome = expired() ? out.UNAVAILABLE : out.FAIL;
+    } else if (out.code != "LOCAL_REVALIDATION_FAILED") {
+      const bool timed_out = expired() || out.code == "CHECK_TIMEOUT";
+      out.outcome = timed_out ? out.UNAVAILABLE : out.FAIL;
       out.message = out.code + ": " + out.message;
-      out.code = expired() ? "PREDICTION_TIMEOUT" : "NO_LOCAL_CONTINUATION";
+      out.code = timed_out ? "PREDICTION_TIMEOUT" : "NO_LOCAL_CONTINUATION";
     }
     out.rho = rho_;
     out.rho_progress = rho_progress_;
@@ -337,12 +355,15 @@ public:
     out.segment_rejoined = out.outcome == out.SUCCESS && best.rejoined;
     out.rejoin_position_tolerance = options_.rejoin_position_tolerance;
     out.rejoin_orientation_tolerance = options_.rejoin_orientation_tolerance;
-    if (facing_reference_ && out.outcome == out.SUCCESS) {selected_path_ = best.path_index;}
+    if (visualize_ && facing_reference_ && out.outcome == out.SUCCESS) {selected_path_ = best.path_index;}
     return out;
   }
 
+  bool hasVisualization() const {return visualize_ && !isCanceled();}
+
   void visualize(StpikAction::Result & out, const StpikCheck::Canceled & canceled)
   {
+    if (canceled && canceled()) {return;}
     // Draw continuations with a separate budget, after the execution decision.
     const double visualization_budget = p_.visualization_budget > 0.0 ?
       p_.visualization_budget : p_.budget;
@@ -360,6 +381,7 @@ public:
     if (selected) {
       const auto prefix_size = selected->path.poses.size();
       extend(*selected, recovery_deadline);
+      if (canceled && canceled()) {return;}
       // The executed prefix and the visualization-only recovery share their endpoint.
       out.left_path.poses.clear();
       out.right_path.poses.clear();
@@ -380,6 +402,7 @@ public:
     size_t pending = std::count_if(explored_.begin(), explored_.end(),
       [selected](const auto & candidate) {return &candidate != selected && candidate.endpoint;});
     for (auto & candidate : explored_) {
+      if (canceled && canceled()) {return;}
       if (&candidate != selected && candidate.endpoint) {
         const auto now = Clock::now();
         const auto deadline = facing_reference_ ? recovery_deadline :
@@ -392,10 +415,11 @@ public:
 
 private:
   double elapsed() const {return std::chrono::duration<double>(Clock::now() - started_).count();}
-  bool expired() const {return (canceled_ && canceled_()) || elapsed() >= p_.budget;}
+  bool isCanceled() const {return canceled_ && canceled_();}
+  bool expired() const {return isCanceled() || elapsed() >= p_.budget;}
   bool strategyExpired() const
   {
-    return (canceled_ && canceled_()) || elapsed() >= std::min(p_.budget, strategy_deadline_);
+    return isCanceled() || elapsed() >= std::min(p_.budget, strategy_deadline_);
   }
 
   void explore(const Segment & continuation, Trial & best)
@@ -431,11 +455,11 @@ private:
       const auto & name = p_.strategies[index];
       const ExplorationStrategy::Visit visit = [&](const ExplorationCandidate & candidate) {
           if (candidate.progress.follow_incumbent) {
-            consider(simulate(continuation, candidate, name, true), candidate, best);
+            consider(simulate(continuation, candidate, name, RolloutMode::Shoot), candidate, best);
             return;
           }
           const Segment guide = reference(candidate.progress);
-          consider(simulate(guide, candidate, name, true), candidate, best);
+          consider(simulate(guide, candidate, name, RolloutMode::Shoot), candidate, best);
         };
       if (name == "physical_progress") {
         PhysicalProgressStrategy(advance_).generate(visit, time_up);
@@ -518,6 +542,7 @@ private:
     initial_basis_ = prefix.basis;
     initial_rank_ = prefix.rank;
     const auto collect = [&](double s) {
+        if (isCanceled()) {throw std::runtime_error("Local prediction canceled");}
         rho_progress_.push_back(std::clamp(s, 0.0, 1.0));
         rho_.push_back(postureRho(rho_progress_.back(), state, initial_basis_));
       };
@@ -579,6 +604,7 @@ private:
       throw std::runtime_error(error);
     }
     for (int i = 0; i <= count; ++i) {
+      if (isCanceled()) {throw std::runtime_error("Local prediction canceled");}
       const double u = static_cast<double>(i) / count, t = p_.horizon * u;
       double s = profile.at(p_.start_progress, advance_, u, low);
       sm::WholeBodyNominalSample sample;
@@ -899,13 +925,23 @@ private:
     candidate.path.rejoined = result.outcome == result.SUCCESS;
   }
 
+  enum class RolloutMode {Replay, Shoot, Inspect, Validate};
+
   Trial simulate(
     const Segment & ref, const ExplorationCandidate & candidate, const std::string & strategy,
-    bool shooting, bool inspect_only = false)
+    RolloutMode mode)
   {
+    const bool shooting = mode == RolloutMode::Shoot;
+    const bool validating = mode == RolloutMode::Validate;
+    const bool inspect_only = mode == RolloutMode::Inspect;
     Trial trial;
     trial.strategy = strategy;
-    if (!inspect_only) {++trials_;}
+    if (isCanceled()) {
+      trial.report.outcome = trial.report.CANCELED;
+      trial.report.code = "CANCELED";
+      return trial;
+    }
+    if (!inspect_only && !validating) {++trials_;}
     auto snap = StpikTaskAccess::capture(
       start_.initial_state, start_.model, start_.backend,
       start_.solver, start_.tasks);
@@ -1088,11 +1124,10 @@ private:
           continuability = 1.0 - postureRho(std::min(1.0, phase.s + offset), state, prefix.basis);
         }
       };
-    auto settings = options_;
-    if (!shooting) {settings.dt = std::max(1e-6, 0.5 * settings.dt);}
+    const auto & settings = validating ? validation_options_ : options_;
     WholeBodyState terminal_state;
     trial.report = StpikCheck::run(
-      snap, tracking, settings, [this] {return strategyExpired();}, {},
+      snap, tracking, settings, [this, validating] {return validating ? isCanceled() : strategyExpired();}, {},
       [&](const WholeBodyState & state, double time) {
         if (time >= p_.horizon - (facing_reference_ ? 1e-9 : 0.0)) {terminal_state = state;}
       }, {}, {}, &rollout);
@@ -1103,6 +1138,10 @@ private:
     trial.report.minimum_clearance = std::min(min_clearance, trial.report.minimum_clearance);
     if (trial.report.outcome == trial.report.SUCCESS) {
       trial.rejoined = rejoined(ref.progress.back(), terminal_poses);
+      if (validating) {
+        trial.cost = 0.0;
+        return trial;
+      }
       if (facing_reference_ && trial.rejoined) {
         explored.path.rejoined = true;
       } else if (!facing_reference_ && rejoin_sample <= explored.path.poses.size()) {
@@ -1145,6 +1184,7 @@ private:
         (terminal * terminal + terminal_cartesian + missed * missed);
       if (weights_[7]) {trial.cost += weights_[7] * continuability;}
     }
+    if (validating || isCanceled()) {return trial;}
     explored.path.cost = trial.cost;
     explored.path.rho = std::numeric_limits<double>::quiet_NaN();
     if (!rho_.empty()) {
@@ -1174,6 +1214,7 @@ private:
     const double rate_delta = splice_phase_.rate - segment.progress_rates.front();
     const double duration = std::min(p_.blend_time, sampler.duration());
     for (size_t i = 0; i < segment.progress.size(); ++i) {
+      if (isCanceled()) {return;}
       auto & joint = segment.joints.points[i];
       const double time = sm::baseTrajectorySeconds(joint.time_from_start);
       if (time >= duration) {break;}
@@ -1200,8 +1241,9 @@ private:
   void consider(const Trial & shot, const ExplorationCandidate & candidate, Trial & best)
   {
     if (!std::isfinite(shot.cost) || strategyExpired()) {return;}
-    auto replay = simulate(shot.segment, candidate, shot.strategy, false);
+    auto replay = simulate(shot.segment, candidate, shot.strategy, RolloutMode::Replay);
     replay.cost += shot.exploration_cost;
+    if (isCanceled()) {return;}
     explored_.back().path.cost = replay.cost;
     if (!std::isfinite(replay.cost)) {return;}
     // Exploration energy also belongs to the reference being ranked on replay.
@@ -1214,6 +1256,8 @@ private:
   const sm::msg::LocalPrediction & p_;
   std::array<double, 8> weights_{};
   StpikOptions options_;
+  const StpikOptions validation_options_;
+  bool visualize_ = false;
   StpikCheck::Canceled canceled_;
   Clock::time_point started_ = Clock::now();
   double strategy_deadline_ = std::numeric_limits<double>::infinity();
@@ -1280,7 +1324,9 @@ StpikAction::Result predict_local_segment(
   const StpikOptions & options, const StpikCheck::Canceled & canceled,
   PredictionVisualization * visualization)
 {
+  if (visualization) {*visualization = {};}
   try {
+    if (canceled && canceled()) {throw std::runtime_error("Local prediction canceled");}
     auto projected = start;
     std::string error;
     if (!goal.prediction.streamed_prefix.progress.empty() &&
@@ -1294,6 +1340,7 @@ StpikAction::Result predict_local_segment(
     }
     auto search = std::make_shared<Search>(std::move(projected), goal, options, canceled);
     auto decision = search->run();
+    if (!search->hasVisualization()) {return decision;}
     if (visualization) {
       StpikAction::Result paths;
       paths.trace = decision.trace;
@@ -1309,7 +1356,10 @@ StpikAction::Result predict_local_segment(
     }
     return decision;
   } catch (const std::exception & e) {
-    StpikAction::Result out; out.outcome = out.UNAVAILABLE; out.code = "PREDICTION_UNAVAILABLE";
+    StpikAction::Result out;
+    const bool stopped = canceled && canceled();
+    out.outcome = stopped ? out.CANCELED : out.UNAVAILABLE;
+    out.code = stopped ? "CANCELED" : "PREDICTION_UNAVAILABLE";
     out.message = e.what(); return out;
   }
 }
