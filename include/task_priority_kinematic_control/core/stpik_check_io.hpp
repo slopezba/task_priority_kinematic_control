@@ -1,6 +1,8 @@
 #pragma once
 
-#include "task_priority_kinematic_control/core/stpik_check.hpp"
+#include "task_priority_kinematic_control/core/local_prediction.hpp"
+#include "sura_manipulation_actions/msg/local_prediction_visualization.hpp"
+#include <rclcpp/create_publisher.hpp>
 #include "sura_manipulation_actions/srv/check_facing_execution.hpp"
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <atomic>
@@ -17,7 +19,8 @@ class StpikCheckIO
 public:
   using Handle = rclcpp_action::ServerGoalHandle<StpikAction>;
   using Capture = std::function<StpikSnapshot(const StpikAction::Goal &, std::chrono::steady_clock::time_point)>;
-  using Validate = std::function<bool(const StpikSnapshot &, const StpikOptions &, std::string &)>;
+  using Validate = std::function<bool(const StpikSnapshot &, const StpikAction::Goal &,
+    const StpikOptions &, std::string &)>;
   ~StpikCheckIO()
   {
     try {stop();} catch (const std::exception &) {}
@@ -71,6 +74,9 @@ public:
     capture_ = std::move(capture); validate_ = std::move(validate);
     options_ = [node]() {return read_options(node);};
     busy_.store(false);
+    visualization_stop_.store(false);
+    visualization_publisher_ = rclcpp::create_publisher<Visualization>(
+      node, "task_priority/check_cartesian_trajectory/local_prediction_visualization", rclcpp::QoS(4));
     server_ = rclcpp_action::create_server<StpikAction>(node, "task_priority/check_cartesian_trajectory",
       [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const StpikAction::Goal>) {
         bool expected = false;
@@ -89,7 +95,8 @@ public:
   void cancel_pending()
   {
     cancel_.store(true);
-    std::scoped_lock lock(mutex_); validated_snapshot_.reset(); validated_id_ = 0;
+    std::scoped_lock lock(mutex_);
+    pending_visualization_ = {}; validated_snapshot_.reset(); validated_id_ = 0;
   }
 
   using FacingReadiness = sura_manipulation_actions::srv::CheckFacingExecution;
@@ -124,10 +131,19 @@ public:
         return StpikTaskAccess::capture(state, model, backend, solver, manager->tasks(),
           streamed_pose, request_time, streamed_facing);
       }, [&mutex, &state, &model, &backend, &solver, &manager, ready](
-        const StpikSnapshot & snapshot, const StpikOptions & settings, std::string & reason) {
+        const StpikSnapshot & snapshot, const StpikAction::Goal & goal,
+        const StpikOptions & settings, std::string & reason) {
         std::scoped_lock lock(mutex);
         if (!ready() || !manager || !model) {reason = "Controller is no longer ready for Pose execution"; return false;}
-        return StpikTaskAccess::compatible(snapshot, state, *model, backend.get(), solver, manager->tasks(), settings, reason);
+        auto expected = snapshot;
+        if (!goal.prediction.streamed_prefix.progress.empty()) {
+          const double elapsed = (state.ros_time_ns -
+            rclcpp::Time(goal.prediction.streamed_stamp).nanoseconds()) * 1e-9;
+          if (!project_streamed_state(expected.initial_state, goal.prediction,
+              snapshot.initial_state.ros_time_ns, elapsed, model->all_joint_names(), reason))
+          {return false;}
+        }
+        return StpikTaskAccess::compatible(expected, state, *model, backend.get(), solver, manager->tasks(), settings, reason);
       });
     facing_service_ = node->template create_service<FacingReadiness>(
       "task_priority/check_facing_execution",
@@ -157,7 +173,17 @@ private:
   std::atomic<double> progress_time_{0.0}, progress_total_{1.0};
   std::mutex mutex_;
   std::shared_ptr<Handle> handle_;
-  std::future<StpikAction::Result> worker_;
+  struct Work
+  {
+    StpikAction::Result decision;
+    PredictionVisualization visualize;
+  };
+  using Visualization = sura_manipulation_actions::msg::LocalPredictionVisualization;
+  std::future<Work> worker_;
+  std::future<void> visualization_worker_;
+  std::function<void()> pending_visualization_;
+  rclcpp::Publisher<Visualization>::SharedPtr visualization_publisher_;
+  std::atomic_bool visualization_stop_{false};
   std::optional<StpikSnapshot> snapshot_, validated_snapshot_;
   StpikAction::Goal request_, validated_request_;
   StpikOptions settings_, validated_settings_;

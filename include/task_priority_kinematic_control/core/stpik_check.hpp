@@ -154,6 +154,9 @@ public:
       const HierarchySolver::Prefix &, WholeBodyCommand &)> command;
     std::function<void(double, const sura_manipulation_actions::ToolPoses &)> observe_pose;
     std::function<bool(double, const sura_manipulation_actions::ToolPoses &)> stop_when;
+    // An exploratory recovery may start outside the tracking tube. The rollout
+    // must establish an improving transient and recover before its deadline.
+    std::function<bool(double)> recovering_tracking;
     // Tracking rows and ramped path bands during the facing phase.
     using FacingRows = Eigen::Matrix<double, 6, 1>;
     std::function<void(const FacingRows &, const FacingRows &)> observe_facing;

@@ -16,6 +16,7 @@
 #include <deque>
 #include <limits>
 #include <sstream>
+#include <string_view>
 #include <iomanip>
 #include <utility>
 
@@ -474,7 +475,11 @@ StpikAction::Result run_facing(
       std::copy(rows.error.data(), rows.error.data() + 6, out.tracking_error.begin());
       const auto tracking = checker.check(rows, s, !roll_task || roll_task->aligned(),
         path_time, path_ended && !predictive);
-      if (tracking.failure) {
+      const bool recovering_tracking = tracking.failure && rollout && rollout->recovering_tracking &&
+        std::string_view(tracking.failure->code) == "PATH_TRACKING" &&
+        std::string_view(tracking.failure->phase) != "distance drift" &&
+        rollout->recovering_tracking(time);
+      if (tracking.failure && !recovering_tracking) {
         out.task_id = goal.task_id;
         out.constraint = tracking.failure->phase;
         return fail(tracking.failure->code, tracking.failure->message());
@@ -737,7 +742,9 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
       if (validate_tasks) {validate_tasks(computations);}
       if (observe) {observe(state, time);}
       if (!tracking.allFinite()) {return fail("NONFINITE_TRACKING", "Invalid Cartesian tracking error");}
-      if (time == 0.0 && !within(tracking, path_tolerance, options.numerical_tolerance)) {
+      if (time == 0.0 && !within(tracking, path_tolerance, options.numerical_tolerance) &&
+        !(rollout && rollout->recovering_tracking))
+      {
         return fail("INITIAL_STATE_MISMATCH", "Trajectory start does not match the controller snapshot");
       }
       auto command = initial_command ? std::move(*initial_command) :
@@ -771,7 +778,9 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
           return fail("VELOCITY_LIMIT", "Final command exceeds validation/controller velocity cap");
         }
       }
-      if (time <= path.duration() && !within(tracking, path_tolerance, options.numerical_tolerance)) {
+      if (time <= path.duration() && !within(tracking, path_tolerance, options.numerical_tolerance) &&
+        !(rollout && rollout->recovering_tracking && rollout->recovering_tracking(time)))
+      {
         out.task_id = goal.task_id;
         return fail(rank_deficient ? "TRACKING_SINGULARITY" : "PATH_TRACKING",
           "Cartesian path tolerance exceeded" + std::string(rank_deficient ? " with deficient projected Jacobian" : ""));

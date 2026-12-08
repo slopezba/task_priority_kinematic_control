@@ -54,6 +54,7 @@ struct Trial
   double first_error = 0.0;
   size_t path_index = 0;
   double cost = std::numeric_limits<double>::infinity();
+  bool rejoined = false;
 };
 
 struct BlockingTask
@@ -67,10 +68,13 @@ class Search
 {
 public:
   Search(
-    const StpikSnapshot & start, const StpikAction::Goal & goal, const StpikOptions & options,
+    StpikSnapshot snapshot, StpikAction::Goal request, const StpikOptions & options,
     const StpikCheck::Canceled & canceled)
-  : start_(start), goal_(goal), p_(goal.prediction), options_(options), canceled_(canceled)
+  : start_(std::move(snapshot)), goal_(std::move(request)), p_(goal_.prediction),
+    options_(options), canceled_(canceled)
   {
+    const auto & start = start_;
+    const auto & goal = goal_;
     std::string reason;
     if (!start.unavailable_reason.empty() || !start.model || !start.backend) {
       throw std::runtime_error("Snapshot unavailable: " + start.unavailable_reason);
@@ -132,6 +136,16 @@ public:
       !std::isfinite(p_.incumbent_elapsed) || p_.incumbent_elapsed < 0 ||
       p_.horizon / options.dt > 10000)
     {throw std::invalid_argument("Invalid prediction horizon or progress");}
+    if (!p_.streamed_prefix.progress.empty()) {
+      sm::WholeBodyNominal prefix;
+      if (!std::isfinite(p_.blend_time) || p_.blend_time <= 0.0 ||
+        p_.streamed_prefix.progress.size() != p_.streamed_prefix.joints.points.size() ||
+        p_.streamed_prefix.progress.size() < 2 ||
+        !prefix.init(p_.streamed_prefix.joints, p_.streamed_prefix.base, reason) ||
+        !prefix.sample(p_.application_offset, splice_reference_, reason))
+      {throw std::invalid_argument("Invalid prediction splice: " + reason);}
+      splice_phase_ = sm::segmentPhase(p_.streamed_prefix, p_.application_offset);
+    }
     const auto task = find_robot_nominal_task(start.tasks);
     const auto cut = std::find(start.tasks.begin(), start.tasks.end(), task);
     if (!task || !task->enabled()) {
@@ -233,23 +247,40 @@ public:
     NominalStrategy().generate(
       [&](const ExplorationCandidate & candidate) {nominal_candidate = candidate;},
       budget_expired);
-    const Segment continuation = reference(nominal_candidate.progress);
+    const bool supervising = !p_.global_continuation.progress.empty();
+    const Segment continuation = supervising ? p_.global_continuation : reference(nominal_candidate.progress);
+    if (supervising) {
+      std::string error;
+      if (continuation.progress.size() < 2 ||
+        continuation.progress.size() != continuation.joints.points.size() ||
+        continuation.joints.joint_names != names_ ||
+        !timed_nominal_.init(continuation.joints, continuation.base, error) ||
+        std::abs(timed_nominal_.duration() - p_.horizon) > 1e-8 ||
+        std::abs(continuation.progress.front() - p_.start_progress) > 1e-6 ||
+        std::any_of(continuation.progress.begin(), continuation.progress.end(),
+          [](double s) {return !(s >= 0.0 && s <= 1.0);}))
+      {throw std::invalid_argument("Invalid timed nominal continuation: " + error);}
+    }
     const bool nominal_enabled =
       std::find(p_.strategies.begin(), p_.strategies.end(), "nominal") != p_.strategies.end();
-    Trial incumbent = simulate(continuation, nominal_candidate, "nominal", false, !nominal_enabled);
+    Trial incumbent = simulate(continuation, nominal_candidate, "nominal", false,
+      !nominal_enabled && !supervising);
     const bool nominal_feasible = std::isfinite(incumbent.cost);
     const double continuation_cost = incumbent.cost;
-    const bool recovering = incumbent.report.configuration_error > p_.recovery_threshold &&
-      incumbent.report.configuration_error >= 0.9 * incumbent.first_error;
-    const bool hysteresis = nominal_enabled && p_.rejoin_periods &&
+    const bool nominal_checked = nominal_feasible || incumbent.report.outcome == StpikAction::Result::FAIL;
+    const bool recovering = (incumbent.report.configuration_error > p_.recovery_threshold &&
+      incumbent.report.configuration_error >= 0.9 * incumbent.first_error) || p_.force_recovery;
+    const bool stalled = !supervising && advance_ > 0 &&
+      continuation.progress.back() <= p_.start_progress && p_.start_progress < 1;
+    const bool recovery_required = !nominal_feasible || recovering || stalled;
+    const bool hysteresis = (nominal_enabled || supervising) && p_.rejoin_periods &&
       !p_.incumbent_strategy.empty() && p_.incumbent_strategy != "nominal";
-    const uint32_t rejoin_streak = hysteresis && nominal_feasible ?
+    const uint32_t rejoin_streak = hysteresis && nominal_feasible && (!supervising || !recovering) ?
       std::min(p_.rejoin_streak, p_.rejoin_periods - 1) + 1 : 0;
     const bool rejoining = hysteresis && rejoin_streak >= p_.rejoin_periods;
     Trial best;
     if (!hysteresis || rejoining || !nominal_feasible) {best = std::move(incumbent);}
-    if (p_.explore && !rejoining && (hysteresis || !nominal_feasible || recovering ||
-      (advance_ > 0 && continuation.progress.back() <= p_.start_progress && p_.start_progress < 1)))
+    if (p_.explore && !rejoining && (hysteresis || recovery_required))
     {
       if (!p_.adaptive && p_.strategies == default_strategies) {
         // Keep the original order and each guide's own initial basis for the default search.
@@ -281,9 +312,11 @@ public:
       out.outcome = out.SUCCESS; out.code = "SUCCESS"; out.segment = std::move(best.segment);
       out.message = "Kinematic continuation validated by closed-loop replay";
       out.selected_strategy = best.strategy;
-      const auto index = std::find(p_.strategies.begin(), p_.strategies.end(), best.strategy) -
-        p_.strategies.begin();
-      if (successes_[index] < std::numeric_limits<uint32_t>::max()) {++successes_[index];}
+      const auto strategy = std::find(p_.strategies.begin(), p_.strategies.end(), best.strategy);
+      if (strategy != p_.strategies.end()) {
+        auto & successes = successes_[strategy - p_.strategies.begin()];
+        if (successes < std::numeric_limits<uint32_t>::max()) {++successes;}
+      }
     } else {
       out.outcome = expired() ? out.UNAVAILABLE : out.FAIL;
       out.message = out.code + ": " + out.message;
@@ -299,21 +332,31 @@ public:
     out.strategy_names = p_.strategies;
     out.strategy_successes = successes_;
     out.rejoin_streak = rejoin_streak;
+    out.recovery_required = recovery_required;
+    out.nominal_checked = nominal_checked;
+    out.segment_rejoined = out.outcome == out.SUCCESS && best.rejoined;
+    out.rejoin_position_tolerance = options_.rejoin_position_tolerance;
+    out.rejoin_orientation_tolerance = options_.rejoin_orientation_tolerance;
+    if (facing_reference_ && out.outcome == out.SUCCESS) {selected_path_ = best.path_index;}
+    return out;
+  }
+
+  void visualize(StpikAction::Result & out, const StpikCheck::Canceled & canceled)
+  {
     // Draw continuations with a separate budget, after the execution decision.
     const double visualization_budget = p_.visualization_budget > 0.0 ?
       p_.visualization_budget : p_.budget;
     const auto recovery_deadline = Clock::now() +
       std::chrono::duration<double>(visualization_budget);
     const auto extend = [&](ExploredPath & candidate, const auto & deadline) {
-        if (!candidate.endpoint || Clock::now() >= deadline || (canceled_ && canceled_())) {return;}
+        if (!candidate.endpoint || Clock::now() >= deadline || (canceled && canceled())) {return;}
         try {
-          recover(candidate, [&] {return Clock::now() >= deadline || (canceled_ && canceled_());});
+          recover(candidate, [&] {return Clock::now() >= deadline || (canceled && canceled());});
         } catch (const std::exception &) {
           // Keep the sampled prefix when this visualization cannot continue.
         }
       };
-    auto * selected = facing_reference_ && out.outcome == out.SUCCESS ?
-      &explored_[best.path_index] : nullptr;
+    auto * selected = selected_path_ ? &explored_[*selected_path_] : nullptr;
     if (selected) {
       const auto prefix_size = selected->path.poses.size();
       extend(*selected, recovery_deadline);
@@ -345,7 +388,6 @@ public:
       }
       out.explored_paths.push_back(std::move(candidate.path));
     }
-    return out;
   }
 
 private:
@@ -573,6 +615,7 @@ private:
           blend, Eigen::Quaterniond(sample.pose.rotation())).toRotationMatrix();
         sample.base = sm::baseCoordinates(sample.pose);
       }
+      if (i == 0 && incumbent_.empty() && !p_.streamed_prefix.progress.empty()) {sample = splice_reference_;}
       times.push_back(t); progress.push_back(s); joints.push_back(sample.joints);
       base.push_back(base.empty() ? sample.base : sm::baseCoordinates(sample.pose, base.back()));
     }
@@ -922,6 +965,13 @@ private:
     explored.path.strategy = strategy;
     size_t rejoin_sample = 1;
     sm::ToolPoses terminal_poses;
+    double initial_tracking_error = 0.0, tracking_error = 0.0;
+    if (p_.force_recovery && strategy != "nominal") {
+      rollout.recovering_tracking = [&](double time) {
+          return time < p_.horizon - 1e-9 &&
+            tracking_error <= initial_tracking_error + options_.numerical_tolerance;
+        };
+    }
     rollout.observe_pose = [&](double time, const sm::ToolPoses & pose) {
         appendToolPoses(explored.path, pose);
         terminal_poses = pose;
@@ -935,14 +985,24 @@ private:
         const HierarchySolver::Prefix & prefix,
         WholeBodyCommand & cmd) {
         const auto phase = sm::segmentPhase(ref, time);
-        const auto nominal = global_->sample(phase.s, phase.rate);
+        auto nominal = global_->sample(phase.s, phase.rate);
+        if (strategy == "nominal" && !timed_nominal_.empty()) {
+          std::string error;
+          if (!timed_nominal_.sample(time, nominal, error)) {throw std::runtime_error(error);}
+        }
         const Vector deviation = tangent(nominal, state, false);
         if (time == 0) {trial.initial_basis = prefix.basis; trial.first_error = deviation.norm();}
         rank = prefix.rank;
         const double dt = time - last_time;
         last_time = time;
         confirmed = task_reference_->measuredProgress(confirmed, measured);
-        task_reference_->checkTrackingTube(phase.s, confirmed, p_.start_progress);
+        tracking_error = task_reference_->normalizedErrorSquared(phase.s, tip_error);
+        if (time == 0.0) {initial_tracking_error = tracking_error;}
+        try {
+          task_reference_->checkTrackingTube(phase.s, confirmed, p_.start_progress);
+        } catch (const std::runtime_error &) {
+          if (!rollout.recovering_tracking || !rollout.recovering_tracking(time)) {throw;}
+        }
         double effort = 0;
         if (shooting) {
           Vector particular = prefix.particular.cwiseQuotient(scales_);
@@ -1007,7 +1067,7 @@ private:
           dt > 0 ? ((normalized - previous) / dt).squaredNorm() : 0;
         previous = normalized;
         terminal = deviation.norm();
-        terminal_cartesian = task_reference_->normalizedErrorSquared(phase.s, tip_error);
+        terminal_cartesian = tracking_error;
         sm::msg::PredictionSample record;
         record.tip_pose = poseMessage(measured.left);
         if (facing_reference_) {record.right_tool_pose = poseMessage(measured.right);}
@@ -1042,7 +1102,8 @@ private:
     trial.report.active_constraints.assign(active.begin(), active.end());
     trial.report.minimum_clearance = std::min(min_clearance, trial.report.minimum_clearance);
     if (trial.report.outcome == trial.report.SUCCESS) {
-      if (facing_reference_ && rejoined(ref.progress.back(), terminal_poses)) {
+      trial.rejoined = rejoined(ref.progress.back(), terminal_poses);
+      if (facing_reference_ && trial.rejoined) {
         explored.path.rejoined = true;
       } else if (!facing_reference_ && rejoin_sample <= explored.path.poses.size()) {
         explored.path.poses.resize(rejoin_sample);
@@ -1055,12 +1116,10 @@ private:
         explored.progress = ref.progress.back();
         explored.rate = (explored.progress - ref.progress.front()) / p_.horizon;
       }
-      if (shooting && !incumbent_.empty()) {
+      if (shooting && !incumbent_.empty() && p_.streamed_prefix.progress.empty()) {
         sm::WholeBodyNominalSample splice;
         std::string reason;
-        if (!incumbent_.sample(p_.incumbent_elapsed, splice, reason)) {
-          throw std::runtime_error(reason);
-        }
+        if (!incumbent_.sample(p_.incumbent_elapsed, splice, reason)) {throw std::runtime_error(reason);}
         const sm::BaseCoordinates delta =
           sm::baseCoordinates(splice.pose, base.front()) - base.front();
         const Vector shift = splice.joints - joints.front();
@@ -1071,6 +1130,16 @@ private:
         }
       }
       trial.segment = shooting ? knots(times, phases, base, joints) : ref;
+      if (shooting && !p_.global_continuation.progress.empty()) {
+        auto & rates = trial.segment.progress_rates;
+        rates.resize(phases.size(), 0.0);
+        for (size_t i = 1; i + 1 < phases.size(); ++i) {
+          const double before = (phases[i] - phases[i - 1]) / (times[i] - times[i - 1]);
+          const double after = (phases[i + 1] - phases[i]) / (times[i + 1] - times[i]);
+          if (before * after > 0.0) {rates[i] = 2.0 * before * after / (before + after);}
+        }
+        if (!p_.streamed_prefix.progress.empty()) {blendSplice(trial.segment);}
+      }
       const double missed = std::min(1.0, p_.start_progress + advance_) - ref.progress.back();
       trial.cost = sum / p_.horizon + weights_[2] *
         (terminal * terminal + terminal_cartesian + missed * missed);
@@ -1090,6 +1159,44 @@ private:
     return trial;
   }
 
+  void blendSplice(Segment & segment) const
+  {
+    sm::WholeBodyNominal sampler;
+    sm::WholeBodyNominalSample first;
+    std::string error;
+    if (!sampler.init(segment.joints, segment.base, error) ||
+      !sampler.sample(0.0, first, error)) {throw std::runtime_error(error);}
+    const auto joint_delta = (splice_reference_.joints - first.joints).eval();
+    const auto joint_rate_delta = (splice_reference_.joint_velocities - first.joint_velocities).eval();
+    const auto base_delta = (sm::baseCoordinates(splice_reference_.pose, first.base) - first.base).eval();
+    const auto base_rate_delta = (splice_reference_.base_rates - first.base_rates).eval();
+    const double phase_delta = splice_phase_.s - segment.progress.front();
+    const double rate_delta = splice_phase_.rate - segment.progress_rates.front();
+    const double duration = std::min(p_.blend_time, sampler.duration());
+    for (size_t i = 0; i < segment.progress.size(); ++i) {
+      auto & joint = segment.joints.points[i];
+      const double time = sm::baseTrajectorySeconds(joint.time_from_start);
+      if (time >= duration) {break;}
+      const auto [p, d, pd, dd] = sm::spliceWeights(time, duration);
+      sm::WholeBodyNominalSample sample;
+      if (!sampler.sample(time, sample, error)) {throw std::runtime_error(error);}
+      for (Eigen::Index j = 0; j < joint_delta.size(); ++j) {
+        joint.positions[j] += p * joint_delta(j) + d * joint_rate_delta(j);
+        joint.velocities[j] += pd * joint_delta(j) + dd * joint_rate_delta(j);
+      }
+      segment.base.points[i] = sm::baseTrajectoryPoint(sample.base + p * base_delta + d * base_rate_delta,
+        sample.base_rates + pd * base_delta + dd * base_rate_delta, sm::BaseCoordinates::Zero(),
+        joint.time_from_start);
+      segment.base.points[i].accelerations.clear();
+      segment.progress[i] += p * phase_delta + d * rate_delta;
+      segment.progress_rates[i] += pd * phase_delta + dd * rate_delta;
+      if (segment.progress[i] < 0.0 || segment.progress[i] > 1.0) {
+        segment.progress[i] = std::clamp(segment.progress[i], 0.0, 1.0);
+        segment.progress_rates[i] = 0.0;
+      }
+    }
+  }
+
   void consider(const Trial & shot, const ExplorationCandidate & candidate, Trial & best)
   {
     if (!std::isfinite(shot.cost) || strategyExpired()) {return;}
@@ -1102,8 +1209,8 @@ private:
     best = std::move(replay);
   }
 
-  const StpikSnapshot & start_;
-  const StpikAction::Goal & goal_;
+  const StpikSnapshot start_;
+  const StpikAction::Goal goal_;
   const sm::msg::LocalPrediction & p_;
   std::array<double, 8> weights_{};
   StpikOptions options_;
@@ -1117,11 +1224,14 @@ private:
   KinematicsBackendPtr nominal_backend_;
   std::vector<size_t> reference_tasks_;
   std::vector<bool> nominal_activation_;
-  sm::WholeBodyNominal incumbent_;
+  sm::WholeBodyNominal incumbent_, timed_nominal_;
+  sm::WholeBodyNominalSample splice_reference_;
+  sm::PathPhase splice_phase_{};
   std::unique_ptr<PostureScene> scene_;
   size_t cut_ = 0, primary_ = 0;
   unsigned trials_ = 0;
   std::vector<ExploredPath> explored_;
+  std::optional<size_t> selected_path_;
   std::vector<std::string> names_;
   std::vector<size_t> continuous_;
   Vector scales_;
@@ -1135,12 +1245,69 @@ private:
 };
 }
 
+bool project_streamed_state(WholeBodyState & state, const sm::msg::LocalPrediction & prediction,
+  int64_t from_ns, double to, const std::vector<std::string> & names, std::string & error)
+{
+  const auto & prefix = prediction.streamed_prefix;
+  if (prefix.progress.empty()) {return true;}
+  sm::WholeBodyNominal sampler;
+  const int64_t stamp = int64_t(prediction.streamed_stamp.sec) * 1000000000 +
+    prediction.streamed_stamp.nanosec;
+  const double from = (from_ns - stamp) * 1e-9;
+  sm::WholeBodyNominalSample before, after;
+  if (prefix.joints.joint_names != names || state.joint_positions.size() !=
+    static_cast<Eigen::Index>(names.size()) || !sampler.init(prefix.joints, prefix.base, error) ||
+    !std::isfinite(to) || to < 0.0 ||
+    std::max(from, to) > sampler.duration() + 1e-6 ||
+    !sampler.sample(from, before, error) || !sampler.sample(to, after, error))
+  {
+    if (error.empty()) {error = "Streamed reference no longer covers the controller snapshot";}
+    return false;
+  }
+  // Carry the measured tracking offset forward with the reference motion.
+  state.joint_positions += after.joints - before.joints;
+  state.joint_velocities = after.joint_velocities;
+  state.base_position += after.pose.translation() - before.pose.translation();
+  auto pose = pose_math::base_pose_from_state(state);
+  pose.linear() = after.pose.rotation() * before.pose.rotation().transpose() * pose.rotation();
+  const auto angles = sm::baseCoordinates(pose);
+  state.base_rpy = angles.tail<3>();
+  return true;
+}
+
 StpikAction::Result predict_local_segment(
   const StpikSnapshot & start, const StpikAction::Goal & goal,
-  const StpikOptions & options, const StpikCheck::Canceled & canceled)
+  const StpikOptions & options, const StpikCheck::Canceled & canceled,
+  PredictionVisualization * visualization)
 {
   try {
-    return Search(start, goal, options, canceled).run();
+    auto projected = start;
+    std::string error;
+    if (!goal.prediction.streamed_prefix.progress.empty() &&
+      (!start.model || !project_streamed_state(projected.initial_state, goal.prediction,
+        start.initial_state.ros_time_ns, goal.prediction.application_offset,
+        start.model->all_joint_names(), error)))
+    {throw std::runtime_error("Cannot project local prediction start: " + error);}
+    if (!goal.prediction.streamed_prefix.progress.empty()) {
+      projected.initial_state.ros_time_ns = rclcpp::Time(goal.prediction.streamed_stamp).nanoseconds() +
+        static_cast<int64_t>(goal.prediction.application_offset * 1e9);
+    }
+    auto search = std::make_shared<Search>(std::move(projected), goal, options, canceled);
+    auto decision = search->run();
+    if (visualization) {
+      StpikAction::Result paths;
+      paths.trace = decision.trace;
+      paths.left_path = decision.left_path;
+      paths.right_path = decision.right_path;
+      *visualization = [search, paths = std::move(paths)](
+          const StpikCheck::Canceled & stop) mutable {
+          search->visualize(paths, stop);
+          return std::move(paths);
+        };
+    } else {
+      search->visualize(decision, canceled);
+    }
+    return decision;
   } catch (const std::exception & e) {
     StpikAction::Result out; out.outcome = out.UNAVAILABLE; out.code = "PREDICTION_UNAVAILABLE";
     out.message = e.what(); return out;

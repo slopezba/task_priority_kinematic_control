@@ -100,7 +100,7 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
       if (request_.validation_id != validated_id_ || !validated_snapshot_ ||
         !same_request(request_, validated_request_) ||
         settings_.configuration_key() != validated_settings_.configuration_key() ||
-        !validate_(*validated_snapshot_, validated_settings_, reason))
+        !validate_(*validated_snapshot_, validated_request_, validated_settings_, reason))
       {
         result.code = "STALE_SNAPSHOT";
         result.message = reason.empty() ? "Validation token does not match this request" : reason;
@@ -120,13 +120,17 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
     const auto settings = settings_;
     worker_ = std::async(std::launch::async,
       [this, snapshot = std::move(snapshot), goal, settings]() mutable {
+        Work work;
         if (!goal.prediction.global_progress.empty()) {
-          return predict_local_segment(snapshot,goal,settings,[this]() {return cancel_.load();});
+          work.decision = predict_local_segment(snapshot, goal, settings,
+            [this]() {return cancel_.load();}, goal.prediction.visualization_id ? &work.visualize : nullptr);
+          return work;
         }
-        return StpikCheck::run(std::move(snapshot), goal, settings,
+        work.decision = StpikCheck::run(std::move(snapshot), goal, settings,
           [this]() {return cancel_.load();}, [this](double time, double total) {
             progress_time_.store(time); progress_total_.store(total);
           });
+        return work;
       });
   } catch (const std::exception & exception) {
     result.code = "CHECK_UNAVAILABLE"; result.message = exception.what(); complete(std::move(result));
@@ -165,6 +169,15 @@ void StpikCheckIO::complete(StpikAction::Result result)
 void StpikCheckIO::poll()
 {
   std::scoped_lock lock(mutex_);
+  if (visualization_worker_.valid() &&
+    visualization_worker_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+  {
+    try {visualization_worker_.get();} catch (const std::exception &) {}
+  }
+  if (!visualization_worker_.valid() && pending_visualization_) {
+    visualization_worker_ = std::async(std::launch::async, std::move(pending_visualization_));
+    pending_visualization_ = {};
+  }
   if (!handle_ || !worker_.valid()) {return;}
   if (worker_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
     auto feedback = std::make_shared<StpikAction::Feedback>();
@@ -176,20 +189,36 @@ void StpikCheckIO::poll()
   }
   StpikAction::Result result;
   try {
-    result = worker_.get();
+    auto work = worker_.get();
+    result = std::move(work.decision);
     if (cancel_.load()) {
       result.outcome = StpikAction::Result::CANCELED;
       result.code = "CANCELED"; result.message = "STPIK canceled before admission to execution";
-    } else if (result.outcome == StpikAction::Result::SUCCESS) {
+    } else if (result.outcome == StpikAction::Result::SUCCESS ||
+      (!request_.prediction.global_continuation.progress.empty() && result.nominal_checked))
+    {
       std::string reason;
       if (!snapshot_ || options_().configuration_key() != settings_.configuration_key() ||
-        !validate_(*snapshot_, settings_, reason)) {
+        !validate_(*snapshot_, request_, settings_, reason)) {
         result.outcome = StpikAction::Result::UNAVAILABLE;
         result.code = "STALE_SNAPSHOT"; result.message = reason.empty() ? "STPIK settings changed during simulation" : reason;
       } else {
         validated_snapshot_ = std::move(snapshot_); validated_request_ = request_;
         validated_settings_ = settings_; validated_id_ = ++next_id_;
         result.validation_id = validated_id_;
+        if (work.visualize) {
+          pending_visualization_ = [this, publisher = visualization_publisher_,
+              id = request_.prediction.visualization_id, visualize = std::move(work.visualize)] {
+              auto paths = visualize([this] {return visualization_stop_.load();});
+              if (visualization_stop_.load()) {return;}
+              Visualization message;
+              message.id = id;
+              message.explored_paths = std::move(paths.explored_paths);
+              message.left_path = std::move(paths.left_path);
+              message.right_path = std::move(paths.right_path);
+              publisher->publish(message);
+            };
+        }
       }
     }
   } catch (const std::exception & exception) {
@@ -202,6 +231,7 @@ void StpikCheckIO::poll()
 void StpikCheckIO::stop()
 {
   cancel_.store(true);
+  visualization_stop_.store(true);
   timer_.reset(); server_.reset(); facing_service_.reset();
   std::scoped_lock lock(mutex_);
   if (worker_.valid()) {
@@ -213,6 +243,11 @@ void StpikCheckIO::stop()
     result.code = "CHECK_UNAVAILABLE"; result.message = "STPIK host stopped";
     complete(std::move(result));
   }
+  pending_visualization_ = {};
+  if (visualization_worker_.valid()) {
+    try {visualization_worker_.get();} catch (const std::exception &) {}
+  }
+  visualization_publisher_.reset();
   snapshot_.reset(); validated_snapshot_.reset(); validated_id_ = 0; busy_.store(false);
 }
 }  // namespace task_priority_kinematic_control

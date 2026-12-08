@@ -397,17 +397,62 @@ TEST_F(FacingPredictionTest, ExtendsExploredAndAcceptedToolPathsUntilRejoin)
   request.prediction.incumbent_strategy = "forward_posture";
   request.prediction.rejoin_periods = 2;
   options.rejoin_position_tolerance = 0.001;
-  const auto result = predict_local_segment(snapshot(), request, options);
+  PredictionVisualization visualize;
+  const auto result = predict_local_segment(snapshot(), request, options, {}, &visualize);
   ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
-  ASSERT_GT(result.explored_paths.size(), 1u);
-  for (const auto & candidate : result.explored_paths) {
+  EXPECT_TRUE(result.explored_paths.empty());
+  ASSERT_TRUE(visualize);
+  const auto paths = visualize([] {return false;});
+  ASSERT_GT(paths.explored_paths.size(), 1u);
+  for (const auto & candidate : paths.explored_paths) {
     EXPECT_TRUE(candidate.rejoined) << candidate.strategy << ", cost=" << candidate.cost;
     EXPECT_EQ(candidate.poses.size(), candidate.right_poses.size());
   }
-  ASSERT_GT(result.left_path.poses.size(), result.trace.size());
-  ASSERT_EQ(result.left_path.poses.size(), result.right_path.poses.size());
-  EXPECT_EQ(result.left_path.poses.front().pose, result.trace.front().tip_pose);
-  EXPECT_EQ(result.right_path.poses.front().pose, result.trace.front().right_tool_pose);
+  ASSERT_GT(paths.left_path.poses.size(), result.trace.size());
+  ASSERT_EQ(paths.left_path.poses.size(), paths.right_path.poses.size());
+  EXPECT_EQ(paths.left_path.poses.front().pose, result.trace.front().tip_pose);
+  EXPECT_EQ(paths.right_path.poses.front().pose, result.trace.front().right_tool_pose);
+}
+
+TEST_F(FacingPredictionTest, ChecksTheTimedNominalWithoutSelectingAnExplorationStrategy)
+{
+  auto request = predictive_goal(1.0);
+  const auto baseline = predict_local_segment(snapshot(), request, options);
+  ASSERT_EQ(baseline.outcome, baseline.SUCCESS) << baseline.message;
+
+  request.prediction.global_continuation = baseline.segment;
+  request.prediction.strategies = {"physical_progress"};
+  const auto result = predict_local_segment(snapshot(), request, options);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.message;
+  EXPECT_TRUE(result.nominal_checked);
+  EXPECT_FALSE(result.recovery_required);
+  EXPECT_EQ(result.selected_strategy, "nominal");
+  EXPECT_EQ(result.segment, request.prediction.global_continuation);
+  EXPECT_EQ(result.candidates, 1u);
+}
+
+TEST_F(FacingPredictionTest, ProjectsTheMeasuredStateWithTheTimedStream)
+{
+  const auto request = predictive_goal(1.0);
+  const auto result = predict_local_segment(snapshot(), request, options);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.message;
+  auto prediction = request.prediction;
+  prediction.streamed_prefix = result.segment;
+  prediction.streamed_stamp.sec = 1;
+  auto measured = state;
+  measured.joint_positions(0) += 0.001;
+  sura_manipulation_actions::WholeBodyNominal nominal;
+  std::string reason;
+  ASSERT_TRUE(nominal.init(result.segment.joints, result.segment.base, reason)) << reason;
+  sura_manipulation_actions::WholeBodyNominalSample before, after;
+  ASSERT_TRUE(nominal.sample(0.1, before, reason)) << reason;
+  ASSERT_TRUE(nominal.sample(0.2, after, reason)) << reason;
+  ASSERT_TRUE(project_streamed_state(measured, prediction, 1100000000, 0.2,
+    model->all_joint_names(), reason)) << reason;
+  EXPECT_TRUE(measured.joint_positions.isApprox(state.joint_positions +
+    (Eigen::Vector2d() << 0.001, 0.0).finished() + after.joints - before.joints));
+  EXPECT_FALSE(project_streamed_state(measured, prediction, 1100000000, 0.3,
+    model->all_joint_names(), reason));
 }
 
 TEST_F(FacingPredictionTest, SnapshotIgnoresBaseDriftAndChecksJointDrift)
