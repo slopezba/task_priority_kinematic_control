@@ -548,6 +548,8 @@ TEST_F(FacingPredictionTest, ReplaysTheSelectedRecoveryPrefixAtTheControllerStep
   request.prediction.strategies = {"nominal", "physical_progress"};
   request.prediction.weights = {1, 1, 20, 0, 0, 0, 0, 0};
   request.prediction.in_recovery = true;
+  request.prediction.budget = 1e-9;
+  request.prediction.recovery_budget = 5.0;
   options.dt = 0.01;
   PredictionVisualization visualize;
   const auto result = predict_local_segment(captured, request, options, {}, &visualize);
@@ -556,6 +558,39 @@ TEST_F(FacingPredictionTest, ReplaysTheSelectedRecoveryPrefixAtTheControllerStep
   ASSERT_GT(result.trace.size(), 2u);
   EXPECT_DOUBLE_EQ(result.trace[1].elapsed, options.dt);
   EXPECT_NEAR(result.trace.back().elapsed, request.prediction.horizon, 1e-12);
+}
+
+TEST_F(FacingPredictionTest, CompletesTheFirstRecoveryRolloutAfterTheSearchBudgetExpires)
+{
+  const auto captured = snapshot();
+  auto request = predictive_goal(1.0);
+  request.prediction.budget = 1e-9;
+  request.prediction.recovery_budget = 1e-9;
+  PredictionVisualization visualize;
+  const auto nominal = predict_local_segment(captured, request, options, {}, &visualize);
+  ASSERT_EQ(nominal.code, "PREDICTION_TIMEOUT");
+
+  request.prediction.in_recovery = true;
+  const auto recovery = predict_local_segment(captured, request, options, {}, &visualize);
+  ASSERT_EQ(recovery.outcome, recovery.SUCCESS) << recovery.code << ": " << recovery.message;
+  EXPECT_TRUE(recovery.nominal_checked);
+  EXPECT_EQ(recovery.candidates, 1u);
+  EXPECT_GT(recovery.compute_seconds, request.prediction.recovery_budget);
+  ASSERT_FALSE(recovery.trace.empty());
+  EXPECT_NEAR(recovery.trace.back().elapsed, request.prediction.horizon, 1e-12);
+}
+
+TEST_F(FacingPredictionTest, TheFirstRecoveryRolloutStillHonorsTheHardCheckTimeout)
+{
+  auto request = predictive_goal(1.0);
+  request.prediction.in_recovery = true;
+  request.prediction.recovery_budget = 1e-9;
+  options.wall_timeout = 1e-12;
+  PredictionVisualization visualize;
+  const auto result = predict_local_segment(snapshot(), request, options, {}, &visualize);
+  EXPECT_EQ(result.outcome, result.UNAVAILABLE);
+  EXPECT_EQ(result.code, "CHECK_TIMEOUT");
+  EXPECT_FALSE(result.nominal_checked);
 }
 
 TEST_F(FacingPredictionTest, StopsInsideTheNominalRolloutWhenCanceled)

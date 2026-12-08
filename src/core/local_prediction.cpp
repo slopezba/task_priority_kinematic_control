@@ -71,6 +71,7 @@ public:
     StpikSnapshot snapshot, StpikAction::Goal request, const StpikOptions & options,
     const StpikCheck::Canceled & canceled)
   : start_(std::move(snapshot)), goal_(std::move(request)), p_(goal_.prediction),
+    budget_(p_.in_recovery ? p_.recovery_budget : p_.budget),
     options_(options), validation_options_(options), canceled_(canceled)
   {
     options_.dt = p_.dt;
@@ -93,7 +94,7 @@ public:
     {
       throw std::invalid_argument("Global nominal must use controller joint order and world frame");
     }
-    for (double limit : {p_.horizon, p_.budget, p_.position_scale, p_.angle_scale}) {
+    for (double limit : {p_.horizon, p_.budget, p_.recovery_budget, p_.position_scale, p_.angle_scale}) {
       if (!std::isfinite(limit) || limit <= 0) {
         throw std::invalid_argument("Invalid prediction limits");
       }
@@ -265,8 +266,9 @@ public:
     }
     const bool nominal_enabled =
       std::find(p_.strategies.begin(), p_.strategies.end(), "nominal") != p_.strategies.end();
+    const bool inspect_only = !nominal_enabled && !supervising && !p_.in_recovery;
     Trial incumbent = simulate(continuation, nominal_candidate, "nominal",
-      !nominal_enabled && !supervising ? RolloutMode::Inspect : RolloutMode::Replay);
+      inspect_only ? RolloutMode::Inspect : RolloutMode::Nominal);
     const bool nominal_feasible = std::isfinite(incumbent.cost);
     const bool nominal_unavailable = incumbent.report.outcome == StpikAction::Result::UNAVAILABLE;
     const double continuation_cost = incumbent.cost;
@@ -334,8 +336,10 @@ public:
         auto & successes = successes_[strategy - p_.strategies.begin()];
         if (successes < std::numeric_limits<uint32_t>::max()) {++successes;}
       }
-    } else if (out.code != "LOCAL_REVALIDATION_FAILED") {
-      const bool timed_out = expired() || out.code == "CHECK_TIMEOUT";
+    } else if (out.code != "LOCAL_REVALIDATION_FAILED" &&
+      !(p_.in_recovery && out.outcome == out.UNAVAILABLE))
+    {
+      const bool timed_out = !p_.in_recovery && (expired() || out.code == "CHECK_TIMEOUT");
       out.outcome = timed_out ? out.UNAVAILABLE : out.FAIL;
       out.message = out.code + ": " + out.message;
       out.code = timed_out ? "PREDICTION_TIMEOUT" : "NO_LOCAL_CONTINUATION";
@@ -416,10 +420,10 @@ public:
 private:
   double elapsed() const {return std::chrono::duration<double>(Clock::now() - started_).count();}
   bool isCanceled() const {return canceled_ && canceled_();}
-  bool expired() const {return isCanceled() || elapsed() >= p_.budget;}
+  bool expired() const {return isCanceled() || elapsed() >= budget_;}
   bool strategyExpired() const
   {
-    return isCanceled() || elapsed() >= std::min(p_.budget, strategy_deadline_);
+    return isCanceled() || elapsed() >= std::min(budget_, strategy_deadline_);
   }
 
   void explore(const Segment & continuation, Trial & best)
@@ -449,7 +453,7 @@ private:
       if (p_.adaptive) {
         // Divide remaining wall time proportionally. Unused slices pass to the remaining strategies.
         const double now = elapsed();
-        strategy_deadline_ = now + (p_.budget - now) * weight / weights_left;
+        strategy_deadline_ = now + (budget_ - now) * weight / weights_left;
         weights_left -= weight;
       }
       const auto & name = p_.strategies[index];
@@ -925,7 +929,7 @@ private:
     candidate.path.rejoined = result.outcome == result.SUCCESS;
   }
 
-  enum class RolloutMode {Replay, Shoot, Inspect, Validate};
+  enum class RolloutMode {Nominal, Replay, Shoot, Inspect, Validate};
 
   Trial simulate(
     const Segment & ref, const ExplorationCandidate & candidate, const std::string & strategy,
@@ -1125,9 +1129,13 @@ private:
         }
       };
     const auto & settings = validating ? validation_options_ : options_;
+    // Complete the first recovery rollout and the fine replay under the hard check timeout.
+    const bool honor_search_budget = !validating && !(p_.in_recovery && mode == RolloutMode::Nominal);
     WholeBodyState terminal_state;
     trial.report = StpikCheck::run(
-      snap, tracking, settings, [this, validating] {return validating ? isCanceled() : strategyExpired();}, {},
+      snap, tracking, settings, [this, honor_search_budget] {
+        return honor_search_budget ? strategyExpired() : isCanceled();
+      }, {},
       [&](const WholeBodyState & state, double time) {
         if (time >= p_.horizon - (facing_reference_ ? 1e-9 : 0.0)) {terminal_state = state;}
       }, {}, {}, &rollout);
@@ -1254,6 +1262,7 @@ private:
   const StpikSnapshot start_;
   const StpikAction::Goal goal_;
   const sm::msg::LocalPrediction & p_;
+  const double budget_;
   std::array<double, 8> weights_{};
   StpikOptions options_;
   const StpikOptions validation_options_;
