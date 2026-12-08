@@ -668,8 +668,9 @@ bool StpikTaskAccess::compatible(const StpikSnapshot & snapshot, const WholeBody
     initial.joint_positions.size() != state.joint_positions.size() ||
     (state.joint_positions.size() > 0 &&
     (initial.joint_positions - state.joint_positions).cwiseAbs().maxCoeff() > options.snapshot_joint_tolerance) ||
-    (initial.base_position - state.base_position).norm() > options.snapshot_position_tolerance ||
-    Eigen::AngleAxisd(rotation(initial) * rotation(state).transpose()).angle() > options.snapshot_orientation_tolerance)
+    (snapshot.streamed_facing.empty() &&
+    ((initial.base_position - state.base_position).norm() > options.snapshot_position_tolerance ||
+    Eigen::AngleAxisd(rotation(initial) * rotation(state).transpose()).angle() > options.snapshot_orientation_tolerance)))
   {reason = "Robot configuration changed since STPIK snapshot"; return false;}
   StpikAction::Result safety_result;
   for (const auto & task : tasks) {

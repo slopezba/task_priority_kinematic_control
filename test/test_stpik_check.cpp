@@ -387,6 +387,46 @@ TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothTools)
   EXPECT_EQ(result.explored_paths.front().right_poses.front(), first.right_tool_pose);
 }
 
+TEST_F(FacingPredictionTest, ExtendsExploredAndAcceptedToolPathsUntilRejoin)
+{
+  state.joint_positions(0) = 0.004;
+  auto request = predictive_goal(1.0);
+  request.prediction.visualization_budget = 2.0;
+  request.prediction.strategies = {"nominal", "forward_posture"};
+  request.prediction.posture_offsets = {0.05, 0.1};
+  request.prediction.incumbent_strategy = "forward_posture";
+  request.prediction.rejoin_periods = 2;
+  options.rejoin_position_tolerance = 0.001;
+  const auto result = predict_local_segment(snapshot(), request, options);
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
+  ASSERT_GT(result.explored_paths.size(), 1u);
+  for (const auto & candidate : result.explored_paths) {
+    EXPECT_TRUE(candidate.rejoined) << candidate.strategy << ", cost=" << candidate.cost;
+    EXPECT_EQ(candidate.poses.size(), candidate.right_poses.size());
+  }
+  ASSERT_GT(result.left_path.poses.size(), result.trace.size());
+  ASSERT_EQ(result.left_path.poses.size(), result.right_path.poses.size());
+  EXPECT_EQ(result.left_path.poses.front().pose, result.trace.front().tip_pose);
+  EXPECT_EQ(result.right_path.poses.front().pose, result.trace.front().right_tool_pose);
+}
+
+TEST_F(FacingPredictionTest, SnapshotIgnoresBaseDriftAndChecksJointDrift)
+{
+  const auto captured = StpikTaskAccess::capture(state, model, backend, solver, tasks, {},
+    std::nullopt, {pointing->id(), roll->id(), distance->id()});
+  state.base_position.x() += 0.10;
+  state.base_rpy.z() += 0.10;
+  state.joint_positions(0) += 0.019;
+  std::string reason;
+  const auto compatible = [&] {
+      return StpikTaskAccess::compatible(captured, state, *model, backend.get(), solver, tasks, options, reason);
+    };
+  EXPECT_TRUE(compatible()) << reason;
+  state.joint_positions(0) += 0.002;
+  EXPECT_FALSE(compatible());
+  EXPECT_EQ(reason, "Robot configuration changed since STPIK snapshot");
+}
+
 TEST_F(FacingPredictionTest, StartsFromTheFirstMovingPhase)
 {
   auto request = predictive_goal(1.0);
@@ -1880,8 +1920,24 @@ TEST_F(StpikTest, DetectsEffectiveGainAndStateChangesEvenWhenParametersDidNotCha
   auto captured = snapshot(); std::string reason;
   ASSERT_TRUE(pose->set_gain(std::vector<double>(6, 0.5), reason));
   EXPECT_FALSE(StpikTaskAccess::compatible(captured, state, *model, backend.get(), solver, tasks, options, reason));
-  captured = snapshot(); state.joint_positions(1) += 0.02;
+  captured = snapshot(); state.joint_positions(1) += 0.021;
   EXPECT_FALSE(StpikTaskAccess::compatible(captured, state, *model, backend.get(), solver, tasks, options, reason));
+}
+
+TEST_F(StpikTest, PoseSnapshotStillChecksBasePositionAndOrientation)
+{
+  const auto captured = StpikTaskAccess::capture(state, model, backend, solver, tasks, pose->id());
+  std::string reason;
+  const auto compatible = [&] {
+      return StpikTaskAccess::compatible(captured, state, *model, backend.get(), solver, tasks, options, reason);
+    };
+  state.joint_positions(0) += 0.019;
+  EXPECT_TRUE(compatible()) << reason;
+  state.base_position.x() += 0.006;
+  EXPECT_FALSE(compatible());
+  state.base_position = captured.initial_state.base_position;
+  state.base_rpy.z() += 0.011;
+  EXPECT_FALSE(compatible());
 }
 
 TEST_F(StpikTest, SnapshotFeedforwardExpiryUsesSimulatedTime)

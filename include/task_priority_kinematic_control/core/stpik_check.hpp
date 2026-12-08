@@ -31,7 +31,7 @@ struct StpikOptions
   double wall_timeout = 30.0;
   // Optional stricter limits in generalized controller order. Empty uses runtime caps.
   std::vector<double> velocity_limits;
-  double snapshot_joint_tolerance = 0.001;
+  double snapshot_joint_tolerance = 0.02;
   double snapshot_position_tolerance = 0.005;
   double snapshot_orientation_tolerance = 0.01;
   double rejoin_position_tolerance = 0.005;

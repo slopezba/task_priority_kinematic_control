@@ -32,7 +32,7 @@ public:
     scalar("stpik.dt", 0.01); scalar("stpik.stall_window", 1.0);
     scalar("stpik.min_position_progress", 0.0001); scalar("stpik.min_orientation_progress", 0.001);
     scalar("stpik.numerical_tolerance", 1e-6); scalar("stpik.singular_value_tolerance", 1e-6);
-    scalar("stpik.wall_timeout", 30.0); scalar("stpik.snapshot_joint_tolerance", 0.001);
+    scalar("stpik.wall_timeout", 30.0); scalar("stpik.snapshot_joint_tolerance", 0.02);
     scalar("stpik.snapshot_position_tolerance", 0.005); scalar("stpik.snapshot_orientation_tolerance", 0.01);
     scalar("stpik.rejoin_position_tolerance", 0.005); scalar("stpik.rejoin_orientation_tolerance", 0.01);
     const auto array = [node](const std::string & name, const std::vector<double> & value) {

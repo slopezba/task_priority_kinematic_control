@@ -41,6 +41,7 @@ struct ExploredPath
   sm::msg::LocalCandidatePath path;
   std::optional<StpikSnapshot> endpoint;
   double progress = 0.0;
+  double rate = 0.0;
 };
 
 struct Trial
@@ -51,6 +52,7 @@ struct Trial
   Eigen::MatrixXd initial_basis;
   double exploration_cost = 0;
   double first_error = 0.0;
+  size_t path_index = 0;
   double cost = std::numeric_limits<double>::infinity();
 };
 
@@ -92,7 +94,7 @@ public:
     }
     for (double value :
       {p_.progress_rate_scale, p_.retreat_window, p_.gain, p_.amplitude, p_.recovery_threshold,
-        p_.improvement})
+        p_.improvement, p_.visualization_budget})
     {
       if (!std::isfinite(value) || value < 0) {
         throw std::invalid_argument("Invalid recovery parameters");
@@ -209,6 +211,8 @@ public:
       auto reference = std::make_unique<FacingReference>(goal, options, primary->min_distance(),
         roll_band, std::move(global));
       facing_reference_ = reference.get();
+      nominal_backend_ = start.backend->clone();
+      if (!nominal_backend_) {throw std::runtime_error("Cannot clone facing nominal kinematics");}
       task_reference_ = std::move(reference);
     } else {
       auto reference = std::make_unique<FramePoseReference>(
@@ -296,21 +300,48 @@ public:
     out.strategy_successes = successes_;
     out.rejoin_streak = rejoin_streak;
     // Draw continuations with a separate budget, after the execution decision.
-    // Divide the remaining time among candidates that still need a rollout.
-    const auto recovery_deadline = Clock::now() + std::chrono::duration<double>(p_.budget);
-    size_t pending = std::count_if(explored_.begin(), explored_.end(),
-        [](const auto & candidate) {return candidate.endpoint.has_value();});
-    for (auto & candidate : explored_) {
-      if (candidate.endpoint) {
-        const auto now = Clock::now();
-        const auto deadline = now + (recovery_deadline - now) / static_cast<double>(pending--);
-        if (now < deadline && !(canceled_ && canceled_())) {
-          try {
-            recover(candidate, [&] {return Clock::now() >= deadline || (canceled_ && canceled_());});
-          } catch (const std::exception &) {
-            // Keep the sampled prefix when this visualization cannot continue.
-          }
+    const double visualization_budget = p_.visualization_budget > 0.0 ?
+      p_.visualization_budget : p_.budget;
+    const auto recovery_deadline = Clock::now() +
+      std::chrono::duration<double>(visualization_budget);
+    const auto extend = [&](ExploredPath & candidate, const auto & deadline) {
+        if (!candidate.endpoint || Clock::now() >= deadline || (canceled_ && canceled_())) {return;}
+        try {
+          recover(candidate, [&] {return Clock::now() >= deadline || (canceled_ && canceled_());});
+        } catch (const std::exception &) {
+          // Keep the sampled prefix when this visualization cannot continue.
         }
+      };
+    auto * selected = facing_reference_ && out.outcome == out.SUCCESS ?
+      &explored_[best.path_index] : nullptr;
+    if (selected) {
+      const auto prefix_size = selected->path.poses.size();
+      extend(*selected, recovery_deadline);
+      // The executed prefix and the visualization-only recovery share their endpoint.
+      out.left_path.poses.clear();
+      out.right_path.poses.clear();
+      const auto append = [](auto & path, const auto & pose) {
+          auto & sample = path.poses.emplace_back();
+          sample.header = path.header;
+          sample.pose = pose;
+        };
+      for (const auto & sample : out.trace) {
+        append(out.left_path, sample.tip_pose);
+        append(out.right_path, sample.right_tool_pose);
+      }
+      for (size_t i = prefix_size; i < selected->path.poses.size(); ++i) {
+        append(out.left_path, selected->path.poses[i]);
+        append(out.right_path, selected->path.right_poses[i]);
+      }
+    }
+    size_t pending = std::count_if(explored_.begin(), explored_.end(),
+      [selected](const auto & candidate) {return &candidate != selected && candidate.endpoint;});
+    for (auto & candidate : explored_) {
+      if (&candidate != selected && candidate.endpoint) {
+        const auto now = Clock::now();
+        const auto deadline = facing_reference_ ? recovery_deadline :
+          now + (recovery_deadline - now) / static_cast<double>(pending--);
+        extend(candidate, deadline);
       }
       out.explored_paths.push_back(std::move(candidate.path));
     }
@@ -719,10 +750,36 @@ private:
     if (facing_reference_) {path.right_poses.push_back(poseMessage(measured.right));}
   }
 
+  bool rejoined(double progress, const sm::ToolPoses & measured) const
+  {
+    if (!task_reference_->rejoined(progress, measured)) {return false;}
+    if (!facing_reference_) {return true;}
+
+    // Facing constraints are relative between the tools. Evaluate the global
+    // arm posture at the same progress and at the base pose locked by the rollout.
+    auto state = start_.initial_state;
+    state.joint_positions = global_->sample(progress, 0.0).joints;
+    nominal_backend_->update(state);
+    const auto & primary = static_cast<const FacingTaskCommon &>(*start_.tasks[primary_]);
+    using Side = FacingTaskCommon::Side;
+    FrameState left, right;
+    std::string reason;
+    const auto close = [&](const Eigen::Isometry3d & nominal, const Eigen::Isometry3d & pose) {
+        return (nominal.translation() - pose.translation()).norm() <= options_.rejoin_position_tolerance &&
+          Eigen::Quaterniond(nominal.rotation()).angularDistance(Eigen::Quaterniond(pose.rotation())) <=
+          options_.rejoin_orientation_tolerance;
+      };
+    return primary.side_state(*nominal_backend_, Side::Left, left, reason) &&
+      primary.side_state(*nominal_backend_, Side::Right, right, reason) &&
+      close(left.pose, measured.left) && close(right.pose, measured.right);
+  }
+
   void recover(ExploredPath & candidate, const StpikCheck::Canceled & canceled)
   {
     auto & endpoint = *candidate.endpoint;
-    const double rate = advance_ / p_.horizon;
+    const double nominal_rate = advance_ / p_.horizon;
+    const double rate = facing_reference_ && candidate.rate > 0.0 ?
+      std::min(nominal_rate, candidate.rate) : nominal_rate;
     const double traversal = rate > 0 ? (1.0 - candidate.progress) / rate : 0.0;
     const double duration = std::max(p_.horizon, traversal + goal_.goal_time_tolerance);
     const auto progress = [&](double time) {return std::min(1.0, candidate.progress + rate * time);};
@@ -792,7 +849,7 @@ private:
       };
     rollout.stop_when = [&](double time, const sm::ToolPoses & pose) {
         if (time > 0.0) {appendToolPoses(candidate.path, pose);}
-        return task_reference_->rejoined(progress(time), pose);
+        return rejoined(progress(time), pose);
       };
     auto result = StpikCheck::run(
       std::move(endpoint), tracking, options_, canceled, {}, {}, {}, {}, &rollout);
@@ -864,9 +921,11 @@ private:
     ExploredPath explored;
     explored.path.strategy = strategy;
     size_t rejoin_sample = 1;
+    sm::ToolPoses terminal_poses;
     rollout.observe_pose = [&](double time, const sm::ToolPoses & pose) {
         appendToolPoses(explored.path, pose);
-        if (!task_reference_->rejoined(sm::segmentPhase(ref, time).s, pose)) {
+        terminal_poses = pose;
+        if (!facing_reference_ && !rejoined(sm::segmentPhase(ref, time).s, pose)) {
           rejoin_sample = explored.path.poses.size() + 1;
         }
       };
@@ -983,9 +1042,10 @@ private:
     trial.report.active_constraints.assign(active.begin(), active.end());
     trial.report.minimum_clearance = std::min(min_clearance, trial.report.minimum_clearance);
     if (trial.report.outcome == trial.report.SUCCESS) {
-      if (rejoin_sample <= explored.path.poses.size()) {
+      if (facing_reference_ && rejoined(ref.progress.back(), terminal_poses)) {
+        explored.path.rejoined = true;
+      } else if (!facing_reference_ && rejoin_sample <= explored.path.poses.size()) {
         explored.path.poses.resize(rejoin_sample);
-        if (facing_reference_) {explored.path.right_poses.resize(rejoin_sample);}
         explored.path.rejoined = true;
       } else {
         snap.initial_state = std::move(terminal_state);
@@ -993,6 +1053,7 @@ private:
           std::chrono::duration<double>(p_.horizon));
         explored.endpoint = std::move(snap);
         explored.progress = ref.progress.back();
+        explored.rate = (explored.progress - ref.progress.front()) / p_.horizon;
       }
       if (shooting && !incumbent_.empty()) {
         sm::WholeBodyNominalSample splice;
@@ -1024,6 +1085,7 @@ private:
         postureRho(target, start_.initial_state, initial_basis_) :
         rho_[cached - rho_progress_.begin()];
     }
+    trial.path_index = explored_.size();
     explored_.push_back(std::move(explored));
     return trial;
   }
@@ -1052,6 +1114,7 @@ private:
   const FramePoseReference * pose_reference_ = nullptr;
   const FacingReference * facing_reference_ = nullptr;
   const sm::ProgressNominal * global_ = nullptr;
+  KinematicsBackendPtr nominal_backend_;
   std::vector<size_t> reference_tasks_;
   std::vector<bool> nominal_activation_;
   sm::WholeBodyNominal incumbent_;
