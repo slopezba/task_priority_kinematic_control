@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay measured Stonefish offsets against KDL/MoveIt and record actual ROS timer intervals."""
+"""Replay measured Stonefish offsets against the STPIK controller model and record actual ROS timer intervals."""
 import argparse
 import copy
 import csv
@@ -16,7 +16,6 @@ import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, Transform, TwistStamped
-from moveit_msgs.msg import AllowedCollisionEntry
 from rclpy.action import ActionClient
 from sensor_msgs.msg import JointState
 from sura_manipulation_actions.action import CheckCartesianTrajectory as Check
@@ -37,8 +36,6 @@ def run(output, directory, posture):
     data = json.loads((root / 'data/stonefish_zip_tie_sample.json').read_text())
     description = Path(get_package_share_directory('cirtesub_description'))
     urdf = subprocess.check_output(['xacro', str(description/'urdf/cirtesub_dual_alpha.urdf.xacro')], text=True)
-    srdf = subprocess.check_output(['xacro', str(description/'moveit2/cirtesub_dual_alpha.srdf.xacro'),
-                                    'floating_base:=true'], text=True)
     config = yaml.safe_load((root.parent/'config/task_priority_kinematic_control.yaml').read_text())
     params = config['task_priority_runtime']['ros__parameters']
     ns = '/local_prediction_replay_' + str(os.getpid())
@@ -58,14 +55,6 @@ def run(output, directory, posture):
     goal.path_tolerance = [0.02]*3 + [0.3]*3
     goal.goal_tolerance = list(goal.path_tolerance)
     prediction = goal.prediction
-    prediction.robot_description = urdf
-    prediction.robot_description_semantic = srdf
-    prediction.scene.robot_model_name = ET.fromstring(urdf).attrib['name']
-    pairs = {(p.attrib['link1'], p.attrib['link2']) for p in ET.fromstring(srdf).findall('disable_collisions')}
-    acm = prediction.scene.allowed_collision_matrix
-    acm.entry_names = sorted({link for pair in pairs for link in pair})
-    acm.entry_values = [AllowedCollisionEntry(enabled=[(a,b) in pairs or (b,a) in pairs
-                                                       for b in acm.entry_names]) for a in acm.entry_names]
     joints = JointState()
     names = params['left_arm_joints'] + params['right_arm_joints']
     model_joints = {joint.attrib['name'] for joint in ET.fromstring(urdf).findall('joint')}
@@ -81,7 +70,6 @@ def run(output, directory, posture):
             ids = params[side+'_arm_joints']
             for name, value in zip(ids,params['tasks.'+side+'_arm_nominal.target']):
                 joints.position[joints.name.index(name)] = value
-    prediction.scene.robot_state.joint_state = joints
     prediction.global_progress = [0., 1.]
     prediction.horizon = 0.2
     prediction.budget = 3.0

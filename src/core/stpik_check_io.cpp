@@ -95,6 +95,12 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
   result.outcome = StpikAction::Result::UNAVAILABLE;
   try {
     request_ = *handle->get_goal(); settings_ = options_();
+    if (!request_.prediction.global_progress.empty()) {
+      // Legacy planning inputs do not participate in local validation tokens.
+      request_.prediction.scene = moveit_msgs::msg::PlanningScene();
+      request_.prediction.robot_description.clear();
+      request_.prediction.robot_description_semantic.clear();
+    }
     if (request_.validation_id != 0) {
       std::string reason;
       if (request_.validation_id != validated_id_ || !validated_snapshot_ ||

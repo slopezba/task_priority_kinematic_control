@@ -83,8 +83,23 @@ protected:
   }
   StpikSnapshot snapshot() {return StpikTaskAccess::capture(state, model, backend, solver, tasks);}
   StpikAction::Result run(const StpikAction::Goal & input) {return StpikCheck::run(snapshot(), input, options);}
+  void configure_local_joint_caps(double left, double right)
+  {
+    // Local fixtures define their velocity limits on the controller's KDL model.
+    std::string description = robot;
+    const std::string old_cap = "velocity=\"0.001\"";
+    for (double cap : {left, right}) {
+      const auto i = description.find(old_cap);
+      ASSERT_NE(i, std::string::npos);
+      description.replace(i, old_cap.size(), "velocity=\"" + std::to_string(cap) + "\"");
+    }
+    backend->configure(*model, description, rclcpp::get_logger("stpik_test"));
+    backend->update(state);
+  }
+
   StpikAction::Goal local_goal(bool moving)
   {
+    configure_local_joint_caps(1.0, 1.0);
     auto request = goal(moving ? 0.05 : 0,0,2);
     auto nominal = std::make_shared<RobotNominalTask>();
     nominal->configure("robot_nominal","RobotNominalTask",{
@@ -92,18 +107,6 @@ protected:
     },TaskContext{model,backend});
     tasks.push_back(nominal);
     auto & p = request.prediction;
-    p.robot_description = robot;
-    // The original checker fixture deliberately has a 1 mm/s URDF limit.
-    // Use a 1 m/s fixture for these paired trials, with identical caps in both arms.
-    const std::string slow = "velocity=\"0.001\"";
-    for (auto i=p.robot_description.find(slow); i!=std::string::npos; i=p.robot_description.find(slow)) {
-      p.robot_description.replace(i,slow.size(),"velocity=\"1\"");
-    }
-    p.robot_description_semantic = R"(<robot name="stpik_fixture"><virtual_joint
-      name="root" type="floating" parent_frame="world" child_link="base"/></robot>)";
-    p.scene.robot_model_name = "stpik_fixture";
-    p.scene.robot_state.joint_state.name = {"l","r"};
-    p.scene.robot_state.joint_state.position = {state.joint_positions(0),state.joint_positions(1)};
     p.global_progress = {0,1};
     p.start_progress = p.maximum_progress = moving ? 0.0 : 0.4;
     p.progress_rate_scale = moving ? 1.0 : 0.0;
@@ -343,22 +346,17 @@ protected:
 class FacingPredictionTest : public SplitFacingStpikTest
 {
 protected:
-  StpikAction::Goal predictive_goal(double velocity_cap)
+  void SetUp() override
+  {
+    SplitFacingStpikTest::SetUp();
+    configure_local_joint_caps(1.0, 1.0);
+  }
+
+  StpikAction::Goal predictive_goal()
   {
     auto request = split_goal();
     request.facing_guard_tasks = {max_distance->id()};
     auto & prediction = request.prediction;
-    prediction.robot_description = robot;
-    const std::string old_cap = "velocity=\"0.001\"";
-    const std::string new_cap = "velocity=\"" + std::to_string(velocity_cap) + "\"";
-    for (auto i = prediction.robot_description.find(old_cap); i != std::string::npos;
-      i = prediction.robot_description.find(old_cap, i + new_cap.size()))
-    {prediction.robot_description.replace(i, old_cap.size(), new_cap);}
-    prediction.robot_description_semantic = R"(<robot name="stpik_fixture"><virtual_joint
-      name="root" type="floating" parent_frame="world" child_link="base"/></robot>)";
-    prediction.scene.robot_model_name = "stpik_fixture";
-    prediction.scene.robot_state.joint_state.name = {"l", "r"};
-    prediction.scene.robot_state.joint_state.position = {state.joint_positions(0), state.joint_positions(1)};
     prediction.global_progress = request.nominal_progress;
     prediction.horizon = 0.2;
     prediction.budget = 5.0;
@@ -369,9 +367,12 @@ protected:
   }
 };
 
-TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothTools)
+TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothToolsWithoutAPlanningScene)
 {
-  const auto request = predictive_goal(1.0);
+  const auto request = predictive_goal();
+  EXPECT_TRUE(request.prediction.robot_description.empty());
+  EXPECT_TRUE(request.prediction.robot_description_semantic.empty());
+  EXPECT_TRUE(request.prediction.scene.robot_model_name.empty());
   PredictionVisualization visualize;
   const auto result = predict_local_segment(snapshot(), request, options, {}, &visualize);
   ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
@@ -388,13 +389,14 @@ TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothTools)
   EXPECT_FALSE(visualize);
   ASSERT_EQ(result.trace.size(), 5u);
   EXPECT_DOUBLE_EQ(result.trace[1].elapsed, request.prediction.dt);
+  EXPECT_EQ(first.clearance, std::numeric_limits<double>::infinity());
   EXPECT_LT(result.compute_seconds, 1.0);
 }
 
 TEST_F(FacingPredictionTest, ExtendsExploredAndAcceptedToolPathsUntilRejoin)
 {
   state.joint_positions(0) = 0.004;
-  auto request = predictive_goal(1.0);
+  auto request = predictive_goal();
   request.prediction.visualization_budget = 2.0;
   request.prediction.strategies = {"nominal", "forward_posture"};
   request.prediction.posture_offsets = {0.05, 0.1};
@@ -420,7 +422,7 @@ TEST_F(FacingPredictionTest, ExtendsExploredAndAcceptedToolPathsUntilRejoin)
 
 TEST_F(FacingPredictionTest, ChecksTheTimedNominalWithoutSelectingAnExplorationStrategy)
 {
-  auto request = predictive_goal(1.0);
+  auto request = predictive_goal();
   const auto baseline = predict_local_segment(snapshot(), request, options);
   ASSERT_EQ(baseline.outcome, baseline.SUCCESS) << baseline.message;
 
@@ -437,7 +439,7 @@ TEST_F(FacingPredictionTest, ChecksTheTimedNominalWithoutSelectingAnExplorationS
 
 TEST_F(FacingPredictionTest, ProjectsTheMeasuredStateWithTheTimedStream)
 {
-  const auto request = predictive_goal(1.0);
+  const auto request = predictive_goal();
   const auto result = predict_local_segment(snapshot(), request, options);
   ASSERT_EQ(result.outcome, result.SUCCESS) << result.message;
   auto prediction = request.prediction;
@@ -478,7 +480,7 @@ TEST_F(FacingPredictionTest, SnapshotIgnoresBaseDriftAndChecksJointDrift)
 
 TEST_F(FacingPredictionTest, StartsFromTheFirstMovingPhase)
 {
-  auto request = predictive_goal(1.0);
+  auto request = predictive_goal();
   auto stationary = request.facing_path.points.front();
   stationary.progress = 0.4;
   request.facing_path.points.insert(request.facing_path.points.begin() + 1, stationary);
@@ -497,7 +499,7 @@ TEST_F(FacingPredictionTest, SnapshotAllowsStreamedFollowerTargetsButChecksGuard
   using Side = FacingTaskCommon::Side;
   const auto captured = StpikTaskAccess::capture(state, model, backend, solver, tasks, {},
     std::nullopt, {pointing->id(), roll->id(), distance->id()});
-  const auto request = predictive_goal(1.0);
+  const auto request = predictive_goal();
   facing::PureAxis left, right;
   facing::Path path;
   std::string reason;
@@ -519,7 +521,8 @@ TEST_F(FacingPredictionTest, SnapshotAllowsStreamedFollowerTargetsButChecksGuard
 TEST_F(FacingPredictionTest, SlowsTheFacingProgressWhenAFullSpeedContinuationExceedsAJointLimit)
 {
   state.joint_positions(0) = 0.001;
-  auto request = predictive_goal(0.012);
+  configure_local_joint_caps(0.012, 0.012);
+  auto request = predictive_goal();
   // Resolve the narrow velocity margin of the moving recovery candidate.
   request.prediction.dt = 0.0125;
   request.prediction.weights = {1, 1, 20, 0, 0, 0, 0, 0};
@@ -527,7 +530,7 @@ TEST_F(FacingPredictionTest, SlowsTheFacingProgressWhenAFullSpeedContinuationExc
   const auto captured = snapshot();
   const auto baseline = predict_local_segment(captured, request, options);
   ASSERT_EQ(baseline.code, "NO_LOCAL_CONTINUATION") << baseline.message;
-  EXPECT_NE(baseline.message.find("MoveIt joint position or velocity bound"), std::string::npos);
+  EXPECT_NE(baseline.message.find("Controller joint velocity bound"), std::string::npos);
   request.prediction.strategies.push_back("physical_progress");
   const auto result = predict_local_segment(captured, request, options);
   ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
@@ -540,10 +543,11 @@ TEST_F(FacingPredictionTest, ReplaysTheSelectedRecoveryPrefixAtTheControllerStep
 {
   state.joint_positions(0) = 0.001;
   const auto captured = snapshot();
-  const auto nominal = predict_local_segment(captured, predictive_goal(1.0), options);
+  const auto nominal = predict_local_segment(captured, predictive_goal(), options);
   ASSERT_EQ(nominal.outcome, nominal.SUCCESS) << nominal.message;
 
-  auto request = predictive_goal(0.012);
+  configure_local_joint_caps(0.012, 0.012);
+  auto request = predictive_goal();
   request.prediction.global_continuation = nominal.segment;
   request.prediction.strategies = {"nominal", "physical_progress"};
   request.prediction.weights = {1, 1, 20, 0, 0, 0, 0, 0};
@@ -552,7 +556,7 @@ TEST_F(FacingPredictionTest, ReplaysTheSelectedRecoveryPrefixAtTheControllerStep
   request.prediction.recovery_budget = 5.0;
   options.dt = 0.01;
   PredictionVisualization visualize;
-  const auto result = predict_local_segment(captured, request, options, {}, &visualize);
+  const auto result = predict_local_segment(snapshot(), request, options, {}, &visualize);
   ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
   EXPECT_EQ(result.selected_strategy, "physical_progress");
   ASSERT_GT(result.trace.size(), 2u);
@@ -563,7 +567,7 @@ TEST_F(FacingPredictionTest, ReplaysTheSelectedRecoveryPrefixAtTheControllerStep
 TEST_F(FacingPredictionTest, CompletesTheFirstRecoveryRolloutAfterTheSearchBudgetExpires)
 {
   const auto captured = snapshot();
-  auto request = predictive_goal(1.0);
+  auto request = predictive_goal();
   request.prediction.budget = 1e-9;
   request.prediction.recovery_budget = 1e-9;
   PredictionVisualization visualize;
@@ -582,7 +586,7 @@ TEST_F(FacingPredictionTest, CompletesTheFirstRecoveryRolloutAfterTheSearchBudge
 
 TEST_F(FacingPredictionTest, TheFirstRecoveryRolloutStillHonorsTheHardCheckTimeout)
 {
-  auto request = predictive_goal(1.0);
+  auto request = predictive_goal();
   request.prediction.in_recovery = true;
   request.prediction.recovery_budget = 1e-9;
   options.wall_timeout = 1e-12;
@@ -596,7 +600,7 @@ TEST_F(FacingPredictionTest, TheFirstRecoveryRolloutStillHonorsTheHardCheckTimeo
 TEST_F(FacingPredictionTest, StopsInsideTheNominalRolloutWhenCanceled)
 {
   const auto captured = snapshot();
-  auto request = predictive_goal(1.0);
+  auto request = predictive_goal();
   const auto nominal = predict_local_segment(captured, request, options);
   ASSERT_EQ(nominal.outcome, nominal.SUCCESS) << nominal.message;
 
@@ -627,7 +631,7 @@ TEST_F(FacingPredictionTest, CancelingACheckGoalFreesTheControllerForTheNextPred
   auto client = rclcpp_action::create_client<StpikAction>(node, "task_priority/check_cartesian_trajectory");
   ASSERT_TRUE(client->wait_for_action_server(2s));
 
-  auto request = predictive_goal(1.0);
+  auto request = predictive_goal();
   auto long_prediction = request;
   long_prediction.prediction.dt = 0.000025;
   auto sent = client->async_send_goal(long_prediction);
@@ -1333,16 +1337,33 @@ TEST_F(StpikTest, LocalActivatedRestrictionAndNoLocalSolution)
 {
   collision(0.01);
   auto request = local_goal(false);
+  request.prediction.in_recovery = true;
   state.joint_positions(0) = 0.02;
   auto [baseline,limited] = compare(request);
   ASSERT_EQ(limited.outcome,limited.SUCCESS) << limited.message;
+  EXPECT_GT(limited.candidates, 1u);
+  EXPECT_GE(limited.minimum_clearance, 0.02 - options.numerical_tolerance);
+  ASSERT_FALSE(limited.trace.empty());
+  EXPECT_NEAR(limited.trace.front().clearance, 0.05, 1e-6);
   EXPECT_NE(std::find(limited.active_constraints.begin(),limited.active_constraints.end(),"collision"),
     limited.active_constraints.end());
   state.joint_positions(0) = 0.06;
   auto [nominal,local] = compare(request);
   EXPECT_EQ(nominal.code,"NO_LOCAL_CONTINUATION");
   EXPECT_EQ(local.code,"NO_LOCAL_CONTINUATION") << local.message;
+  EXPECT_NE(local.message.find("COLLISION_CLEARANCE"), std::string::npos);
   EXPECT_TRUE(local.segment.progress.empty());
+}
+
+TEST_F(StpikTest, LocalRecoveryRejectsTheControllerModelJointPositionBound)
+{
+  auto request = local_goal(false);
+  request.prediction.in_recovery = true;
+  state.joint_positions(1) = 2.01;
+  const auto result = predict_local_segment(snapshot(), request, options);
+  EXPECT_EQ(result.code, "NO_LOCAL_CONTINUATION");
+  EXPECT_NE(result.message.find("Controller joint position bound exceeded: r"), std::string::npos);
+  EXPECT_TRUE(result.segment.progress.empty());
 }
 
 TEST_F(StpikTest, LocalForwardPostureRecoversWithoutSlowingCartesianProgress)
@@ -1352,21 +1373,15 @@ TEST_F(StpikTest, LocalForwardPostureRecoversWithoutSlowingCartesianProgress)
   prediction.start_progress = prediction.maximum_progress = 0.4;
   prediction.posture_offsets = {0.7};
   request.nominal_joints.points.back().positions[1] = 1.0;
-  const auto right_joint = prediction.robot_description.find("<joint name=\"r\"");
-  ASSERT_NE(right_joint, std::string::npos);
-  const auto velocity = prediction.robot_description.find("velocity=\"1\"", right_joint);
-  ASSERT_NE(velocity, std::string::npos);
-  prediction.robot_description.replace(velocity, std::string("velocity=\"1\"").size(),
-    "velocity=\"0.1\"");
   state.base_position.z() = 0.02;
   state.joint_positions(1) = 1.0;
-  prediction.scene.robot_state.joint_state.position[1] = 1.0;
+  configure_local_joint_caps(1.0, 0.1);
 
   prediction.strategies = {"nominal"};
   const auto captured = snapshot();
   const auto nominal = predict_local_segment(captured, request, options);
   ASSERT_EQ(nominal.code, "NO_LOCAL_CONTINUATION") << nominal.message;
-  EXPECT_NE(nominal.message.find("MoveIt joint position or velocity bound"), std::string::npos);
+  EXPECT_NE(nominal.message.find("Controller joint velocity bound"), std::string::npos);
   prediction.strategies.push_back("forward_posture");
   const auto result = predict_local_segment(captured, request, options);
   ASSERT_EQ(result.outcome, result.SUCCESS) << result.message;

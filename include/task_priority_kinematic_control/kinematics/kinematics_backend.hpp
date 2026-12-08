@@ -6,6 +6,7 @@
 #include <rclcpp/logger.hpp>
 
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,15 @@
 
 namespace task_priority_kinematic_control
 {
+
+struct JointMetadata
+{
+  bool prismatic = false;
+  bool continuous = false;
+  double lower = -std::numeric_limits<double>::infinity();
+  double upper = std::numeric_limits<double>::infinity();
+  double velocity = std::numeric_limits<double>::infinity();
+};
 
 class KinematicsBackend
 {
@@ -49,6 +59,13 @@ public:
   {
     frame_out.clear();
     return false;
+  }
+
+  // Cached model metadata in WholeBodyModel joint order, when provided by the backend.
+  virtual const std::vector<JointMetadata> & joint_metadata() const
+  {
+    static const std::vector<JointMetadata> empty;
+    return empty;
   }
 
   virtual std::shared_ptr<KinematicsBackend> clone() const

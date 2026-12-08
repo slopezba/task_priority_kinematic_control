@@ -3,6 +3,7 @@
 #include <kdl_parser/kdl_parser.hpp>
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/logging.hpp>
+#include <urdf/model.h>
 
 #include <algorithm>
 #include <sstream>
@@ -81,8 +82,24 @@ void KDLKinematicsBackend::configure(
 {
   model_ = model;
   logger_ = logger;
-  if (!kdl_parser::treeFromString(robot_description, tree_)) {
+  urdf::Model urdf;
+  if (!urdf.initString(robot_description) || !kdl_parser::treeFromUrdfModel(urdf, tree_)) {
     throw std::runtime_error("Failed to parse robot_description into a KDL tree");
+  }
+  joint_metadata_.clear();
+  for (const auto & name : model.all_joint_names()) {
+    auto & metadata = joint_metadata_.emplace_back();
+    const auto joint = urdf.getJoint(name);
+    if (!joint) {continue;}
+    metadata.prismatic = joint->type == urdf::Joint::PRISMATIC;
+    metadata.continuous = joint->type == urdf::Joint::CONTINUOUS;
+    if (joint->limits) {
+      if (metadata.prismatic || joint->type == urdf::Joint::REVOLUTE) {
+        metadata.lower = joint->limits->lower;
+        metadata.upper = joint->limits->upper;
+      }
+      metadata.velocity = joint->limits->velocity;
+    }
   }
   // Collision geometry is configured manually by the task, never extracted from meshes.
   collision_capsules_.clear();

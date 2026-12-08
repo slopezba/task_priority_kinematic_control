@@ -80,6 +80,7 @@ public:
   void reset() override;
   bool set_gain_scalar(double gain, std::string & message) override;
   msg::TaskStatus build_status() const override;
+  double minimum_clearance() const {return last_.min_clearance;}
   const std::vector<ManualCapsule> & capsules() const {return capsules_;}
   const std::vector<std::array<size_t, 2>> & checked_pairs() const {return pairs_;}
   const std::vector<ManualPlane> & planes() const {return planes_;}

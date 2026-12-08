@@ -1,10 +1,10 @@
 #include "task_priority_kinematic_control/core/local_prediction.hpp"
 #include "task_priority_kinematic_control/core/exploration_strategy.hpp"
-#include "task_priority_kinematic_control/core/posture_scene.hpp"
 #include "task_priority_kinematic_control/core/progress_reference.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
+#include "task_priority_kinematic_control/tasks/self_collision_avoidance_task.hpp"
 
 #include <Eigen/SVD>
 #include <array>
@@ -181,14 +181,13 @@ public:
         if (!(s >= 0 && s <= 1)) {throw std::invalid_argument("Invalid incumbent progress");}
       }
     }
-    Preparation::Goal scene_goal;
-    scene_goal.robot_description = p_.robot_description;
-    scene_goal.robot_description_semantic = p_.robot_description_semantic;
-    scene_goal.scene = p_.scene;
-    scene_ = std::make_unique<PostureScene>(scene_goal, *start.model);
-    for (size_t j = 0; j < names_.size(); ++j) {
-      if (scene_->prismatic(j)) {scales_(start.model->base_dofs() + j) = p_.position_scale;}
-      if (scene_->continuous(j)) {continuous_.push_back(j);}
+    const auto & joints = start.backend->joint_metadata();
+    if (!joints.empty() && joints.size() != names_.size()) {
+      throw std::invalid_argument("Joint metadata must use controller joint order");
+    }
+    for (size_t j = 0; j < joints.size(); ++j) {
+      if (joints[j].prismatic) {scales_(start.model->base_dofs() + j) = p_.position_scale;}
+      if (joints[j].continuous) {continuous_.push_back(j);}
     }
     global.unwrapContinuous(continuous_);
     if (facing) {
@@ -679,6 +678,33 @@ private:
     return out.cwiseQuotient(scales_);
   }
 
+  void checkJointLimits(const WholeBodyState & state, const WholeBodyCommand & command) const
+  {
+    const auto & joints = start_.backend->joint_metadata();
+    const auto velocity = command.generalized_velocity.tail(state.joint_positions.size());
+    const double tolerance = options_.numerical_tolerance;
+    for (size_t j = 0; j < joints.size(); ++j) {
+      if (state.joint_positions(j) < joints[j].lower - tolerance ||
+        state.joint_positions(j) > joints[j].upper + tolerance)
+      {throw std::runtime_error("Controller joint position bound exceeded: " + names_[j]);}
+      if (std::abs(velocity(j)) > joints[j].velocity + tolerance) {
+        throw std::runtime_error("Controller joint velocity bound exceeded: " + names_[j]);
+      }
+    }
+  }
+
+  double clearanceCost(double clearance) const
+  {
+    return 1.0 / (1.0 + std::max(0.0, clearance) / p_.position_scale);
+  }
+
+  static double taskClearance(const TaskBase & task)
+  {
+    const auto * collision = dynamic_cast<const SelfCollisionAvoidanceTask *>(&task);
+    return collision && task.enabled() ? collision->minimum_clearance() :
+      std::numeric_limits<double>::infinity();
+  }
+
   double instantaneousCost(
     const WholeBodyState & state, const sm::WholeBodyNominalSample & nominal,
     const sm::WholeBodyNominalSample & streamed, const sm::PathPhase & phase) const
@@ -750,13 +776,15 @@ private:
       cost += weights_[1] * task_reference_->normalizedErrorSquared(phase.s, error);
     }
     if (weights_[3]) {
-      double margin = 1.0 / (1.0 + scene_->clearance(state) / p_.position_scale);
+      double margin = 0.0;
+      double clearance = std::numeric_limits<double>::infinity();
       for (const auto & task : snap.tasks) {
+        clearance = std::min(clearance, taskClearance(*task));
         for (const auto & m : StpikTaskAccess::preventive_margins(*task, state)) {
           margin += std::pow(std::max(0.0, m.deficit), 2);
         }
       }
-      cost += weights_[3] * margin;
+      cost += weights_[3] * (margin + clearanceCost(clearance));
     }
     if (weights_[6]) {
       HierarchySolver::Prefix prefix;
@@ -913,12 +941,7 @@ private:
     rollout.command = [&](double, const WholeBodyState & state,
         const std::vector<TaskComputation> &, const sm::BaseCoordinates &,
         const sm::ToolPoses &, const HierarchySolver::Prefix &, WholeBodyCommand & command) {
-        if (!scene_->within_model_limits(
-            state, command.generalized_velocity.tail(state.joint_positions.size())))
-        {throw std::runtime_error("MoveIt joint position or velocity bound exceeded");}
-        if (!(scene_->clearance(state) > 0.0)) {
-          throw std::runtime_error(scene_->collision_diagnostic());
-        }
+        checkJointLimits(state, command);
       };
     rollout.stop_when = [&](double time, const sm::ToolPoses & pose) {
         if (time > 0.0) {appendToolPoses(candidate.path, pose);}
@@ -990,8 +1013,7 @@ private:
       }
       return trial;
     }
-    double sum = 0, terminal = 0, terminal_cartesian = 0,
-      min_clearance = std::numeric_limits<double>::infinity();
+    double sum = 0, terminal = 0, terminal_cartesian = 0;
     double continuability = 0;
     double last_time = 0, confirmed = p_.start_progress;
     Vector previous;
@@ -1070,21 +1092,17 @@ private:
               base.back()));
           times.push_back(time); phases.push_back(phase.s); joints.push_back(state.joint_positions);
         }
-        if (!scene_->within_model_limits(
-            state,
-            cmd.generalized_velocity.tail(state.joint_positions.size())))
-        {
-          throw std::runtime_error("MoveIt joint position or velocity bound exceeded");
-        }
-        const double clearance = scene_->clearance(state);
-        if (!(clearance > 0)) {throw std::runtime_error(scene_->collision_diagnostic());}
-        min_clearance = std::min(min_clearance, clearance);
-        double margin = 1.0 / (1.0 + clearance / p_.position_scale);
+        checkJointLimits(state, cmd);
+        double clearance = std::numeric_limits<double>::infinity();
+        double margin = 0.0;
         std::vector<std::string> active_now;
         for (size_t i = 0; i < tasks.size(); ++i) {
           if (!tasks[i]->enabled()) {continue;}
-          for (const auto & m : StpikTaskAccess::preventive_margins(*tasks[i], state)) {
-            margin += std::pow(std::max(0.0, m.deficit), 2);
+          clearance = std::min(clearance, taskClearance(*tasks[i]));
+          if (weights_[3]) {
+            for (const auto & m : StpikTaskAccess::preventive_margins(*tasks[i], state)) {
+              margin += std::pow(std::max(0.0, m.deficit), 2);
+            }
           }
           PostureRegion region;
           if (i < cut_ &&
@@ -1118,7 +1136,7 @@ private:
         trace.push_back(std::move(record));
         trial.exploration_cost += dt * weights_[5] * effort / p_.horizon;
         sum += dt * (weights_[0] * deviation.squaredNorm() + weights_[1] * terminal_cartesian +
-          weights_[3] * margin + weights_[4] * smooth + weights_[5] * effort);
+          weights_[3] * (margin + clearanceCost(clearance)) + weights_[4] * smooth + weights_[5] * effort);
         if (weights_[6] && dt > 0) {
           sum += dt * weights_[6] * manipulabilityCost(state, tasks, computations, prefix);
         }
@@ -1143,7 +1161,6 @@ private:
     trial.report.hierarchy_rank = rank;
     trial.report.configuration_error = terminal;
     trial.report.active_constraints.assign(active.begin(), active.end());
-    trial.report.minimum_clearance = std::min(min_clearance, trial.report.minimum_clearance);
     if (trial.report.outcome == trial.report.SUCCESS) {
       trial.rejoined = rejoined(ref.progress.back(), terminal_poses);
       if (validating) {
@@ -1280,7 +1297,6 @@ private:
   sm::WholeBodyNominal incumbent_, timed_nominal_;
   sm::WholeBodyNominalSample splice_reference_;
   sm::PathPhase splice_phase_{};
-  std::unique_ptr<PostureScene> scene_;
   size_t cut_ = 0, primary_ = 0;
   unsigned trials_ = 0;
   std::vector<ExploredPath> explored_;
