@@ -1,6 +1,7 @@
 #pragma once
 
 #include "task_priority_kinematic_control/core/stpik_check_io.hpp"
+#include "task_priority_kinematic_control/core/disturbance_io.hpp"
 
 #include "task_priority_kinematic_control/core/pose_task_io.hpp"
 #include "task_priority_kinematic_control/core/cartesian_execution_io.hpp"
@@ -136,6 +137,7 @@ private:
   OnSetParametersCallbackHandle::SharedPtr param_callback_handle_;
   // Destroy the checker before any captured host state.
   StpikCheckIO stpik_check_io_;
+  DisturbanceIO disturbance_io_;
 
 };
 

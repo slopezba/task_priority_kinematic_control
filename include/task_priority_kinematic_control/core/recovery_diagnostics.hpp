@@ -2,8 +2,14 @@
 
 #include <Eigen/Core>
 
+#include "task_priority_kinematic_control/kinematics/kinematics_backend.hpp"
+
 namespace task_priority_kinematic_control
 {
+
+Eigen::VectorXd recoveryScales(
+  const WholeBodyModel &, const std::vector<JointMetadata> &, double position_scale, double angle_scale);
+Eigen::VectorXd recoveryTangent(const Eigen::MatrixXd & basis, const Eigen::VectorXd & value);
 
 struct RecoveryDiagnostics
 {

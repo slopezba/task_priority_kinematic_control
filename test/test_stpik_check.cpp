@@ -1,4 +1,6 @@
 #include "task_priority_kinematic_control/core/stpik_check.hpp"
+#include "task_priority_kinematic_control/core/disturbance.hpp"
+#include "task_priority_kinematic_control/core/runtime_node.hpp"
 #include "task_priority_kinematic_control/core/initial_posture.hpp"
 #include "task_priority_kinematic_control/kinematics/kdl_kinematics_backend.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
@@ -210,6 +212,225 @@ protected:
   StpikOptions options;
 };
 
+DisturbanceAnchor disturbance_anchor(const StpikAction::Goal & goal, bool fixed_base = false)
+{
+  DisturbanceAnchor anchor;
+  anchor.position_scale = 0.1;
+  anchor.angle_scale = 0.5;
+  anchor.fixed_base = fixed_base;
+  anchor.progress = 0.4;
+  anchor.pose_task = goal.task_id;
+  anchor.pose_target = goal.trajectory.start_pose;
+  anchor.command.header.frame_id = "world";
+  anchor.command.base_pose.orientation.w = 1.0;
+  anchor.command.joint_names = {"l", "r"};
+  anchor.command.positions = anchor.command.velocities = {0.0, 0.0};
+  anchor.nominal = anchor.command;
+  return anchor;
+}
+
+TEST_F(StpikTest, DisturbanceInManifoldPreservesTheCartesianTaskAndIsSeeded)
+{
+  const auto anchor = disturbance_anchor(local_goal(false));
+  DisturbanceRequest request;
+  request.mode = "in_manifold";
+  request.tangent_norm = 0.15;
+  request.duration = 0.2;
+  request.seed = 7;
+
+  DisturbancePlanner planner(snapshot(), anchor, options);
+  const auto plan = planner.plan(request, false);
+  DisturbanceResult result;
+  for (const auto & point : plan.path) {
+    planner.measure(point, result);
+    EXPECT_NEAR(result.hierarchy_error_norm, 0.0, 1e-8);
+  }
+  EXPECT_DOUBLE_EQ(plan.duration, request.duration);
+  EXPECT_NEAR(result.tangent_norm, request.tangent_norm, 1e-5);
+  EXPECT_NEAR(result.normal_norm, 0.0, 1e-8);
+
+  DisturbancePlanner repeated(snapshot(), anchor, options);
+  const auto second = repeated.plan(request, false);
+  DisturbanceResult again;
+  repeated.measure(second.path.back(), again);
+  EXPECT_EQ(result.delta_joints, again.delta_joints);
+  EXPECT_EQ(result.delta_base, again.delta_base);
+}
+
+TEST_F(StpikTest, DisturbanceNormalAndCombinedReachRequestedNorms)
+{
+  auto anchor = disturbance_anchor(local_goal(false), true);
+  // A fixed-base run excludes all six base coordinates even if the global
+  // nominal base differs from the measured base.
+  anchor.nominal.base_pose.position.x = 0.5;
+  for (const auto & mode : {"off_manifold", "combined"}) {
+    DisturbanceRequest request;
+    request.mode = mode;
+    request.normal_norm = 0.1;
+    request.tangent_norm = request.mode == "combined" ? 0.15 : 0.0;
+    request.seed = 7;
+    DisturbancePlanner planner(snapshot(), anchor, options);
+    const auto plan = planner.plan(request, false);
+    DisturbanceResult result;
+    planner.measure(plan.path.back(), result);
+    EXPECT_NEAR(result.tangent_norm, request.tangent_norm, 1e-8);
+    EXPECT_NEAR(result.normal_norm, request.normal_norm, 1e-8);
+    for (double axis : result.delta_base) {EXPECT_DOUBLE_EQ(axis, 0.0);}
+    EXPECT_TRUE(plan.path.back().base_position.isZero(0.0));
+    EXPECT_TRUE(plan.path.back().base_rpy.isZero(0.0));
+  }
+}
+
+TEST_F(StpikTest, DisturbanceRejectsJointLimitAndCollisionAlongThePath)
+{
+  const auto anchor = disturbance_anchor(local_goal(false), true);
+  DisturbanceRequest request;
+  request.mode = "off_manifold";
+  request.normal_norm = 0.5;
+  request.seed = 7;
+  const auto expect_rejection = [&](const std::string & reason) {
+      DisturbancePlanner planner(snapshot(), anchor, options);
+      try {
+        planner.plan(request, false);
+        ADD_FAILURE() << "Unsafe disturbance was accepted";
+      } catch (const std::runtime_error & exception) {
+        EXPECT_NE(std::string(exception.what()).find(reason), std::string::npos) << exception.what();
+      }
+    };
+  auto limits = std::make_shared<JointLimitsTask>();
+  limits->configure("joint_limits", "JointLimitsTask", {
+    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-0.02, -1.0})},
+    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{0.02, 1.0})}},
+    TaskContext{model, backend});
+  tasks.insert(tasks.begin(), limits);
+  expect_rejection("JOINT_LIMIT");
+  tasks.erase(tasks.begin());
+  collision(0.02);
+  expect_rejection("COLLISION_CLEARANCE");
+}
+
+class DisturbanceRuntimeTest : public StpikTest
+{
+protected:
+  // RuntimeNode creates a TF listener whose internal node uses the default context.
+  static void SetUpTestSuite() {rclcpp::init(0, nullptr);}
+  static void TearDownTestSuite() {rclcpp::shutdown();}
+
+  void exercise(bool enabled)
+  {
+    using namespace std::chrono_literals;
+    using Service = sura_manipulation_actions::srv::InjectDisturbance;
+    rclcpp::NodeOptions node_options;
+    node_options.automatically_declare_parameters_from_overrides(true);
+    node_options.parameter_overrides({
+      rclcpp::Parameter("robot_description", robot),
+      rclcpp::Parameter("world_frame", "world"), rclcpp::Parameter("base_frame", "base"),
+      rclcpp::Parameter("left_tip_frame", "left"), rclcpp::Parameter("right_tip_frame", "right"),
+      rclcpp::Parameter("left_arm_joints", std::vector<std::string>{"l"}),
+      rclcpp::Parameter("right_arm_joints", std::vector<std::string>{"r"}),
+      rclcpp::Parameter("task_ids", std::vector<std::string>{"left_pose", "robot_nominal"}),
+      rclcpp::Parameter("tasks.left_pose.plugin", "task_priority_kinematic_control/FramePoseTask"),
+      rclcpp::Parameter("tasks.left_pose.frame_id", "left"),
+      rclcpp::Parameter("tasks.robot_nominal.plugin", "task_priority_kinematic_control/RobotNominalTask"),
+      rclcpp::Parameter("tasks.robot_nominal.priority", 10.0),
+      rclcpp::Parameter("navigator_topic", "/j3/navigation"),
+      rclcpp::Parameter("joint_states_topic", "/j3/joints"),
+      rclcpp::Parameter("base_command_topic", "/j3/base_command"),
+      rclcpp::Parameter("left_arm_command_topic", "/j3/left_arm_command"),
+      rclcpp::Parameter("right_arm_command_topic", "/j3/right_arm_command"),
+      rclcpp::Parameter("rate_hz", 200.0)});
+    if (enabled) {
+      node_options.append_parameter_override("disturbance.enabled", true);
+      node_options.append_parameter_override("disturbance.kinematic", true);
+    }
+    auto runtime = std::make_shared<RuntimeNode>(node_options);
+    auto peer = std::make_shared<rclcpp::Node>("disturbance_test");
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(runtime);
+    executor.add_node(peer);
+    auto client = peer->create_client<Service>("/task_priority_runtime/inject_disturbance");
+    auto request = std::make_shared<Service::Request>();
+    request->mode = "in_manifold";
+    request->duration = 0.3;
+    request->trigger_progress = 0.4;
+    request->tangent_norm = 0.15;
+    request->seed = 7;
+
+    ASSERT_TRUE(client->wait_for_service(2s));
+    auto armed = client->async_send_request(request);
+    ASSERT_EQ(executor.spin_until_future_complete(armed, 2s), rclcpp::FutureReturnCode::SUCCESS);
+    const auto response = armed.get();
+    ASSERT_EQ(response->accepted, enabled) << response->message;
+    if (!enabled) {
+      EXPECT_NE(response->message.find("disabled"), std::string::npos);
+      return;
+    }
+
+    auto navigator = peer->create_publisher<sura_msgs::msg::Navigator>("/j3/navigation", 10);
+    auto joints = peer->create_publisher<sensor_msgs::msg::JointState>("/j3/joints", 10);
+    auto publisher = peer->create_publisher<DisturbanceAnchor>(
+      "/task_priority/check_cartesian_trajectory/disturbance/anchor", 1);
+    auto anchor = disturbance_anchor(goal(0.0, 0.0));
+    anchor.id = response->id;
+    anchor.progress = 0.39;
+    sensor_msgs::msg::JointState observed;
+    observed.name = {"l", "r"};
+    observed.position = {0.0, 0.0};
+    DisturbanceResult::ConstSharedPtr result;
+    size_t results = 0;
+    const auto qos = rclcpp::QoS(1).reliable().transient_local();
+    auto subscription = peer->create_subscription<DisturbanceResult>(
+      "/task_priority_runtime/disturbance_result", qos,
+      [&](DisturbanceResult::ConstSharedPtr message) {result = std::move(message); ++results;});
+    bool state_ready = false;
+    auto task_state = peer->create_subscription<msg::TaskState>(
+      "/task_priority/tasks/left_pose/state", rclcpp::QoS(1).best_effort(),
+      [&](msg::TaskState::ConstSharedPtr message) {
+        state_ready = message->active && message->has_frame_pose;
+      });
+    auto timer = peer->create_wall_timer(10ms, [&] {
+        navigator->publish(sura_msgs::msg::Navigator());
+        joints->publish(observed);
+        publisher->publish(anchor);
+      });
+    const auto discovery_deadline = std::chrono::steady_clock::now() + 5s;
+    while ((!state_ready || publisher->get_subscription_count() == 0 ||
+      subscription->get_publisher_count() == 0) && std::chrono::steady_clock::now() < discovery_deadline)
+    {executor.spin_once(10ms);}
+    ASSERT_TRUE(state_ready);
+    ASSERT_GT(publisher->get_subscription_count(), 0u);
+    ASSERT_GT(subscription->get_publisher_count(), 0u);
+    const auto before_trigger = std::chrono::steady_clock::now() + 300ms;
+    while (std::chrono::steady_clock::now() < before_trigger) {executor.spin_once(10ms);}
+    ASSERT_FALSE(result);
+    anchor.progress = 0.4;
+    const auto triggered = std::chrono::steady_clock::now();
+    while (!result && std::chrono::steady_clock::now() - triggered < 5s) {executor.spin_once(10ms);}
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->id, response->id);
+    EXPECT_FALSE(result->infeasible) << result->reason;
+    EXPECT_DOUBLE_EQ(result->trigger_progress, 0.4);
+    EXPECT_NEAR(result->tangent_norm, 0.15, 1e-5);
+    EXPECT_GE(std::chrono::steady_clock::now() - triggered, 290ms);
+    const auto after_trigger = std::chrono::steady_clock::now() + 300ms;
+    while (std::chrono::steady_clock::now() < after_trigger) {executor.spin_once(10ms);}
+    EXPECT_EQ(results, 1u);
+
+    // A late subscriber still receives that one terminal result.
+    DisturbanceResult::ConstSharedPtr late;
+    auto latched = peer->create_subscription<DisturbanceResult>(
+      "/task_priority_runtime/disturbance_result", qos,
+      [&](DisturbanceResult::ConstSharedPtr message) {late = std::move(message);});
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!late && std::chrono::steady_clock::now() < deadline) {executor.spin_once(10ms);}
+    ASSERT_TRUE(late);
+    EXPECT_EQ(late->id, result->id);
+  }
+};
+
+TEST_F(DisturbanceRuntimeTest, DisabledServiceRejectsRequest) {exercise(false);}
+TEST_F(DisturbanceRuntimeTest, FiresOnceAtProgressAndLatchesResult) {exercise(true);}
+
 // Facing fixture: both tools on the world X axis; the left prismatic joint changes the distance.
 class FacingStpikTest : public StpikTest
 {
@@ -273,6 +494,34 @@ protected:
   std::shared_ptr<EndEffectorsFacingTask> facing;
   std::shared_ptr<RobotNominalTask> nominal;
 };
+
+TEST_F(FacingStpikTest, DisturbanceUsesFrozenFacingReferenceWithFixedBase)
+{
+  const auto goal = facing_goal();
+  auto anchor = disturbance_anchor(goal, true);
+  anchor.pose_task.clear();
+  anchor.facing_tasks = {"facing"};
+  namespace facing_geometry = sura_manipulation_actions::facing;
+  const facing_geometry::PureAxis left{0, 1.0}, right{0, -1.0};
+  const facing_geometry::Reference target{left.vector(), right.vector(), std::acos(-1.0), 0.09};
+  facing_geometry::Path path;
+  std::string reason;
+  ASSERT_TRUE(path.init({{0.0, target}, {1.0, target}}, reason)) << reason;
+  anchor.facing_target = facing_geometry::referenceMessage(left, right, path, 0.0, 0.0);
+  anchor.command.activation = goal.nominal_activation;
+  DisturbanceRequest request;
+  request.mode = "off_manifold";
+  request.normal_norm = 0.15;
+  request.seed = 7;
+
+  DisturbancePlanner planner(snapshot(), anchor, options);
+  const auto plan = planner.plan(request, false);
+  DisturbanceResult result;
+  planner.measure(plan.path.back(), result);
+  EXPECT_NEAR(result.normal_norm, request.normal_norm, 1e-8);
+  EXPECT_NEAR(result.tangent_norm, 0.0, 1e-8);
+  EXPECT_EQ(result.delta_base, (std::array<double, 6>{}));
+}
 
 TEST_F(FacingStpikTest, SimulatesTheFacingPathWithTheMaskedRobotNominal)
 {

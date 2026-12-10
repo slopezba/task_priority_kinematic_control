@@ -2,6 +2,7 @@
 #include "task_priority_kinematic_control/core/posture_action.hpp"
 
 #include "task_priority_kinematic_control/core/stpik_check_io.hpp"
+#include "task_priority_kinematic_control/core/disturbance_io.hpp"
 
 #include "task_priority_kinematic_control/core/pose_task_io.hpp"
 #include "task_priority_kinematic_control/core/cartesian_execution_io.hpp"
@@ -214,6 +215,7 @@ private:
   rclcpp::TimerBase::SharedPtr trajectory_result_timer_;
   // Destroy the checker before any captured host state.
   StpikCheckIO stpik_check_io_;
+  DisturbanceIO disturbance_io_;
   std::unique_ptr<PostureAction> posture_action_;
 
 };

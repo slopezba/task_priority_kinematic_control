@@ -69,6 +69,8 @@ add_library(${core_target} SHARED
   src/core/stpik_snapshot.cpp
   src/core/local_prediction.cpp
   src/core/recovery_diagnostics.cpp
+  src/core/disturbance.cpp
+  src/core/disturbance_io.cpp
   src/core/progress_reference.cpp
   src/core/exploration_strategy.cpp
   src/core/stpik_check.cpp

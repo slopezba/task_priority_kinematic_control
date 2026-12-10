@@ -1,0 +1,148 @@
+#pragma once
+
+#include "task_priority_kinematic_control/core/disturbance.hpp"
+#include "task_priority_kinematic_control/core/stpik_check_io.hpp"
+#include "sura_manipulation_actions/msg/disturbance_status.hpp"
+
+#include <atomic>
+#include <future>
+#include <functional>
+#include <mutex>
+#include <optional>
+
+namespace task_priority_kinematic_control
+{
+
+class DisturbanceIO
+{
+public:
+  using Service = sura_manipulation_actions::srv::InjectDisturbance;
+  using Status = sura_manipulation_actions::msg::DisturbanceStatus;
+
+  template<class NodeT>
+  void configure(NodeT * node, bool isolated, std::mutex & mutex, WholeBodyState & state,
+    std::shared_ptr<WholeBodyModel> & model, KinematicsBackendPtr & backend,
+    HierarchySolver & solver, std::unique_ptr<TaskManager> & manager, std::function<bool()> ready)
+  {
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.read_only = true;
+    if (!node->has_parameter("disturbance.enabled")) {
+      node->template declare_parameter<bool>("disturbance.enabled", false, descriptor);
+    }
+    const bool enabled = node->get_parameter("disturbance.enabled").as_bool();
+    if (!node->has_parameter("disturbance.kinematic")) {
+      node->template declare_parameter<bool>("disturbance.kinematic", false, descriptor);
+    }
+    const bool kinematic = enabled && node->get_parameter("disturbance.kinematic").as_bool();
+    if (kinematic && !isolated) {
+      throw std::invalid_argument("disturbance.kinematic is only available in task_priority_runtime");
+    }
+
+    timer_.reset();
+    subscriber_.reset();
+    service_.reset();
+    std::scoped_lock lock(mutex);
+    enabled_ = enabled;
+    kinematic_ = kinematic;
+    mutex_ = &mutex;
+    state_ = &state;
+    model_ = &model;
+    backend_ = &backend;
+    solver_ = &solver;
+    manager_ = &manager;
+    ready_ = std::move(ready);
+    options_ = [node]() {return StpikCheckIO::read_options(node);};
+    service_ = node->template create_service<Service>("~/inject_disturbance",
+      [this](const Service::Request::SharedPtr request, Service::Response::SharedPtr response) {
+        call(*request, *response);
+      });
+    if (!enabled) {return;}
+
+    const std::string transport = "task_priority/check_cartesian_trajectory/disturbance";
+    status_pub_ = rclcpp::create_publisher<Status>(node, transport + "/status",
+      rclcpp::QoS(1).reliable().transient_local());
+    result_pub_ = rclcpp::create_publisher<DisturbanceResult>(node, "~/disturbance_result",
+      rclcpp::QoS(1).reliable().transient_local());
+    subscriber_ = node->template create_subscription<DisturbanceAnchor>(
+      transport + "/anchor", rclcpp::QoS(1).reliable(),
+      [this](DisturbanceAnchor::ConstSharedPtr anchor) {receive(*anchor);});
+    timer_ = node->create_wall_timer(std::chrono::milliseconds(10), [this] {poll();});
+    simulated_command_ = Eigen::VectorXd::Zero(model->total_dofs());
+  }
+
+  // Called under the host's existing state mutex. Uses only pre-sized data
+  // and never touches a ROS endpoint or a cloned backend.
+  void simulate(WholeBodyState &, int64_t now_ns);
+  void command(const WholeBodyState &, const TaskManager &, Eigen::VectorXd & velocity);
+  bool owns_simulated_state() const {return simulated_;}
+  void reset_simulation()
+  {
+    simulated_ = false;
+    interrupt();
+  }
+  void remember_simulated_command(const Eigen::VectorXd & velocity)
+  {
+    if (simulated_) {simulated_command_ = velocity;}
+  }
+  void stop_simulated_command()
+  {
+    if (simulated_) {simulated_command_.setZero();}
+  }
+  void interrupt()
+  {
+    if (holding_) {end_ = End::Changed;}
+  }
+
+private:
+  using Clock = std::chrono::steady_clock;
+  enum class End { None, Reached, Unsafe, Hierarchy, Timeout, Unavailable, Changed };
+  struct Prepared
+  {
+    std::unique_ptr<DisturbancePlanner> planner;
+    DisturbancePlan plan;
+    std::string reason;
+  };
+
+  void call(const Service::Request &, Service::Response &);
+  void receive(const DisturbanceAnchor &);
+  void poll();
+  void capture();
+  void finish(const std::string & reason, bool canceled, bool infeasible);
+  bool start(Prepared &);
+
+  bool enabled_ = false, kinematic_ = false;
+  std::mutex * mutex_ = nullptr;
+  WholeBodyState * state_ = nullptr;
+  std::shared_ptr<WholeBodyModel> * model_ = nullptr;
+  KinematicsBackendPtr * backend_ = nullptr;
+  HierarchySolver * solver_ = nullptr;
+  std::unique_ptr<TaskManager> * manager_ = nullptr;
+  std::function<bool()> ready_;
+  std::function<StpikOptions()> options_;
+
+  // ROS callbacks are serialized by the default mutually exclusive group.
+  uint64_t id_ = 0;
+  std::optional<Service::Request> request_;
+  std::optional<DisturbanceAnchor> anchor_;
+  Clock::time_point last_anchor_, capture_at_;
+  DisturbanceResult result_;
+  std::shared_ptr<std::atomic_bool> canceled_;
+  std::future<Prepared> worker_;
+  std::unique_ptr<DisturbancePlanner> planner_;
+  const KinematicsBackend * captured_backend_ = nullptr;
+
+  // Access to application state is serialized by the host mutex.
+  bool holding_ = false, simulated_ = false, moved_ = false;
+  int64_t start_ns_ = 0;
+  DisturbancePlan plan_;
+  End end_ = End::None;
+  Eigen::VectorXd simulated_command_;
+
+  rclcpp::Publisher<Status>::SharedPtr status_pub_;
+  rclcpp::Publisher<DisturbanceResult>::SharedPtr result_pub_;
+  rclcpp::Subscription<DisturbanceAnchor>::SharedPtr subscriber_;
+  rclcpp::Service<Service>::SharedPtr service_;
+  rclcpp::TimerBase::SharedPtr timer_;
+};
+
+}  // namespace task_priority_kinematic_control

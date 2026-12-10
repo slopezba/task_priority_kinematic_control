@@ -136,6 +136,10 @@ private:
     const std::vector<std::shared_ptr<TaskBase>> &, const std::string & streamed_pose, const std::vector<std::string> & streamed_facing);
 };
 
+// Spatial world angular rates and controller joint order, as in prediction.
+bool integrate_kinematic_state(
+  const WholeBodyModel &, const Eigen::VectorXd & velocity, double step, WholeBodyState &);
+
 class StpikCheck
 {
 public:

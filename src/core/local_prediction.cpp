@@ -188,10 +188,6 @@ public:
     if (const auto * frame = dynamic_cast<const FramePoseTask *>(selected->get())) {
       activation_ = frame->activation();
     }
-    scales_ = Vector::Constant(start.model->total_dofs(), p_.angle_scale);
-    for (size_t i = 0; i < start.model->base_dofs(); ++i) {
-      if (start.model->active_base_dofs()[i] < 3) {scales_(i) = p_.position_scale;}
-    }
     if (!p_.incumbent.progress.empty()) {
       if (p_.incumbent.progress.size() < 2 ||
         p_.incumbent.progress.size() != p_.incumbent.joints.points.size() ||
@@ -206,8 +202,8 @@ public:
     if (!joints.empty() && joints.size() != names_.size()) {
       throw std::invalid_argument("Joint metadata must use controller joint order");
     }
+    scales_ = recoveryScales(*start.model, joints, p_.position_scale, p_.angle_scale);
     for (size_t j = 0; j < joints.size(); ++j) {
-      if (joints[j].prismatic) {scales_(start.model->base_dofs() + j) = p_.position_scale;}
       if (joints[j].continuous) {continuous_.push_back(j);}
     }
     global.unwrapContinuous(continuous_);

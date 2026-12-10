@@ -1,3 +1,4 @@
+#include "task_priority_kinematic_control/tasks/self_collision_avoidance_task.hpp"
 #include "task_priority_kinematic_control/core/task_manager.hpp"
 
 #include "task_priority_kinematic_control/tasks/pose_task_common.hpp"
@@ -104,6 +105,14 @@ bool TaskManager::arm_motion_stopped() const
 {
   return std::any_of(computations_.begin(), computations_.end(),
     [](const TaskComputation & c) {return c.stop_arm_motion;});
+}
+
+bool TaskManager::collision_clearance_safe() const
+{
+  return std::all_of(tasks_.begin(), tasks_.end(), [](const auto & task) {
+    const auto * collision = dynamic_cast<const SelfCollisionAvoidanceTask *>(task.get());
+    return !collision || !collision->enabled() || collision->disturbance_safe();
+  });
 }
 
 bool TaskManager::set_task_pose_feedforward_option(const std::string & task_id,

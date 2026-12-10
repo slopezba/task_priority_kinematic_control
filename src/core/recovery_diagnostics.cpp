@@ -5,8 +5,28 @@
 #include <algorithm>
 #include <limits>
 
+#include "task_priority_kinematic_control/core/whole_body_model.hpp"
+
 namespace task_priority_kinematic_control
 {
+
+Eigen::VectorXd recoveryScales(const WholeBodyModel & model, const std::vector<JointMetadata> & joints,
+  double position_scale, double angle_scale)
+{
+  Eigen::VectorXd scales = Eigen::VectorXd::Constant(model.total_dofs(), angle_scale);
+  for (size_t i = 0; i < model.base_dofs(); ++i) {
+    if (model.active_base_dofs()[i] < 3) {scales(i) = position_scale;}
+  }
+  for (size_t i = 0; i < joints.size(); ++i) {
+    if (joints[i].prismatic) {scales(model.base_dofs() + i) = position_scale;}
+  }
+  return scales;
+}
+
+Eigen::VectorXd recoveryTangent(const Eigen::MatrixXd & basis, const Eigen::VectorXd & value)
+{
+  return basis * (basis.transpose() * value);
+}
 
 RecoveryDiagnostics recoveryDiagnostics(
   const Eigen::MatrixXd & jacobian, const Eigen::VectorXd & e_h,
@@ -14,7 +34,7 @@ RecoveryDiagnostics recoveryDiagnostics(
   const Eigen::MatrixXd & basis)
 {
   const double nan = std::numeric_limits<double>::quiet_NaN();
-  const Eigen::VectorXd e_t = basis * (basis.transpose() * e_g);
+  const Eigen::VectorXd e_t = recoveryTangent(basis, e_g);
   const double e_g_norm = e_g.norm();
   const double e_t_norm = e_t.norm();
   RecoveryDiagnostics out{
