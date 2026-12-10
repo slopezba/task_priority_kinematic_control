@@ -74,6 +74,8 @@ struct PreventiveMargin
 {
   double deficit = 0.0;
   Eigen::RowVectorXd gradient;
+  // Signed distance to activation, divided by the same width as deficit.
+  double activation_margin = 0.0;
 };
 
 struct PostureSafetyCosts

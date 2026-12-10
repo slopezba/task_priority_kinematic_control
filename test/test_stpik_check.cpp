@@ -133,14 +133,41 @@ protected:
                 << report.candidates << "," << report.compute_seconds << std::endl;
       if (const char * path = std::getenv("SURA_LOCAL_PLANNER_CSV")) {
         std::ofstream csv(path,std::ios::app);
+        const auto write_prefix = [&] {
+          csv << name << ',' << explore << ',' << report.code << ',' << report.compute_seconds << ',';
+        };
+        const auto write_diagnostics = [&](const auto & d) {
+          csv << ',' << d.e_h_norm << ',' << d.e_g_norm << ',' << d.e_t_norm << ','
+              << d.e_n_norm << ',' << d.operational_coupling << ',' << d.progress_predictor
+              << ',' << d.d_rec << ',' << d.rho << ',' << d.r_g << ',' << d.sigma_min;
+        };
         for (const auto & step : report.trace) {
-          csv << name << ',' << explore << ',' << report.code << ',' << report.compute_seconds << ','
-              << step.elapsed << ',' << step.progress << ',' << step.confirmed_progress << ','
+          write_prefix();
+          csv << step.elapsed << ',' << step.progress << ',' << step.confirmed_progress << ','
               << step.configuration_error << ',' << step.hierarchy_rank << ',' << step.clearance;
           for (double e : step.cartesian_error) {csv << ',' << e;}
           csv << ',';
           for (const auto & id : step.active_constraints) {csv << id << ' ';}
-          csv << '\n';
+          write_diagnostics(step);
+          csv << ",trace,," << report.selected_strategy << ",\n";
+        }
+        // Decision and candidate rows leave unavailable trace columns empty.
+        const std::string empty_trace(12, ',');
+        write_prefix();
+        csv << "0," << request.prediction.start_progress << std::string(11, ',');
+        write_diagnostics(report.decision_diagnostics);
+        csv << ",decision,,,\n";
+        for (size_t i = 0; i < report.explored_paths.size(); ++i) {
+          const auto & candidate = report.explored_paths[i];
+          const auto write_endpoint = [&](const auto & diagnostics, const char * kind) {
+            write_prefix();
+            csv << empty_trace;
+            write_diagnostics(diagnostics);
+            csv << ',' << kind << ',' << i << ',' << candidate.strategy << ','
+                << candidate.mean_progress_rate_sign << '\n';
+          };
+          write_endpoint(candidate.first_diagnostics, "candidate_first");
+          write_endpoint(candidate.last_diagnostics, "candidate_last");
         }
       }
       return report;
@@ -377,6 +404,7 @@ TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothToolsWithoutAP
   const auto result = predict_local_segment(snapshot(), request, options, {}, &visualize);
   ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
   EXPECT_EQ(result.selected_strategy, "nominal");
+  EXPECT_DOUBLE_EQ(result.segment_cost, result.continuation_cost);
   EXPECT_EQ(result.candidates, 1u);
   EXPECT_NEAR(result.segment.progress.back(), 0.1, 1e-12);
   EXPECT_EQ(result.prefix_rank, 2u);
@@ -384,6 +412,18 @@ TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothToolsWithoutAP
   EXPECT_NEAR(result.base_pose.position.x, 0.0, 1e-12);
   ASSERT_FALSE(result.trace.empty());
   const auto & first = result.trace.front();
+  EXPECT_DOUBLE_EQ(result.decision_diagnostics.d_rec, result.null_space_dimension);
+  EXPECT_DOUBLE_EQ(result.decision_diagnostics.e_g_norm, first.e_g_norm);
+  EXPECT_DOUBLE_EQ(first.e_g_norm, 0.0);
+  EXPECT_TRUE(std::isnan(first.rho));
+  EXPECT_DOUBLE_EQ(first.e_t_norm, 0.0);
+  EXPECT_DOUBLE_EQ(first.progress_predictor, 0.0);
+  EXPECT_TRUE(std::isfinite(first.e_h_norm));
+  EXPECT_TRUE(std::isfinite(first.e_n_norm));
+  EXPECT_TRUE(std::isfinite(first.operational_coupling));
+  EXPECT_TRUE(std::isfinite(first.sigma_min));
+  // The maximum-distance guard uses the unshifted tools (0.09 m apart).
+  EXPECT_NEAR(first.r_g, (0.125 - 0.09) / request.prediction.position_scale, 1e-12);
   EXPECT_NEAR(first.right_tool_pose.position.x - first.tip_pose.position.x, 0.13, 1e-12);
   EXPECT_TRUE(result.explored_paths.empty());
   EXPECT_FALSE(visualize);
@@ -413,6 +453,10 @@ TEST_F(FacingPredictionTest, ExtendsExploredAndAcceptedToolPathsUntilRejoin)
   for (const auto & candidate : paths.explored_paths) {
     EXPECT_TRUE(candidate.rejoined) << candidate.strategy << ", cost=" << candidate.cost;
     EXPECT_EQ(candidate.poses.size(), candidate.right_poses.size());
+    EXPECT_TRUE(std::isfinite(candidate.first_diagnostics.sigma_min));
+    EXPECT_TRUE(std::isfinite(candidate.last_diagnostics.e_g_norm));
+    EXPECT_DOUBLE_EQ(candidate.first_diagnostics.d_rec, 0.0);
+    EXPECT_DOUBLE_EQ(candidate.mean_progress_rate_sign, 1.0);
   }
   ASSERT_GT(paths.left_path.poses.size(), result.trace.size());
   ASSERT_EQ(paths.left_path.poses.size(), paths.right_path.poses.size());
@@ -1395,6 +1439,7 @@ TEST_F(StpikTest, LocalForwardPostureRecoversWithoutSlowingCartesianProgress)
   EXPECT_EQ(result.prefix_rank + result.null_space_dimension, model->total_dofs());
   EXPECT_EQ(result.blocking_task, "left_pose");
   EXPECT_EQ(result.blocking_reason, "largest_normalized_prefix_error");
+  EXPECT_NEAR(result.decision_diagnostics.progress_predictor, -60.0, 1e-8);
 }
 
 TEST_F(StpikTest, LocalCostGradientTracksSuccessByName)
@@ -1416,6 +1461,22 @@ TEST_F(StpikTest, LocalCostGradientTracksSuccessByName)
   EXPECT_EQ(result.explored_paths.back().strategy, result.selected_strategy);
   EXPECT_DOUBLE_EQ(result.explored_paths.back().cost, result.segment_cost);
   EXPECT_DOUBLE_EQ(result.explored_paths.back().rho, result.rho.front());
+  const auto & diagnostics = result.decision_diagnostics;
+  EXPECT_DOUBLE_EQ(diagnostics.d_rec, result.null_space_dimension);
+  EXPECT_NEAR(diagnostics.e_g_norm, 0.6, 1e-12);
+  EXPECT_NEAR(diagnostics.e_t_norm, diagnostics.e_g_norm, 1e-12);
+  EXPECT_NEAR(diagnostics.e_n_norm, 0.0, 1e-12);
+  EXPECT_NEAR(diagnostics.rho, 1.0, 1e-12);
+  EXPECT_TRUE(std::isfinite(diagnostics.e_h_norm));
+  EXPECT_TRUE(std::isfinite(diagnostics.operational_coupling));
+  EXPECT_DOUBLE_EQ(diagnostics.progress_predictor, 0.0);
+  EXPECT_TRUE(std::isnan(diagnostics.r_g));
+  ASSERT_FALSE(result.trace.empty());
+  const auto & candidate = result.explored_paths.back();
+  EXPECT_DOUBLE_EQ(candidate.mean_progress_rate_sign, 0.0);
+  EXPECT_DOUBLE_EQ(candidate.first_diagnostics.e_g_norm, result.trace.front().e_g_norm);
+  EXPECT_DOUBLE_EQ(candidate.last_diagnostics.e_g_norm, result.trace.back().e_g_norm);
+  EXPECT_TRUE(std::isfinite(candidate.last_diagnostics.sigma_min));
 }
 
 TEST_F(StpikTest, LocalAdaptiveSearchReordersOnlyEnabledStrategies)
@@ -1497,6 +1558,8 @@ TEST_F(StpikTest, LocalBlockingDiagnosticsSurviveRejectionAtTheCapturedState)
   EXPECT_EQ(result.prefix_rank + result.null_space_dimension, model->total_dofs());
   EXPECT_FALSE(result.projected_singular_values.empty());
   EXPECT_EQ(result.rho.size(), 7u);
+  EXPECT_TRUE(std::isfinite(result.decision_diagnostics.sigma_min));
+  EXPECT_LT(result.decision_diagnostics.r_g, 0.0);
 }
 
 TEST_F(StpikTest, LocalBlockingUsesTheSmallestActiveMarginAcrossPriorities)

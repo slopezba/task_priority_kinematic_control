@@ -809,7 +809,7 @@ std::vector<PreventiveMargin> StpikTaskAccess::facing_preventive_margins(
     *cost = band->active() ? active_penalty * (1.0 + depth * depth) : proximity * proximity;
     return {};
   }
-  return {{deficit, gradient / width}};
+  return {{deficit, gradient / width, (band->activate_at() - value) / width}};
 }
 
 std::vector<PreventiveMargin> StpikTaskAccess::preventive_margins(
@@ -820,7 +820,8 @@ std::vector<PreventiveMargin> StpikTaskAccess::preventive_margins(
   const auto add = [&](double distance, double activation, double release,
       const Eigen::RowVectorXd & gradient) {
       const double width = std::max(release - activation, 1e-6);
-      out.push_back({(release - distance) / width, -gradient / width});
+      out.push_back({(release - distance) / width, -gradient / width,
+        (distance - activation) / width});
     };
   if (const auto * limits = dynamic_cast<const JointLimitsTask *>(&task)) {
     for (Eigen::Index j = 0; j < limits->lower_limits_.size(); ++j) {

@@ -1,5 +1,6 @@
 #include "task_priority_kinematic_control/core/exploration_strategy.hpp"
 #include "task_priority_kinematic_control/core/progress_reference.hpp"
+#include "task_priority_kinematic_control/core/recovery_diagnostics.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 
 #include <gtest/gtest.h>
@@ -14,6 +15,49 @@ namespace task_priority_kinematic_control
 namespace
 {
 namespace sm = sura_manipulation_actions;
+
+TEST(RecoveryDiagnosticsTest, SplitsTheErrorAndMeasuresCouplingAndProgress)
+{
+  Eigen::Matrix<double, 2, 3> jacobian;
+  jacobian << 0.0, 3.0, 0.0,
+    2.0, 0.0, 0.0;
+  const Eigen::Vector3d basis = Eigen::Vector3d::UnitZ();
+  const Eigen::Vector3d derivative(5.0, 7.0, 2.0);
+  const Eigen::Vector3d tangent(0.0, 0.0, 4.0);
+  const auto along = recoveryDiagnostics(jacobian, jacobian * tangent, tangent, derivative, basis);
+  EXPECT_NEAR(along.e_n_norm, 0.0, 1e-12);
+  EXPECT_NEAR(along.rho, 1.0, 1e-12);
+  EXPECT_DOUBLE_EQ(along.progress_predictor, 8.0);
+  EXPECT_EQ(along.d_rec, 1);
+  EXPECT_NEAR(along.sigma_min, 2.0, 1e-12);
+  EXPECT_DOUBLE_EQ(along.e_h_norm, 0.0);
+  EXPECT_DOUBLE_EQ(along.e_g_norm, 4.0);
+  EXPECT_DOUBLE_EQ(along.operational_coupling, 0.0);
+
+  const Eigen::Vector3d normal(1.0, -2.0, 0.0);
+  const auto across = recoveryDiagnostics(jacobian, jacobian * normal, normal, derivative, basis);
+  EXPECT_NEAR(across.e_t_norm, 0.0, 1e-12);
+  EXPECT_NEAR(across.rho, 0.0, 1e-12);
+  EXPECT_NEAR(across.operational_coupling, across.e_n_norm * across.e_n_norm, 1e-12);
+  EXPECT_DOUBLE_EQ(across.progress_predictor, 0.0);
+
+  const auto retreat =
+    recoveryDiagnostics(jacobian, jacobian * normal, normal - tangent, derivative, basis);
+  EXPECT_DOUBLE_EQ(retreat.progress_predictor, -8.0);
+  EXPECT_NEAR(retreat.operational_coupling, normal.squaredNorm(), 1e-12);
+}
+
+TEST(RecoveryDiagnosticsTest, ReportsUndefinedRatiosAndEmptySpectra)
+{
+  const Eigen::Vector2d zero = Eigen::Vector2d::Zero();
+  const auto empty = recoveryDiagnostics(
+    Eigen::MatrixXd(0, 2), Eigen::VectorXd(0), zero, zero, Eigen::Matrix2d::Identity());
+  EXPECT_TRUE(std::isnan(empty.rho));
+  EXPECT_TRUE(std::isnan(empty.sigma_min));
+  EXPECT_EQ(empty.d_rec, 2);
+  EXPECT_DOUBLE_EQ(empty.operational_coupling, 0.0);
+  EXPECT_DOUBLE_EQ(empty.progress_predictor, 0.0);
+}
 
 class FramePoseReferenceTest : public testing::Test
 {

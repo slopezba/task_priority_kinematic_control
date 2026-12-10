@@ -1,6 +1,7 @@
 #include "task_priority_kinematic_control/core/local_prediction.hpp"
 #include "task_priority_kinematic_control/core/exploration_strategy.hpp"
 #include "task_priority_kinematic_control/core/progress_reference.hpp"
+#include "task_priority_kinematic_control/core/recovery_diagnostics.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
@@ -22,6 +23,14 @@ using Vector = Eigen::VectorXd;
 
 const std::vector<std::string> default_strategies{"nominal", "physical_progress", "axis"};
 
+void unsetDiagnostics(sm::msg::RecoveryDiagnostics & message)
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  message.e_h_norm = message.e_g_norm = message.e_t_norm = message.e_n_norm = nan;
+  message.operational_coupling = message.progress_predictor = message.d_rec = nan;
+  message.rho = message.r_g = message.sigma_min = nan;
+}
+
 geometry_msgs::msg::Pose poseMessage(const Eigen::Isometry3d & pose)
 {
   geometry_msgs::msg::Pose out;
@@ -36,10 +45,20 @@ geometry_msgs::msg::Pose poseMessage(const Eigen::Isometry3d & pose)
   return out;
 }
 
+struct RecoverySample
+{
+  Eigen::MatrixXd jacobian, basis;
+  Vector e_h;
+  WholeBodyState state;
+  double progress;
+  double r_g;
+};
+
 struct ExploredPath
 {
   sm::msg::LocalCandidatePath path;
   std::optional<StpikSnapshot> endpoint;
+  std::optional<RecoverySample> first_diagnostics, last_diagnostics;
   double progress = 0.0;
   double rate = 0.0;
 };
@@ -50,6 +69,7 @@ struct Trial
   StpikAction::Result report;
   std::string strategy;
   Eigen::MatrixXd initial_basis;
+  std::vector<RecoverySample> diagnostics;
   double exploration_cost = 0;
   double first_error = 0.0;
   size_t path_index = 0;
@@ -312,6 +332,7 @@ public:
       // Exploration has its own budget. This replay is bounded by the check timeout.
       auto validated = simulate(best.segment, {}, best.strategy, RolloutMode::Validate);
       best.report = std::move(validated.report);
+      best.diagnostics = std::move(validated.diagnostics);
       best.rejoined = validated.rejoined;
       if (!std::isfinite(validated.cost)) {
         best.cost = validated.cost;
@@ -359,6 +380,15 @@ public:
     out.rejoin_position_tolerance = options_.rejoin_position_tolerance;
     out.rejoin_orientation_tolerance = options_.rejoin_orientation_tolerance;
     if (visualize_ && facing_reference_ && out.outcome == out.SUCCESS) {selected_path_ = best.path_index;}
+    // Factor the diagnostic Jacobians after the timed search and validation.
+    if (decision_sample_) {
+      fillDiagnostics(*decision_sample_, out.decision_diagnostics);
+    } else {
+      unsetDiagnostics(out.decision_diagnostics);
+    }
+    for (size_t i = 0; i < best.diagnostics.size(); ++i) {
+      fillDiagnostics(best.diagnostics[i], out.trace[i]);
+    }
     return out;
   }
 
@@ -413,6 +443,13 @@ public:
         extend(candidate, deadline);
       }
       out.explored_paths.push_back(std::move(candidate.path));
+    }
+    for (size_t i = 0; i < explored_.size(); ++i) {
+      const auto & candidate = explored_[i];
+      if (candidate.first_diagnostics) {
+        fillDiagnostics(*candidate.first_diagnostics, out.explored_paths[i].first_diagnostics);
+        fillDiagnostics(*candidate.last_diagnostics, out.explored_paths[i].last_diagnostics);
+      }
     }
   }
 
@@ -538,12 +575,91 @@ private:
     return projectionRatio(basis, tangent(global_->sample(progress, 0), state, false));
   }
 
+  void updateRecoveryMargin(
+    double & minimum, const PreventiveMargin & margin, Eigen::Index free_dofs) const
+  {
+    // Both numerator and gradient are normalized by the preventive band width.
+    // Use the local slope in scaled, unlocked configuration coordinates for L_i.
+    if (margin.gradient.size() != scales_.size() || !std::isfinite(margin.activation_margin)) {
+      return;
+    }
+    const double slope = margin.gradient.tail(free_dofs).cwiseProduct(
+      scales_.tail(free_dofs).transpose()).norm();
+    if (std::isfinite(slope) && slope > 0.0) {
+      minimum = std::min(minimum, margin.activation_margin / slope);
+    }
+  }
+
+  RecoverySample captureRecoverySample(
+    double progress, const WholeBodyState & state, const std::vector<TaskComputation> & computations,
+    const HierarchySolver::Prefix & prefix, double margin) const
+  {
+    const Eigen::Index dofs = scales_.size() - prefix.locked_leading_dofs;
+    Eigen::Index capacity = 0;
+    for (size_t i = 0; i < cut_; ++i) {
+      if (computations[i].active) {capacity += computations[i].jacobian.rows();}
+    }
+    RecoverySample sample{
+      Eigen::MatrixXd(capacity, dofs), prefix.basis.bottomRows(dofs), Vector(capacity), state,
+      progress, std::isfinite(margin) ? margin : std::numeric_limits<double>::quiet_NaN()};
+    Eigen::Index count = 0;
+    for (size_t i = 0; i < cut_; ++i) {
+      const auto & task = computations[i];
+      if (!task.active) {continue;}
+      for (Eigen::Index row = 0; row < task.jacobian.rows(); ++row) {
+        if (task.structural_zero_rows && task.jacobian.row(row).isZero(0.0)) {continue;}
+        sample.jacobian.row(count) = task.jacobian.row(row).tail(dofs).cwiseProduct(
+          scales_.tail(dofs).transpose());
+        sample.e_h(count++) = row < task.error.size() ?
+          task.error(row) : std::numeric_limits<double>::quiet_NaN();
+      }
+    }
+    sample.jacobian.conservativeResize(count, Eigen::NoChange);
+    sample.e_h.conservativeResize(count);
+    return sample;
+  }
+
+  template<typename Message>
+  void fillDiagnostics(const RecoverySample & sample, Message & message) const
+  {
+    constexpr double step = 1e-5;
+    const double low = std::max(0.0, sample.progress - step);
+    const double high = std::min(1.0, sample.progress + step);
+    const auto before = global_->sample(low, 0.0);
+    const auto after = global_->sample(high, 0.0);
+    WholeBodyState nominal_before = sample.state;
+    nominal_before.base_position = before.pose.translation();
+    nominal_before.base_rpy = before.base.tail<3>();
+    nominal_before.joint_positions = before.joints;
+    const Eigen::Index dofs = sample.jacobian.cols();
+    const Vector derivative = tangent(after, nominal_before, false).tail(dofs) / (high - low);
+    const Vector e_g = tangent(global_->sample(sample.progress, 0.0), sample.state, false).tail(dofs);
+    const auto result = recoveryDiagnostics(sample.jacobian, sample.e_h, e_g, derivative, sample.basis);
+    message.e_h_norm = result.e_h_norm;
+    message.e_g_norm = result.e_g_norm;
+    message.e_t_norm = result.e_t_norm;
+    message.e_n_norm = result.e_n_norm;
+    message.operational_coupling = result.operational_coupling;
+    message.progress_predictor = result.progress_predictor;
+    message.d_rec = result.d_rec;
+    message.rho = result.rho;
+    message.r_g = sample.r_g;
+    message.sigma_min = result.sigma_min;
+  }
+
   void measureInitial(
     const WholeBodyState & state, const std::vector<std::shared_ptr<TaskBase>> & tasks,
     const std::vector<TaskComputation> & computations, const HierarchySolver::Prefix & prefix)
   {
     initial_basis_ = prefix.basis;
     initial_rank_ = prefix.rank;
+    double margin = std::numeric_limits<double>::infinity();
+    for (const auto & task : tasks) {
+      for (const auto & m : StpikTaskAccess::preventive_margins(*task, state)) {
+        updateRecoveryMargin(margin, m, scales_.size() - prefix.locked_leading_dofs);
+      }
+    }
+    decision_sample_ = captureRecoverySample(p_.start_progress, state, computations, prefix, margin);
     const auto collect = [&](double s) {
         if (isCanceled()) {throw std::runtime_error("Local prediction canceled");}
         rho_progress_.push_back(std::clamp(s, 0.0, 1.0));
@@ -1025,6 +1141,9 @@ private:
     std::vector<Vector> joints;
     ExploredPath explored;
     explored.path.strategy = strategy;
+    unsetDiagnostics(explored.path.first_diagnostics);
+    unsetDiagnostics(explored.path.last_diagnostics);
+    explored.path.mean_progress_rate_sign = std::numeric_limits<double>::quiet_NaN();
     size_t rejoin_sample = 1;
     sm::ToolPoses terminal_poses;
     double initial_tracking_error = 0.0, tracking_error = 0.0;
@@ -1095,14 +1214,16 @@ private:
         checkJointLimits(state, cmd);
         double clearance = std::numeric_limits<double>::infinity();
         double margin = 0.0;
+        double recovery_margin = std::numeric_limits<double>::infinity();
         std::vector<std::string> active_now;
         for (size_t i = 0; i < tasks.size(); ++i) {
           if (!tasks[i]->enabled()) {continue;}
           clearance = std::min(clearance, taskClearance(*tasks[i]));
-          if (weights_[3]) {
-            for (const auto & m : StpikTaskAccess::preventive_margins(*tasks[i], state)) {
+          for (const auto & m : StpikTaskAccess::preventive_margins(*tasks[i], state)) {
+            if (weights_[3]) {
               margin += std::pow(std::max(0.0, m.deficit), 2);
             }
+            updateRecoveryMargin(recovery_margin, m, scales_.size() - prefix.locked_leading_dofs);
           }
           PostureRegion region;
           if (i < cut_ &&
@@ -1134,6 +1255,8 @@ private:
         record.active_constraints = std::move(active_now); record.clearance = clearance;
         std::copy_n(tip_error.data(), 6, record.cartesian_error.begin());
         trace.push_back(std::move(record));
+        trial.diagnostics.push_back(captureRecoverySample(
+          phase.s, state, computations, prefix, recovery_margin));
         trial.exploration_cost += dt * weights_[5] * effort / p_.horizon;
         sum += dt * (weights_[0] * deviation.squaredNorm() + weights_[1] * terminal_cartesian +
           weights_[3] * (margin + clearanceCost(clearance)) + weights_[4] * smooth + weights_[5] * effort);
@@ -1211,6 +1334,16 @@ private:
     }
     if (validating || isCanceled()) {return trial;}
     explored.path.cost = trial.cost;
+    if (!trial.diagnostics.empty()) {
+      explored.first_diagnostics = trial.diagnostics.front();
+      explored.last_diagnostics = trial.diagnostics.back();
+      const auto & first = trial.report.trace.front();
+      const auto & last = trial.report.trace.back();
+      if (last.elapsed > first.elapsed) {
+        explored.path.mean_progress_rate_sign =
+          (last.progress > first.progress) - (last.progress < first.progress);
+      }
+    }
     explored.path.rho = std::numeric_limits<double>::quiet_NaN();
     if (!rho_.empty()) {
       const double target = std::clamp(ref.progress.front() + candidate.posture_offset, 0.0, 1.0);
@@ -1307,6 +1440,7 @@ private:
   sm::BaseCoordinates activation_ = sm::BaseCoordinates::Ones();
   Eigen::MatrixXd initial_basis_, svd_directions_;
   size_t initial_rank_ = 0;
+  std::optional<RecoverySample> decision_sample_;
   std::vector<double> rho_, rho_progress_, singular_values_;
   std::string blocking_task_, blocking_reason_;
   std::vector<uint32_t> successes_;
@@ -1382,6 +1516,7 @@ StpikAction::Result predict_local_segment(
     return decision;
   } catch (const std::exception & e) {
     StpikAction::Result out;
+    unsetDiagnostics(out.decision_diagnostics);
     const bool stopped = canceled && canceled();
     out.outcome = stopped ? out.CANCELED : out.UNAVAILABLE;
     out.code = stopped ? "CANCELED" : "PREDICTION_UNAVAILABLE";
