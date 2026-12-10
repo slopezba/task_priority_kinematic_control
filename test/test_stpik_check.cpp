@@ -9,6 +9,7 @@
 #include "task_priority_kinematic_control/tasks/self_collision_avoidance_task.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
+#include "sura_manipulation_actions/progress_nominal.hpp"
 #include <gtest/gtest.h>
 #include <rclcpp/executors/single_threaded_executor.hpp>
 #include "task_priority_kinematic_control/core/local_prediction.hpp"
@@ -1352,6 +1353,107 @@ TEST_F(StpikTest, LocalMovingPathChecksBothArms)
   EXPECT_NEAR(first.z, start.z, 1e-9);
   EXPECT_GT(local.trace.back().tip_pose.position.z, first.z);
   EXPECT_EQ(local.segment.joints.joint_names,model->all_joint_names());
+}
+
+TEST_F(StpikTest, LocalHoldAppliesOnlyInRecoveryAndCoversEveryStrategy)
+{
+  auto request = local_goal(true);
+  auto & prediction = request.prediction;
+  prediction.progress_policy = "hold";
+  const auto start = snapshot();
+  const auto healthy = predict_local_segment(start, request, options);
+  ASSERT_EQ(healthy.outcome, healthy.SUCCESS) << healthy.message;
+  EXPECT_GT(healthy.segment.progress.back(), healthy.segment.progress.front());
+
+  prediction.in_recovery = true;
+  prediction.recovery_budget = 10.0;
+  prediction.strategies = {"nominal", "physical_progress", "axis", "forward_posture",
+    "backward_posture", "free_random", "free_combination", "svd", "cost_gradient"};
+  const auto held = predict_local_segment(start, request, options);
+  ASSERT_EQ(held.outcome, held.SUCCESS) << held.message;
+  ASSERT_GT(held.candidates, 1u);
+  for (const auto & step : held.trace) {EXPECT_DOUBLE_EQ(step.progress, prediction.start_progress);}
+  for (const auto & path : held.explored_paths) {
+    EXPECT_DOUBLE_EQ(path.mean_progress_rate_sign, 0.0) << path.strategy;
+  }
+
+  prediction.explore = false;
+  const auto nominal = predict_local_segment(start, request, options);
+  ASSERT_EQ(nominal.outcome, nominal.SUCCESS) << nominal.message;
+  EXPECT_EQ(nominal.selected_strategy, "nominal");
+  EXPECT_EQ(nominal.candidates, 1u);
+  EXPECT_DOUBLE_EQ(nominal.segment.progress.back(), prediction.start_progress);
+
+  // The moving forecast has a positive outgoing tangent. The supervised
+  // recovery prefix still starts and remains at the held progress.
+  prediction.explore = true;
+  prediction.global_continuation = healthy.segment;
+  prediction.streamed_prefix = healthy.segment;
+  prediction.streamed_stamp = rclcpp::Time(start.initial_state.ros_time_ns);
+  const auto supervised = predict_local_segment(start, request, options);
+  ASSERT_EQ(supervised.outcome, supervised.SUCCESS) << supervised.message;
+  for (const auto & step : supervised.trace) {
+    EXPECT_DOUBLE_EQ(step.progress, prediction.start_progress);
+  }
+  for (const auto & point : supervised.segment.joints.points) {
+    const auto phase = sura_manipulation_actions::segmentPhase(
+      supervised.segment, sura_manipulation_actions::baseTrajectorySeconds(point.time_from_start));
+    EXPECT_DOUBLE_EQ(phase.s, prediction.start_progress);
+    EXPECT_DOUBLE_EQ(phase.rate, 0.0);
+  }
+}
+
+TEST_F(StpikTest, LocalMonotoneRemovesRetreatFromRecoverySearch)
+{
+  auto request = local_goal(true);
+  request.trajectory.start_pose.position.z -= 0.05 * (0.4 / 0.6);
+  auto & prediction = request.prediction;
+  prediction.start_progress = prediction.maximum_progress = 0.4;
+  prediction.in_recovery = true;
+  prediction.recovery_budget = 10.0;
+  prediction.strategies = {"nominal", "physical_progress"};
+  const auto start = snapshot();
+  const auto full = predict_local_segment(start, request, options);
+  ASSERT_FALSE(full.explored_paths.empty());
+  EXPECT_TRUE(std::any_of(full.explored_paths.begin(), full.explored_paths.end(),
+    [](const auto & path) {return path.mean_progress_rate_sign < 0.0;}));
+  prediction.progress_policy = "monotone";
+  const auto monotone = predict_local_segment(start, request, options);
+  ASSERT_FALSE(monotone.explored_paths.empty());
+  for (const auto & path : monotone.explored_paths) {
+    EXPECT_GE(path.mean_progress_rate_sign, 0.0) << path.strategy;
+  }
+  EXPECT_LT(monotone.candidates, full.candidates);
+}
+
+TEST_F(StpikTest, LocalNominalPredictorChecksHeldSlowedAndCruisingReferencesWithoutSearch)
+{
+  namespace sm = sura_manipulation_actions;
+  auto request = local_goal(true);
+  auto & prediction = request.prediction;
+  prediction.explore = false;
+  const auto start = snapshot();
+  const double cruising_rate = 0.5;
+  for (const double scale : {0.0, 0.5, 1.0}) {
+    SCOPED_TRACE(scale);
+    auto & continuation = prediction.global_continuation;
+    const double end = scale * cruising_rate * prediction.horizon;
+    continuation.progress = {0.0, end};
+    std::vector<sm::BaseCoordinates> base(2, sm::BaseCoordinates::Zero());
+    base.back()(2) = 0.05 * end;
+    std::string error;
+    ASSERT_TRUE(sm::buildWholeBodyNominal({0.0, prediction.horizon}, base,
+      {Eigen::Vector2d::Zero(), Eigen::Vector2d::Zero()}, model->all_joint_names(), "world",
+      continuation.joints, continuation.base, error)) << error;
+    const auto report = predict_local_segment(start, request, options);
+    ASSERT_EQ(report.outcome, report.SUCCESS) << report.message;
+    EXPECT_EQ(report.selected_strategy, "nominal");
+    EXPECT_EQ(report.candidates, 1u);
+    EXPECT_EQ(report.segment.progress, continuation.progress);
+    EXPECT_DOUBLE_EQ(report.trace.back().progress, end);
+    EXPECT_TRUE(std::isfinite(report.decision_diagnostics.e_g_norm));
+    EXPECT_TRUE(std::isfinite(report.decision_diagnostics.e_h_norm));
+  }
 }
 
 TEST_F(StpikTest, RecoveryVisualizationExtendsPastAcceptedSegment)

@@ -11,6 +11,10 @@
 
 namespace task_priority_kinematic_control
 {
+enum class ProgressPolicy {Full, Monotone, Hold};
+
+ProgressPolicy parseProgressPolicy(const std::string & name);
+
 struct ProgressProfile
 {
   double speed;
@@ -18,6 +22,9 @@ struct ProgressProfile
 
   double at(double start, double advance, double fraction, double retreat_floor) const;
 };
+
+// A held policy is passed here only while evaluating recovery candidates.
+bool applyProgressPolicy(ProgressPolicy policy, ProgressProfile & progress);
 
 struct ExplorationCandidate
 {
@@ -47,11 +54,13 @@ public:
 class PhysicalProgressStrategy final : public ExplorationStrategy
 {
 public:
-  explicit PhysicalProgressStrategy(double advance) : advance_(advance) {}
+  explicit PhysicalProgressStrategy(double advance, ProgressPolicy policy = ProgressPolicy::Full)
+  : advance_(advance), policy_(policy) {}
   void generate(const Visit & visit, const Expired & expired) const override;
 
 private:
   double advance_;
+  ProgressPolicy policy_;
 };
 
 class AxisStrategy final : public ExplorationStrategy

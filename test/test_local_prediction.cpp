@@ -236,6 +236,27 @@ TEST(ExplorationStrategyTest, GeneratesContinuationThenPhysicalGuidesAndSignedBa
   EXPECT_DOUBLE_EQ(retreat.at(0.5, 0.4, 1.0, 0.6), 0.5);
 }
 
+TEST(ExplorationStrategyTest, ProgressPolicyFiltersPhysicalRatesAndConstrainsOtherProfiles)
+{
+  const auto rates = [](ProgressPolicy policy) {
+      std::vector<double> result;
+      PhysicalProgressStrategy(0.4, policy).generate(
+        [&](const ExplorationCandidate & shot) {result.push_back(shot.progress.speed);},
+        [] {return false;});
+      return result;
+    };
+  EXPECT_EQ(rates(ProgressPolicy::Full), (std::vector<double>{1.0, 0.5, 0.0, -0.5}));
+  EXPECT_EQ(rates(ProgressPolicy::Monotone), (std::vector<double>{1.0, 0.5, 0.0}));
+  EXPECT_EQ(rates(ProgressPolicy::Hold), (std::vector<double>{0.0}));
+
+  ProgressProfile follow{1.0, true};
+  ASSERT_TRUE(applyProgressPolicy(ProgressPolicy::Hold, follow));
+  EXPECT_DOUBLE_EQ(follow.speed, 0.0);
+  EXPECT_FALSE(follow.follow_incumbent);
+  EXPECT_EQ(parseProgressPolicy(""), ProgressPolicy::Full);
+  EXPECT_THROW(parseProgressPolicy("unknown"), std::invalid_argument);
+}
+
 TEST(ExplorationStrategyTest, PreservesBudgetChecksAndZeroAdvance)
 {
   std::vector<ExplorationCandidate> candidates;

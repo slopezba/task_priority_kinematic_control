@@ -92,6 +92,7 @@ public:
     const StpikCheck::Canceled & canceled)
   : start_(std::move(snapshot)), goal_(std::move(request)), p_(goal_.prediction),
     budget_(p_.in_recovery ? p_.recovery_budget : p_.budget),
+    progress_policy_(parseProgressPolicy(p_.progress_policy)),
     options_(options), validation_options_(options), canceled_(canceled)
   {
     options_.dt = p_.dt;
@@ -270,7 +271,7 @@ public:
       [&](const ExplorationCandidate & candidate) {nominal_candidate = candidate;},
       budget_expired);
     const bool supervising = !p_.global_continuation.progress.empty();
-    const Segment continuation = supervising ? p_.global_continuation : reference(nominal_candidate.progress);
+    Segment continuation = supervising ? p_.global_continuation : reference(nominal_candidate.progress);
     if (supervising) {
       std::string error;
       if (continuation.progress.size() < 2 ||
@@ -283,6 +284,7 @@ public:
           [](double s) {return !(s >= 0.0 && s <= 1.0);}))
       {throw std::invalid_argument("Invalid timed nominal continuation: " + error);}
     }
+    constrainMonotone(continuation);
     const bool nominal_enabled =
       std::find(p_.strategies.begin(), p_.strategies.end(), "nominal") != p_.strategies.end();
     const bool inspect_only = !nominal_enabled && !supervising && !p_.in_recovery;
@@ -303,14 +305,30 @@ public:
       std::min(p_.rejoin_streak, p_.rejoin_periods - 1) + 1 : 0;
     const bool rejoining = hysteresis && rejoin_streak >= p_.rejoin_periods;
     visualize_ = recovery_required || p_.in_recovery || hysteresis;
+    recovery_progress_policy_ = progress_policy_ == ProgressPolicy::Hold && !visualize_ ?
+      ProgressPolicy::Full : progress_policy_;
     Trial best;
-    if (!hysteresis || rejoining || !nominal_feasible) {best = std::move(incumbent);}
+    if (recovery_progress_policy_ == ProgressPolicy::Hold) {
+      // The moving forecast is used for admission and rejoin. Only the held
+      // rollouts are recovery candidates.
+      explored_.clear();
+      trials_ = 0;
+      applyProgressPolicy(recovery_progress_policy_, nominal_candidate.progress);
+      continuation = reference(nominal_candidate.progress);
+      if (nominal_enabled || supervising) {
+        best = simulate(continuation, nominal_candidate, "nominal", RolloutMode::Nominal);
+      } else {
+        best = std::move(incumbent);
+      }
+    } else if (!hysteresis || rejoining || !nominal_feasible) {
+      best = std::move(incumbent);
+    }
     if (p_.explore && !rejoining && visualize_ && !expired() &&
       (!nominal_unavailable || p_.in_recovery || hysteresis))
     {
       if (!p_.adaptive && p_.strategies == default_strategies) {
         // Keep the original order and each guide's own initial basis for the default search.
-        PhysicalProgressStrategy(advance_).generate(
+        PhysicalProgressStrategy(advance_, recovery_progress_policy_).generate(
           [&](const ExplorationCandidate & candidate) {
             const Segment guide = reference(candidate.progress);
             auto shot = simulate(guide, candidate, "physical_progress", RolloutMode::Shoot);
@@ -324,10 +342,14 @@ public:
         explore(continuation, best);
       }
     }
-    if (hysteresis && !rejoining && nominal_feasible && !std::isfinite(best.cost)) {
+    if (recovery_progress_policy_ != ProgressPolicy::Hold &&
+      hysteresis && !rejoining && nominal_feasible && !std::isfinite(best.cost))
+    {
       best = std::move(incumbent);
     }
-    if (supervising && std::isfinite(best.cost) && best.strategy != "nominal" && !isCanceled()) {
+    if (supervising && std::isfinite(best.cost) &&
+      (best.strategy != "nominal" || recovery_progress_policy_ == ProgressPolicy::Hold) && !isCanceled())
+    {
       // Replay the selected, blended prefix with the controller's validation step.
       // Exploration has its own budget. This replay is bounded by the check timeout.
       auto validated = simulate(best.segment, {}, best.strategy, RolloutMode::Validate);
@@ -494,15 +516,17 @@ private:
       }
       const auto & name = p_.strategies[index];
       const ExplorationStrategy::Visit visit = [&](const ExplorationCandidate & candidate) {
-          if (candidate.progress.follow_incumbent) {
+          auto progress = candidate.progress;
+          if (!applyProgressPolicy(recovery_progress_policy_, progress)) {return;}
+          if (progress.follow_incumbent) {
             consider(simulate(continuation, candidate, name, RolloutMode::Shoot), candidate, best);
             return;
           }
-          const Segment guide = reference(candidate.progress);
+          const Segment guide = reference(progress);
           consider(simulate(guide, candidate, name, RolloutMode::Shoot), candidate, best);
         };
       if (name == "physical_progress") {
-        PhysicalProgressStrategy(advance_).generate(visit, time_up);
+        PhysicalProgressStrategy(advance_, recovery_progress_policy_).generate(visit, time_up);
       } else if (name == "axis") {
         AxisStrategy({1.0, true}, initial_basis_, p_.amplitude).generate(visit, time_up);
       } else if (name == "forward_posture" || name == "backward_posture") {
@@ -710,10 +734,30 @@ private:
     return out;
   }
 
+  void constrainMonotone(Segment & segment) const
+  {
+    if (progress_policy_ != ProgressPolicy::Monotone) {return;}
+    const bool has_rates = segment.progress_rates.size() == segment.progress.size();
+    for (size_t i = 1; i < segment.progress.size(); ++i) {
+      segment.progress[i] = std::max(segment.progress[i], segment.progress[i - 1]);
+      if (!has_rates) {continue;}
+      const double dt = sm::baseTrajectorySeconds(segment.joints.points[i].time_from_start) -
+        sm::baseTrajectorySeconds(segment.joints.points[i - 1].time_from_start);
+      // Bound the Hermite tangents by the secant on both adjacent intervals.
+      const double limit = 1.5 * (segment.progress[i] - segment.progress[i - 1]) / dt;
+      for (size_t knot : {i - 1, i}) {
+        auto & rate = segment.progress_rates[knot];
+        rate = std::isfinite(rate) ? std::clamp(rate, 0.0, limit) : 0.0;
+      }
+    }
+  }
+
   Segment reference(const ProgressProfile & profile) const
   {
     const int count = std::max(2, static_cast<int>(std::ceil(p_.horizon / options_.dt)));
-    const double low = std::max(0.0, p_.maximum_progress - p_.retreat_window);
+    const double retreat_window = progress_policy_ == ProgressPolicy::Monotone ? 0.0 :
+      p_.retreat_window;
+    const double low = std::max(0.0, p_.maximum_progress - retreat_window);
     std::vector<double> times, progress;
     std::vector<sm::BaseCoordinates> base;
     std::vector<Vector> joints;
@@ -764,7 +808,9 @@ private:
       times.push_back(t); progress.push_back(s); joints.push_back(sample.joints);
       base.push_back(base.empty() ? sample.base : sm::baseCoordinates(sample.pose, base.back()));
     }
-    return knots(times, progress, base, joints);
+    auto segment = knots(times, progress, base, joints);
+    constrainMonotone(segment);
+    return segment;
   }
 
   Vector tangent(
@@ -994,7 +1040,8 @@ private:
   void recover(ExploredPath & candidate, const StpikCheck::Canceled & canceled)
   {
     auto & endpoint = *candidate.endpoint;
-    const double nominal_rate = advance_ / p_.horizon;
+    const double nominal_rate = recovery_progress_policy_ == ProgressPolicy::Hold ?
+      0.0 : advance_ / p_.horizon;
     const double rate = facing_reference_ && candidate.rate > 0.0 ?
       std::min(nominal_rate, candidate.rate) : nominal_rate;
     const double traversal = rate > 0 ? (1.0 - candidate.progress) / rate : 0.0;
@@ -1147,7 +1194,9 @@ private:
     size_t rejoin_sample = 1;
     sm::ToolPoses terminal_poses;
     double initial_tracking_error = 0.0, tracking_error = 0.0;
-    if (p_.force_recovery && strategy != "nominal") {
+    if (p_.force_recovery &&
+      (strategy != "nominal" || recovery_progress_policy_ == ProgressPolicy::Hold))
+    {
       rollout.recovering_tracking = [&](double time) {
           return time < p_.horizon - 1e-9 &&
             tracking_error <= initial_tracking_error + options_.numerical_tolerance;
@@ -1167,7 +1216,9 @@ private:
         WholeBodyCommand & cmd) {
         const auto phase = sm::segmentPhase(ref, time);
         auto nominal = global_->sample(phase.s, phase.rate);
-        if (strategy == "nominal" && !timed_nominal_.empty()) {
+        if (strategy == "nominal" && !timed_nominal_.empty() &&
+          recovery_progress_policy_ != ProgressPolicy::Hold)
+        {
           std::string error;
           if (!timed_nominal_.sample(time, nominal, error)) {throw std::runtime_error(error);}
         }
@@ -1326,6 +1377,7 @@ private:
           if (before * after > 0.0) {rates[i] = 2.0 * before * after / (before + after);}
         }
         if (!p_.streamed_prefix.progress.empty()) {blendSplice(trial.segment);}
+        constrainMonotone(trial.segment);
       }
       const double missed = std::min(1.0, p_.start_progress + advance_) - ref.progress.back();
       trial.cost = sum / p_.horizon + weights_[2] *
@@ -1387,6 +1439,7 @@ private:
         sample.base_rates + pd * base_delta + dd * base_rate_delta, sm::BaseCoordinates::Zero(),
         joint.time_from_start);
       segment.base.points[i].accelerations.clear();
+      if (recovery_progress_policy_ != ProgressPolicy::Full) {continue;}
       segment.progress[i] += p * phase_delta + d * rate_delta;
       segment.progress_rates[i] += pd * phase_delta + dd * rate_delta;
       if (segment.progress[i] < 0.0 || segment.progress[i] > 1.0) {
@@ -1413,6 +1466,8 @@ private:
   const StpikAction::Goal goal_;
   const sm::msg::LocalPrediction & p_;
   const double budget_;
+  const ProgressPolicy progress_policy_;
+  ProgressPolicy recovery_progress_policy_ = ProgressPolicy::Full;
   std::array<double, 8> weights_{};
   StpikOptions options_;
   const StpikOptions validation_options_;
