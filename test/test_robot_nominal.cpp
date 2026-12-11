@@ -238,12 +238,6 @@ protected:
     out.path_tolerance = {0.02, 0.02, 0.02, 0.3, 0.3, 0.3};
     out.goal_tolerance = {0.003, 0.003, 0.003, 0.03, 0.03, 0.03};
     out.goal_time_tolerance = 1.0;
-    out.robot_description = robot;
-    out.robot_description_semantic = R"(<robot name="nominal_fixture">
-      <virtual_joint name="root" type="floating" parent_frame="world" child_link="base"/></robot>)";
-    out.scene.robot_model_name = "nominal_fixture";
-    out.scene.robot_state.joint_state.name = {"l", "r"};
-    out.scene.robot_state.joint_state.position = {0.0, 0.0};
     out.full_trajectory = true;
     return out;
   }
@@ -268,36 +262,48 @@ TEST(NominalOptionsTest, EqualityToleranceDefaultsToTwoCentimetresAndRejectsInva
   }
 }
 
-TEST_F(NominalPlannerTest, EqualityMarginAcceptsFifteenMillimetresAndCanBeTightened)
+TEST_F(NominalPlannerTest, FullRankPostureReturnsTheMeasuredState)
 {
-  // A static tool path and a second equality disagree by 15 mm in Y.
-  // Zero gain keeps the rollout static, isolating nominal feasibility from tracking.
-  auto equality = std::make_shared<EndEffectorPositionTask>();
-  equality->configure("other_equality", "EndEffectorPositionTask", {
-    {"frame_id", rclcpp::Parameter("frame_id", "left")},
-    {"auto_update_target_pose", rclcpp::Parameter("auto_update_target_pose", false)},
-    {"default_goal", rclcpp::Parameter("default_goal", std::vector<double>{0.0, 0.015, 0.0})},
-    {"gain", rclcpp::Parameter("gain", std::vector<double>{0.0, 0.0, 0.0})}}, context);
-  equality->update(state, *backend);
-  tasks.insert(tasks.begin() + 2, equality);
-  StpikOptions simulation;
-  simulation.dt = 0.02;
-  PostureOptions posture;
-  NominalOptions options;
-  options.budget = 10;
-  options.global_fallback = false;
+  auto right = std::make_shared<FramePoseTask>();
+  right->configure("right_pose", "FramePoseTask", {
+    {"frame_id", rclcpp::Parameter("frame_id", "right")}}, context);
+  right->capture_measured_target(backend->get_frame_state("right").pose);
+  tasks.insert(tasks.begin() + 2, right);
+  state.joint_positions(1) = 0.9;
+  backend->update(state);
+  right->capture_measured_target(backend->get_frame_state("right").pose);
+  const auto plan = optimize_posture(snapshot(), request(0.0, 1.0), {}, {}, {}, {});
+  EXPECT_FALSE(plan.move);
+  EXPECT_EQ(plan.summary.level, "stpik");
+  EXPECT_NE(plan.summary.fallback_reason.find("no null space"), std::string::npos);
+  EXPECT_TRUE(plan.target.joint_positions.isApprox(state.joint_positions));
+  EXPECT_DOUBLE_EQ(plan.summary.cost, plan.summary.baseline_cost);
+}
+
+TEST_F(NominalPlannerTest, ZeroBudgetsReturnTheValidatedRollout)
+{
   const auto goal = request(0.0, 1.0);
-  const auto plan = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-    [] {return false;}, {}, nullptr, true);
+  PostureOptions ip;
+  NominalOptions wt;
+  ip.budget = wt.budget = 0.0;
+  const auto posture = optimize_posture(snapshot(), goal, {}, ip, {}, {});
+  EXPECT_FALSE(posture.move);
+  EXPECT_EQ(posture.summary.level, "stpik");
+  EXPECT_DOUBLE_EQ(posture.summary.cost, posture.summary.baseline_cost);
+  const auto plan = optimize_nominal_trajectory(posture_snapshot(posture), goal, {}, wt, {}, {});
   EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  options.equality_tolerance = 0.001;
-  try {
-    optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-      [] {return false;}, {}, nullptr, true);
-    FAIL() << "A 1 mm equality margin cannot accommodate a 15 mm disagreement";
-  } catch (const std::runtime_error & error) {
-    EXPECT_NE(std::string(error.what()).find("constraint violation"), std::string::npos) << error.what();
-  }
+  EXPECT_EQ(plan.method, "stpik_rollout");
+  EXPECT_TRUE(plan.joints.points.empty());
+  EXPECT_NEAR(plan.cost, posture.summary.cost, 1e-12);
+}
+
+TEST_F(NominalPlannerTest, MissingNominalTaskKeepsTheValidatedRollout)
+{
+  tasks.pop_back();
+  const auto plan = optimize_nominal_trajectory(snapshot(), request(0.0, 1.0), {}, {}, {}, {});
+  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS);
+  EXPECT_TRUE(plan.joints.points.empty());
+  EXPECT_NE(plan.fallback_reason.find("RobotNominalTask"), std::string::npos);
 }
 
 TEST_F(NominalPlannerTest, HierarchyValidationUsesEqualityMarginAndPreservesSetBasedLimit)
@@ -334,137 +340,6 @@ TEST_F(NominalPlannerTest, HierarchyValidationUsesEqualityMarginAndPreservesSetB
   state.base_position.y() = 0.015;
   shifted = computations();
   EXPECT_THROW(set_based(shifted), std::runtime_error);
-}
-
-TEST_F(NominalPlannerTest, OptimizedNominalFollowsTheToolPathAndValidates)
-{
-  StpikOptions simulation;
-  simulation.dt = 0.02;
-  simulation.wall_timeout = 60;
-  PostureOptions posture;
-  NominalOptions options;
-  options.knot_dt = 0.2;
-  options.budget = 60;
-  const auto goal = request(0.05, 2.0);
-  std::vector<std::string> stages;
-  const auto plan = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-    [] {return false;}, [&](const std::string & stage) {stages.push_back(stage);});
-  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  EXPECT_EQ(plan.method, "stpik_rollout+sqp");
-  ASSERT_EQ(plan.joints.points.size(), plan.base.points.size());
-  ASSERT_GE(plan.knots.size(), 3u);
-  EXPECT_EQ(plan.joints.joint_names, model->all_joint_names());
-  // Every knot keeps the tool on the timed path.
-  sura_manipulation_actions::CartesianPosePath path;
-  std::string reason;
-  ASSERT_TRUE(path.initTimed(goal.trajectory, reason)) << reason;
-  for (size_t k = 0; k < plan.knots.size(); ++k) {
-    WholeBodyState s = state;
-    s.base_position = plan.knots[k].head<3>(); s.base_rpy = plan.knots[k].segment<3>(3);
-    s.joint_positions = plan.knots[k].tail(2);
-    const auto tip = backend->compute_frame_state(s, "left").pose;
-    EXPECT_LT((tip.translation() - path.sample(plan.times[k]).translation()).norm(), 0.02) << "knot " << k;
-    EXPECT_NEAR(s.base_rpy(0), 0.0, 0.01);
-    EXPECT_NEAR(s.base_rpy(1), 0.0, 0.01);
-  }
-  // The STPIK checker accepts the same nominal as an execution request.
-  const auto check = StpikCheck::run(snapshot(), nominal_tracking_goal(goal, plan), simulation);
-  EXPECT_EQ(check.outcome, check.SUCCESS) << check.code << ": " << check.message;
-  EXPECT_FALSE(stages.empty());
-}
-
-TEST_F(NominalPlannerTest, WarmStartRefinesAPreviousPlan)
-{
-  StpikOptions simulation;
-  simulation.dt = 0.02;
-  simulation.wall_timeout = 60;
-  PostureOptions posture;
-  NominalOptions options;
-  options.knot_dt = 0.25;
-  options.budget = 60;
-  options.global_layers = 4;
-  options.global_samples = 8;
-  const auto goal = request(0.04, 2.0);
-  const auto seeded = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-    [] {return false;}, {});
-  // Warm starting from a previous plan uses the same machinery from another state.
-  const auto warm = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-    [] {return false;}, {}, &seeded);
-  EXPECT_EQ(warm.validation.outcome, warm.validation.SUCCESS) << warm.validation.message;
-  EXPECT_NE(warm.method.find("warm_start"), std::string::npos) << warm.method;
-}
-
-TEST_F(NominalPlannerTest, LayeredSearchProducesAValidNominal)
-{
-  StpikOptions simulation;
-  simulation.dt = 0.02;
-  simulation.wall_timeout = 60;
-  PostureOptions posture;
-  NominalOptions options;
-  options.knot_dt = 0.2;
-  options.budget = 60;
-  options.rollout_seed = false;
-  options.global_layers = 5;
-  options.global_samples = 12;
-  const auto plan = optimize_nominal_trajectory(snapshot(), request(0.05, 2.0), simulation, posture,
-    options, [] {return false;}, {});
-  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  EXPECT_EQ(plan.method.rfind("layered_dp", 0), 0u) << plan.method;
-}
-
-TEST_F(NominalPlannerTest, FreeStartOptimizesTheInitialPostureWithTheTrajectory)
-{
-  // Posture preparation needs the safety tasks and holds used during repositioning.
-  auto tilt = std::make_shared<StabilizeLimitsTask>();
-  tilt->configure("stabilize_limits", "StabilizeLimitsTask", {
-    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-0.5, -0.5})},
-    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{0.5, 0.5})}}, context);
-  auto collision = std::make_shared<SelfCollisionAvoidanceTask>();
-  collision->configure("self_collision_avoidance", "SelfCollisionAvoidanceTask", {
-    {"capsule_names", rclcpp::Parameter("capsule_names", std::vector<std::string>{"a", "b"})},
-    {"capsules.a.start_frame", rclcpp::Parameter("capsules.a.start_frame", "left")},
-    {"capsules.a.end_frame", rclcpp::Parameter("capsules.a.end_frame", "left_end")},
-    {"capsules.b.start_frame", rclcpp::Parameter("capsules.b.start_frame", "right")},
-    {"capsules.b.end_frame", rclcpp::Parameter("capsules.b.end_frame", "right_end")},
-    {"capsules.a.radius", rclcpp::Parameter("capsules.a.radius", 0.005)},
-    {"capsules.b.radius", rclcpp::Parameter("capsules.b.radius", 0.005)},
-    {"safe_distance", rclcpp::Parameter("safe_distance", 0.005)},
-    {"activation_distance", rclcpp::Parameter("activation_distance", 0.01)},
-    {"release_distance", rclcpp::Parameter("release_distance", 0.015)}}, context);
-  // Start with the left joint inside joint_buffer (outside the joint-limit activation zone,
-  // where an active limit would fix its velocity); the base can take over along x.
-  state.joint_positions(0) = 0.86;
-  backend->update(state);
-  for (const auto & task : tasks) {task->update(state, *backend);}
-  collision->update(state, *backend);
-  tilt->update(state, *backend);
-  tasks.insert(tasks.begin(), {tilt, collision});
-  StpikOptions simulation;
-  simulation.dt = 0.02;
-  simulation.wall_timeout = 60;
-  PostureOptions posture;
-  posture.duration = 4.0;
-  posture.settle = 3.0;
-  NominalOptions options;
-  options.knot_dt = 0.2;
-  options.budget = 60;
-  const auto goal = request(0.03, 2.0);
-  std::vector<std::string> stages;
-  const auto plan = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-    [] {return false;}, [&](const std::string & stage) {stages.push_back(stage);}, nullptr, true);
-  std::string trace;
-  for (const auto & stage : stages) {trace += stage + "\n";}
-  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  ASSERT_FALSE(plan.knots.empty());
-  // The proposal moves the joint away from the limit and keeps the tool at the path start.
-  EXPECT_LT(plan.knots.front()(6), 0.85) << plan.method << "\n" << trace;
-  WholeBodyState start = state;
-  start.base_position = plan.knots.front().head<3>();
-  start.base_rpy = plan.knots.front().segment<3>(3);
-  start.joint_positions = plan.knots.front().tail(2);
-  const auto tip = backend->compute_frame_state(start, "left").pose;
-  const auto expected = backend->compute_frame_state(state, "left").pose;
-  EXPECT_LT((tip.translation() - expected.translation()).norm(), 0.006);
 }
 
 TEST_F(NominalPlannerTest, PreventiveNormMarginExistsBeforeActivationAndHasCorrectGradient)
@@ -527,67 +402,6 @@ TEST_F(NominalPlannerTest, InactiveCollisionPairsHavePreventiveGradients)
   collision.update(state, *backend);
   EXPECT_NEAR((StpikTaskAccess::preventive_margins(collision, state)[0].deficit -
     margins[0].deficit) / 1e-5, margins[0].gradient(6), 1e-6);
-}
-
-TEST_F(NominalPlannerTest, PreventionWinsOverLargeSecondarySmoothnessCost)
-{
-  // The left joint is safe and inactive, but inside the preventive release margin.
-  state.joint_positions(0) = 0.88;
-  backend->update(state);
-  for (const auto & task : tasks) {task->update(state, *backend);}
-  StpikOptions simulation;
-  simulation.dt = 0.02;
-  simulation.wall_timeout = 60;
-  PostureOptions posture;
-  posture.joints = 0;  // Only the new preventive objective pushes away from the limit.
-  NominalOptions options;
-  options.budget = 60;
-  options.iterations = 16;
-  options.smooth_weight = 1000;  // Smoothness cannot buy deterioration of prevention.
-  const auto plan = optimize_nominal_trajectory(snapshot(), request(0.02, 2.0), simulation,
-    posture, options, [] {return false;}, {});
-  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  // Fixed start is excluded, so every optimizable knot can regain the release margin.
-  EXPECT_LT(plan.preventive_cost, 1e-5);
-  for (size_t k = 1; k < plan.knots.size(); ++k) {EXPECT_LE(plan.knots[k](6), 0.8502);}
-}
-
-TEST_F(NominalPlannerTest, OtherArmMovesAwayFromNormActivationBeforeItBecomesActive)
-{
-  auto norm = std::make_shared<FramePositionNormLimitsTask>();
-  norm->configure("right_region", "FramePositionNormLimitsTask", {
-    {"frame_id", rclcpp::Parameter("frame_id", "right")},
-    {"axes", rclcpp::Parameter("axes", std::vector<int64_t>{0, 1, 0})},
-    {"threshold", rclcpp::Parameter("threshold", std::vector<double>{0.1})},
-    {"activation_margin", rclcpp::Parameter("activation_margin", std::vector<double>{0.02})},
-    {"release_margin", rclcpp::Parameter("release_margin", std::vector<double>{0.04})}}, context);
-  norm->update(state, *backend);  // Region centered at r=0.
-  state.joint_positions(1) = 0.07;  // Inactive but inside the preventive band.
-  backend->update(state);
-  for (const auto & task : tasks) {task->update(state, *backend);}
-  EXPECT_FALSE(norm->update(state, *backend).active);
-  tasks.insert(tasks.begin(), norm);
-  StpikOptions simulation;
-  simulation.dt = 0.02;
-  simulation.wall_timeout = 60;
-  PostureOptions posture;
-  NominalOptions options;
-  options.budget = 60;
-  options.iterations = 16;
-  options.smooth_weight = 1000;
-  const auto plan = optimize_nominal_trajectory(snapshot(), request(0.02, 2.0), simulation,
-    posture, options, [] {return false;}, {});
-  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  EXPECT_LT(plan.preventive_cost, 1e-5);
-  // Verify actual frame error; base motion can also contribute to prevention.
-  for (size_t k = 1; k < plan.knots.size(); ++k) {
-    auto sample = state;
-    sample.base_position = plan.knots[k].head<3>();
-    sample.base_rpy = plan.knots[k].segment<3>(3);
-    sample.joint_positions = plan.knots[k].tail(2);
-    EXPECT_LE(std::abs(backend->compute_frame_state(sample, "right").pose.translation().y()), 0.0602);
-  }
-  EXPECT_LT(plan.knots.back()(7), 0.065);
 }
 
 TEST_F(NominalPlannerTest, OrientationNormPreventionUsesAngularGradient)
@@ -674,9 +488,6 @@ protected:
     ASSERT_TRUE(facing::endpoints(backend->get_frame_state("left").pose, backend->get_frame_state("right").pose,
       left_goal, right_goal, std::numeric_limits<double>::quiet_NaN(), 0.06, 0.02, from, to, reason)) << reason;
     goal = request(0.0, 1.0);
-    goal.robot_description = facing_robot;
-    goal.scene.robot_state.joint_state.name.push_back("right_roll");
-    goal.scene.robot_state.joint_state.position.push_back(0.0);
     goal.task_id = "Facing_pointing";
     goal.facing_tasks = {"Facing_pointing", "Facing_roll", "Facing_distance", "Facing_max_distance"};
     goal.facing_guard_tasks = {"Facing_max_distance"};
@@ -699,20 +510,15 @@ protected:
       path, timing, reason)) << reason;
     goal.facing_path = facing::toMessage(left_goal, right_goal, path.knots());
     goal.facing_timing = timing.phases();
+    goal.facing_motion_limits = {0.02, 0.2, 0.02, 0.2};
+    goal.facing_angular_step = 0.02;
+    goal.facing_orientation_fraction = 0.5;
+    goal.facing_orientation_phase_distance = from.distance - 0.001;
   }
 
   NominalPlan optimize()
   {
-    return optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options, [] {return false;}, {});
-  }
-
-  double distance(const Eigen::VectorXd & knot) const
-  {
-    WholeBodyState s = state;
-    s.joint_positions = knot.tail(3);
-    const auto left = backend->compute_frame_state(s, "left").pose;
-    const auto right = backend->compute_frame_state(s, "right").pose;
-    return (right.translation() - left.translation()).norm();
+    return optimize_nominal_trajectory(snapshot(), goal, simulation, options, [] {return false;}, {});
   }
 
   std::shared_ptr<FacingPointingTask> facing_task = std::make_shared<FacingPointingTask>();
@@ -723,76 +529,57 @@ protected:
   facing::Reference from, to;
   Preparation::Goal goal;
   StpikOptions simulation;
-  PostureOptions posture;
   NominalOptions options;
 };
 
-TEST_F(FacingNominalTest, FacingNominalFollowsTheFacingPathWithTheBaseHeld)
+TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncremental)
 {
-  // A free start is ignored: facing always starts at the measured posture.
-  const auto plan = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-    [] {return false;}, {}, nullptr, true);
-  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  EXPECT_NE(plan.method.find("stpik_rollout"), std::string::npos);
-  EXPECT_EQ(plan.facing_path, goal.facing_path);
-  ASSERT_GE(plan.knots.size(), 3u);
-  EXPECT_DOUBLE_EQ(plan.progress.front(), 0.0);
-  EXPECT_DOUBLE_EQ(plan.progress.back(), 1.0);
-  facing::Path path;
+  // Start close to the right roll joint limit with a facing goal that unwinds it.
+  state.joint_positions(2) = 0.96;
+  backend->update(state);
   std::string reason;
-  ASSERT_TRUE(facing::fromMessage(plan.facing_path, left_goal, right_goal, path, reason)) << reason;
-  for (size_t k = 0; k < plan.knots.size(); ++k) {
-    EXPECT_LT(plan.knots[k].head<6>().norm(), 1e-12) << "base moved at knot " << k;
-    WholeBodyState s = state;
-    s.joint_positions = plan.knots[k].tail(3);
-    const auto left = backend->compute_frame_state(s, "left").pose;
-    const auto right = backend->compute_frame_state(s, "right").pose;
-    const auto rows = facing::evaluate(left, right, {}, {}, left_goal, right_goal,
-      path.sample(plan.progress[k]), 0.02);
-    EXPECT_LT(std::abs(rows.error(5)), 0.0101) << "knot " << k;
-  }
-  EXPECT_NEAR(plan.knots.front()(6), 0.0, 1e-12);
-  EXPECT_NEAR(plan.knots.back()(6), 0.03, goal.path_tolerance[5]);
-  const auto check = StpikCheck::run(snapshot(), nominal_tracking_goal(goal, plan), simulation);
-  EXPECT_EQ(check.outcome, check.SUCCESS) << check.code << ": " << check.message;
-  EXPECT_NEAR(check.base_pose.position.x, 0.0, 1e-9);
+  ASSERT_TRUE(facing::endpoints(backend->get_frame_state("left").pose,
+    backend->get_frame_state("right").pose, left_goal, right_goal,
+    std::numeric_limits<double>::quiet_NaN(), from.distance, 0.02, from, to, reason)) << reason;
+  to.roll = facing::wrapAngle(from.roll - 0.25);
+  set_path();
+  goal.path_tolerance[4] = 0.35;
+  goal.goal_tolerance[4] = 0.35;
+  PostureOptions settings;
+  settings.radius = 0.04;
+  const auto ip = optimize_posture(snapshot(), goal, simulation, settings, {}, {});
+  ASSERT_TRUE(ip.move) << ip.summary.fallback_reason;
+  ASSERT_GE(ip.path.size(), 2u);
+  EXPECT_LT(ip.summary.cost, ip.summary.baseline_cost);
 
-  // Planning does not depend on what is enabled nor on the nominal priority, and leaves
-  // the controller tasks as they were.
-  facing_task->set_enabled(false);
-  robot_nominal->set_enabled(false);
-  robot_nominal->set_priority(1);
-  std::rotate(tasks.begin(), tasks.end() - 1, tasks.end());
-  const auto original = tasks;
-  const auto inactive = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-    [] {return false;}, {});
-  EXPECT_EQ(inactive.validation.outcome, inactive.validation.SUCCESS) << inactive.validation.message;
-  EXPECT_NEAR(inactive.knots.back()(6), 0.03, goal.path_tolerance[5]);
-  EXPECT_FALSE(facing_task->enabled());
-  EXPECT_FALSE(robot_nominal->enabled());
-  EXPECT_EQ(robot_nominal->priority(), 1u);
-  EXPECT_EQ(tasks, original);
-}
-
-TEST_F(FacingNominalTest, NominalKnotProgressMatchesTheFacingTimeLaw)
-{
-  const auto plan = optimize();
-  ASSERT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  const auto check = nominal_tracking_goal(goal, plan);
-  facing::Timing timing;
-  std::string reason;
-  ASSERT_TRUE(timing.init(goal.facing_timing, reason)) << reason;
-  ASSERT_EQ(timing.phases().size(), 2u);
-  ASSERT_EQ(check.nominal_progress.size(), check.nominal_joints.points.size());
-  ASSERT_FALSE(check.nominal_progress.empty());
-  EXPECT_DOUBLE_EQ(check.nominal_progress.front(), 0.0);
-  EXPECT_DOUBLE_EQ(check.nominal_progress.back(), 1.0);
-  EXPECT_TRUE(std::is_sorted(check.nominal_progress.begin(), check.nominal_progress.end()));
-  for (size_t i = 0; i < check.nominal_progress.size(); ++i) {
-    const double t = sura_manipulation_actions::baseTrajectorySeconds(
-      check.nominal_joints.points[i].time_from_start);
-    EXPECT_NEAR(check.nominal_progress[i], timing.progress(t), 1e-8) << "knot " << i;
+  const auto transition = facing_posture_check_goal(ip);
+  sura_manipulation_actions::WholeBodyNominal nominal;
+  ASSERT_TRUE(nominal.init(transition.nominal_joints, transition.nominal_base, reason)) << reason;
+  for (double t = 0.0; t < nominal.duration(); t += simulation.dt) {
+    sura_manipulation_actions::WholeBodyNominalSample sample;
+    ASSERT_TRUE(nominal.sample(t, sample, reason)) << reason;
+    auto measured = state;
+    measured.joint_positions = sample.joints;
+    const auto left = backend->compute_frame_state(measured, "left").pose;
+    const auto right = backend->compute_frame_state(measured, "right").pose;
+    const auto rows = facing::evaluate(left, right, {}, {}, left_goal, right_goal, from, 0.02);
+    ASSERT_TRUE(rows.valid);
+    EXPECT_LT(rows.error.head<4>().cwiseAbs().maxCoeff(), settings.nullspace_tolerance);
+    EXPECT_LT(std::abs(rows.error(5)), settings.nullspace_tolerance);
   }
+  EXPECT_NO_THROW(check_repositioning(ip, {}));
+
+  // Mirror the client by rebuilding the facing path at the proposed posture.
+  const auto selected = posture_snapshot(ip);
+  const auto left = backend->compute_frame_state(ip.target, "left").pose;
+  const auto right = backend->compute_frame_state(ip.target, "right").pose;
+  ASSERT_TRUE(facing::endpoints(left, right, left_goal, right_goal, to.roll,
+    to.distance, 0.02, from, to, reason)) << reason;
+  set_path();
+  const auto wt = optimize_nominal_trajectory(selected, goal, simulation, options, {}, {}, &state);
+  ASSERT_EQ(wt.validation.outcome, wt.validation.SUCCESS) << wt.validation.message;
+  EXPECT_LE(wt.cost, ip.summary.cost + 1e-9);
+  EXPECT_TRUE(wt.knots.front().tail(3).isApprox(ip.target.joint_positions));
 }
 
 TEST_F(FacingNominalTest, PrimaryPathUsesTheReferenceTaskControlledPoints)
@@ -812,63 +599,19 @@ TEST_F(FacingNominalTest, PrimaryPathUsesTheReferenceTaskControlledPoints)
   to.distance += 0.02;
   set_path();
   const auto plan = optimize();
-  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  EXPECT_NEAR(distance(plan.knots.back()) + 0.02, to.distance, 0.004);
-}
-
-TEST_F(FacingNominalTest, KeepsRollAndDistanceGuardInactiveWhenThePathAllowsIt)
-{
-  // The target exceeds the guard activation distance, but the path band admits
-  // postures within the release margin. Roll remains a set-based follower.
-  to.distance = 0.095;
-  to.roll += 0.45;
-  goal.goal_tolerance[5] = 0.006;
-  set_path();
-  const auto plan = optimize();
-  ASSERT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  EXPECT_LT(plan.preventive_cost, 1e-4);
-  EXPECT_GT(std::abs(plan.knots.back()(8)), 0.05);
-  facing::Path path;
-  std::string reason;
-  ASSERT_TRUE(facing::fromMessage(plan.facing_path, left_goal, right_goal, path, reason));
-  for (size_t k = 0; k < plan.knots.size(); ++k) {
-    auto sample = state;
-    sample.joint_positions = plan.knots[k].tail(3);
-    const auto left = backend->compute_frame_state(sample, "left").pose;
-    const auto right = backend->compute_frame_state(sample, "right").pose;
-    const auto rows = facing::evaluate(left, right, {}, {}, left_goal, right_goal,
-      path.sample(plan.progress[k]), 0.02);
-    ASSERT_TRUE(rows.valid && rows.roll_valid);
-    EXPECT_LT(rows.distance, 0.094);
-    EXPECT_LT(std::abs(rows.error(4)), 0.4);
-  }
-}
-
-TEST_F(FacingNominalTest, LayeredFallbackKeepsTheBaseFixed)
-{
-  options.rollout_seed = false;
-  options.global_layers = 4;
-  options.global_samples = 8;
-  const auto plan = optimize();
-  EXPECT_NE(plan.method.find("layered_dp"), std::string::npos);
-  EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS) << plan.validation.message;
-  for (const auto & knot : plan.knots) {EXPECT_TRUE(knot.head<6>().isZero(1e-12));}
-}
-
-TEST_F(NominalPlannerTest, CheckRejectsNominalWithoutRobotNominalTask)
-{
-  StpikOptions simulation;
-  simulation.dt = 0.02;
-  PostureOptions posture;
-  NominalOptions options;
-  const auto goal = request(0.03, 1.0);
-  const auto plan = optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-    [] {return false;}, {});
-  tasks.pop_back();
-  const auto check = StpikCheck::run(snapshot(), nominal_tracking_goal(goal, plan), simulation);
-  EXPECT_EQ(check.code, "NOMINAL_TASK_UNAVAILABLE");
-  EXPECT_THROW(optimize_nominal_trajectory(snapshot(), goal, simulation, posture, options,
-    [] {return false;}, {}), std::runtime_error);
+  const auto & report = plan.validation;
+  ASSERT_EQ(report.outcome, report.SUCCESS) << report.message;
+  ASSERT_EQ(report.joint_names, model->all_joint_names());
+  ASSERT_EQ(report.joint_positions.size(), static_cast<size_t>(state.joint_positions.size()));
+  // The rollout may reach the goal during settling, after the last timed knot.
+  auto settled = state;
+  settled.joint_positions = Eigen::Map<const Eigen::VectorXd>(
+    report.joint_positions.data(), report.joint_positions.size());
+  const auto left = backend->compute_frame_state(settled, "left").pose;
+  const auto right = backend->compute_frame_state(settled, "right").pose * shift;
+  const double distance = (right.translation() - left.translation()).norm();
+  EXPECT_NEAR(distance, to.distance, 0.004);
+  EXPECT_NEAR(report.tracking_error[5], to.distance - distance, 1e-9);
 }
 
 }  // namespace

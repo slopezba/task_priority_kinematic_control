@@ -17,6 +17,7 @@ bool StpikCheckIO::same_request(const StpikAction::Goal & a, const StpikAction::
     a.roll_window_time == b.roll_window_time && a.distance_settle_time == b.distance_settle_time &&
     a.distance_drift_limit == b.distance_drift_limit &&
     a.roll_band_margin == b.roll_band_margin)) &&
+    a.transition_task_tolerance == b.transition_task_tolerance &&
     a.transition_joint_tolerance == b.transition_joint_tolerance &&
     a.transition_timeout == b.transition_timeout &&
     a.facing_motion_limits == b.facing_motion_limits &&
@@ -95,12 +96,6 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
   result.outcome = StpikAction::Result::UNAVAILABLE;
   try {
     request_ = *handle->get_goal(); settings_ = options_();
-    if (!request_.prediction.global_progress.empty()) {
-      // Legacy planning inputs do not participate in local validation tokens.
-      request_.prediction.scene = moveit_msgs::msg::PlanningScene();
-      request_.prediction.robot_description.clear();
-      request_.prediction.robot_description_semantic.clear();
-    }
     if (request_.validation_id != 0) {
       std::string reason;
       if (request_.validation_id != validated_id_ || !validated_snapshot_ ||

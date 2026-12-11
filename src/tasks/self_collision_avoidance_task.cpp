@@ -187,6 +187,7 @@ void SelfCollisionAvoidanceTask::configure(
   desired_.setZero(rows); errors_.setZero(rows);
   configure_pair_columns(*kinematics);
   pair_active_.assign(static_cast<size_t>(rows), 0);
+  clearances_.assign(static_cast<size_t>(rows), std::numeric_limits<double>::infinity());
   active_joints_.assign(context.model->total_dofs() - context.model->base_dofs(), 0);
   snapshots_.initialize([&](CollisionSnapshot & snapshot) {
       snapshot.capsules.resize(capsules_.size()); snapshot.planes.resize(planes_.size());
@@ -258,6 +259,7 @@ bool SelfCollisionAvoidanceTask::set_enabled(bool enabled)
 
 void SelfCollisionAvoidanceTask::reset()
 {
+  std::fill(clearances_.begin(), clearances_.end(), std::numeric_limits<double>::infinity());
   std::fill(pair_active_.begin(), pair_active_.end(), 0);
   std::fill(active_joints_.begin(), active_joints_.end(), 0);
   jacobian_.setZero(); desired_.setZero(); errors_.setZero();
@@ -300,6 +302,7 @@ void SelfCollisionAvoidanceTask::update_into(
   const WholeBodyState &, const KinematicsBackend & backend, TaskComputation & out)
 {
   last_ = CollisionMetrics{}; last_.enabled = enabled_;
+  std::fill(clearances_.begin(), clearances_.end(), std::numeric_limits<double>::infinity());
   jacobian_.setZero(); desired_.setZero(); errors_.setZero();
   out.active = false; out.stop_arm_motion = false;
   out.jacobian.setZero(); out.desired_velocity.setZero(); out.error.setZero();
@@ -354,6 +357,7 @@ void SelfCollisionAvoidanceTask::update_into(
     const auto distance = capsule_distance(pa.a, pa.b, pb.a, pb.b,
       ca.radius, cb.radius, parallel_epsilon_, segment_length_epsilon_);
     if (!distance.valid) {last_.fault_pair = i; invalid(out); return;}
+    clearances_[i] = distance.clearance;
     if (distance.clearance < last_.min_clearance) {
       last_.min_clearance = distance.clearance; last_.closest_pair = i;
     }
@@ -395,6 +399,7 @@ void SelfCollisionAvoidanceTask::update_into(
     const auto row = static_cast<Eigen::Index>(pairs_.size() + i);
     if (!distance.valid) {last_.fault_pair = static_cast<size_t>(row); invalid(out); return;}
     if (!distance.intersects) {pair_active_[static_cast<size_t>(row)] = 0; continue;}
+    clearances_[static_cast<size_t>(row)] = distance.clearance;
     if (distance.clearance < last_.min_clearance) {
       last_.min_clearance = distance.clearance; last_.closest_pair = static_cast<size_t>(row);
     }

@@ -196,7 +196,7 @@ void FacingRollTask::compute(
     if (mode_ == FacingMode::SetBased) {zero_rows(out, 1, cols);}
     return;
   }
-  const double error = rows.error(4);
+  const double error = last_roll_error_ = rows.error(4);
   if (mode_ == FacingMode::Equality) {
     const double ff = feedforward(true)(4);
     out.error = Eigen::VectorXd::Constant(1, error);

@@ -26,10 +26,8 @@ private:
   PostureOptions settings() const;
   NominalOptions nominal_settings() const;
   void fill_nominal(const NominalPlan &, Preparation::Result &) const;
-  void apply(PosturePlan &, const Preparation::Goal &, const StpikCheck::Canceled &,
-    std::chrono::steady_clock::time_point request_time, bool check_trajectory);
-  PosturePlan nominal_posture_plan(StpikSnapshot, const Preparation::Goal &, const StpikOptions &,
-    const PostureOptions &, const NominalPlan &) const;
+  void apply(PosturePlan &, const StpikCheck::Canceled &,
+    std::chrono::steady_clock::time_point request_time);
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::mutex & mutex_;
   WholeBodyState & state_;

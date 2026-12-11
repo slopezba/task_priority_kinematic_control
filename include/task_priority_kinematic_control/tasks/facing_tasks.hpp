@@ -53,7 +53,7 @@ public:
 protected:
   void configure_rows(const std::map<std::string, rclcpp::Parameter> & parameters) override;
   void compute(const FrameState & left, const FrameState & right, TaskComputation & out) override;
-  void clear_latches() override {band_.clear(); aligned_ = false;}
+  void clear_latches() override {band_.clear(); aligned_ = false; last_roll_error_ = 0.0;}
 
 private:
   FacingMode mode_ = FacingMode::Equality;
@@ -61,6 +61,7 @@ private:
   double align_activate_ = 0.349065850398866;  // 20 deg
   double align_release_ = 0.436332312998582;   // 25 deg
   bool aligned_ = false;
+  double last_roll_error_ = 0.0;
   SetBand band_;
   double max_velocity_ = 0.3;
 };

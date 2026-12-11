@@ -180,6 +180,7 @@ std::shared_ptr<TaskBase> StpikTaskAccess::copy(const TaskBase & task, std::stri
     out->endpoints_ = source.endpoints_;
     out->pair_columns_ = source.pair_columns_;
     out->pair_active_ = source.pair_active_;
+    out->clearances_ = source.clearances_;
     out->active_joints_ = source.active_joints_;
     out->ignored_pair_count_ = source.ignored_pair_count_;
     out->safe_distance_ = source.safe_distance_;
@@ -771,93 +772,105 @@ bool StpikTaskAccess::facing_guard(
     std::find(guards.begin(), guards.end(), task.id()) != guards.end();
 }
 
-std::vector<PreventiveMargin> StpikTaskAccess::facing_preventive_margins(
-  const TaskBase & task, double * cost, double active_penalty)
+void StpikTaskAccess::visit_margins(const TaskBase & task, const WholeBodyState & state,
+  Eigen::RowVectorXd & gradient, bool linearize, const MarginVisitor & visit)
 {
-  namespace facing = sura_manipulation_actions::facing;
-  const auto * distance = dynamic_cast<const FacingDistanceTask *>(&task);
-  const auto * roll = dynamic_cast<const FacingRollTask *>(&task);
-  const SetBand * band = nullptr;
-  if (distance && facing_guard(*distance, {})) {band = &distance->band();}
-  if (roll && roll->mode() == FacingMode::SetBased && roll->aligned()) {band = &roll->band();}
-  if (!band) {return {};}
-  const auto & geometry = static_cast<const FacingTaskCommon &>(task);
-  const auto backend = geometry.context_.backend.lock();
-  FrameState left, right;
-  std::string reason;
-  using Side = FacingTaskCommon::Side;
-  if (!backend || !geometry.side_state(*backend, Side::Left, left, reason) ||
-    !geometry.side_state(*backend, Side::Right, right, reason))
-  {return {};}
-
-  double value;
-  Eigen::RowVectorXd gradient;
-  if (distance) {
-    if (!distance->value(left, right, value, cost ? nullptr : &gradient)) {return {};}
-  } else {
-    const auto rows = facing::evaluate(left.pose, right.pose,
-      cost ? Eigen::MatrixXd() : left.jacobian, cost ? Eigen::MatrixXd() : right.jacobian,
-      geometry.left_goal_, geometry.right_goal_, geometry.reference(), geometry.min_distance());
-    if (!rows.valid || !rows.roll_valid) {return {};}
-    value = std::abs(rows.error(4));
-    if (!cost) {gradient = (rows.error(4) > 0.0 ? -1.0 : 1.0) * rows.jacobian.row(4);}
+  if (!task.enabled()) {return;}
+  if (const auto * distance = dynamic_cast<const FacingDistanceTask *>(&task);
+    distance && facing_guard(*distance, {}))
+  {
+    const auto & band = distance->band();
+    const double width = band.activate_at() - band.hold_at();
+    const double value = distance->measured_distance_;
+    if (linearize) {
+      const auto backend = distance->context_.backend.lock();
+      FrameState left, right;
+      std::string reason;
+      double measured;
+      using Side = FacingTaskCommon::Side;
+      if (!backend || !distance->side_state(*backend, Side::Left, left, reason) ||
+        !distance->side_state(*backend, Side::Right, right, reason) ||
+        !distance->value(left, right, measured, &gradient))
+      {return;}
+      gradient /= width;
+    }
+    const double limit = band.limit() > 0.0 ? band.limit() : std::numeric_limits<double>::infinity();
+    visit((value - band.hold_at()) / width, (value - limit) / width, gradient);
+    return;
   }
-  const double width = band->activate_at() - band->hold_at();
-  const double deficit = (value - band->hold_at()) / width;
-  if (cost) {
-    // When the band has no hard limit, normalize penetration by its hysteresis width.
-    const double depth_scale = distance && band->limit() > band->activate_at() ?
-      band->limit() - band->activate_at() : width;
-    const double depth = std::clamp((value - band->activate_at()) / depth_scale, 0.0, 1.0);
-    const double proximity = std::clamp(deficit, 0.0, 1.0);
-    *cost = band->active() ? active_penalty * (1.0 + depth * depth) : proximity * proximity;
-    return {};
+  if (const auto * roll = dynamic_cast<const FacingRollTask *>(&task);
+    roll && roll->mode() == FacingMode::SetBased && roll->aligned())
+  {
+    const auto & band = roll->band();
+    const double width = band.activate_at() - band.hold_at();
+    auto value = std::abs(roll->last_roll_error_);
+    if (linearize) {
+      const auto backend = roll->context_.backend.lock();
+      FrameState left, right;
+      std::string reason;
+      using Side = FacingTaskCommon::Side;
+      if (!backend || !roll->side_state(*backend, Side::Left, left, reason) ||
+        !roll->side_state(*backend, Side::Right, right, reason))
+      {return;}
+      const auto rows = sura_manipulation_actions::facing::evaluate(left.pose, right.pose,
+        left.jacobian, right.jacobian, roll->left_goal_, roll->right_goal_,
+        roll->reference(), roll->min_distance());
+      if (!rows.valid || !rows.roll_valid) {return;}
+      value = std::abs(rows.error(4));
+      gradient = (rows.error(4) > 0.0 ? -1.0 / width : 1.0 / width) * rows.jacobian.row(4);
+    }
+    const double limit = band.limit() > 0.0 ? band.limit() : std::numeric_limits<double>::infinity();
+    visit((value - band.hold_at()) / width, (value - limit) / width, gradient);
+    return;
   }
-  return {{deficit, gradient / width}};
-}
-
-std::vector<PreventiveMargin> StpikTaskAccess::preventive_margins(
-  const TaskBase & task, const WholeBodyState & state)
-{
-  if (!task.enabled()) {return {};}
-  auto out = facing_preventive_margins(task);
   const auto add = [&](double distance, double activation, double release,
-      const Eigen::RowVectorXd & gradient) {
-      const double width = std::max(release - activation, 1e-6);
-      out.push_back({(release - distance) / width, -gradient / width});
+      double safe = -std::numeric_limits<double>::infinity()) {
+      const double width = std::max(release - activation, std::numeric_limits<double>::epsilon());
+      if (linearize) {gradient *= -1.0 / width;}
+      visit((release - distance) / width, (safe - distance) / width, gradient);
     };
   if (const auto * limits = dynamic_cast<const JointLimitsTask *>(&task)) {
+    if (linearize) {gradient.setZero(limits->dofs_);}
     for (Eigen::Index j = 0; j < limits->lower_limits_.size(); ++j) {
       if (limits->upper_limits_(j) <= limits->lower_limits_(j)) {continue;}
-      Eigen::RowVectorXd g = Eigen::RowVectorXd::Zero(limits->dofs_);
-      g(limits->base_dofs_ + j) = 1.0;
-      add(state.joint_positions(j) - limits->lower_limits_(j), limits->alpha_, limits->delta_, g);
-      add(limits->upper_limits_(j) - state.joint_positions(j), limits->alpha_, limits->delta_, -g);
+      if (linearize) {gradient(limits->base_dofs_ + j) = 1.0;}
+      add(state.joint_positions(j) - limits->lower_limits_(j), limits->alpha_, limits->delta_);
+      if (linearize) {gradient(limits->base_dofs_ + j) = -1.0;}
+      add(limits->upper_limits_(j) - state.joint_positions(j), limits->alpha_, limits->delta_);
+      if (linearize) {gradient(limits->base_dofs_ + j) = 0.0;}
     }
+    return;
   }
   if (const auto * limits = dynamic_cast<const StabilizeLimitsTask *>(&task)) {
     const double cp = std::cos(state.base_rpy.y()), yaw = state.base_rpy.z();
-    if (std::abs(cp) < 1e-4) {return out;}  // Already rejected by safety().
+    if (std::abs(cp) < 1e-4) {return;}  // Already rejected by safety().
     Eigen::Matrix2d map;
     map << std::cos(yaw) / cp, std::sin(yaw) / cp, -std::sin(yaw), std::cos(yaw);
     for (int axis = 0; axis < 2; ++axis) {
-      Eigen::RowVectorXd g = Eigen::RowVectorXd::Zero(limits->dofs_);
-      for (size_t c = 0; c < limits->angular_columns_.size(); ++c) {
-        if (limits->angular_columns_[c] >= 0) {g(limits->angular_columns_[c]) = map(axis, c);}
-      }
-      add(state.base_rpy(axis) - limits->lower_limits_(axis), limits->alpha_, limits->delta_, g);
-      add(limits->upper_limits_(axis) - state.base_rpy(axis), limits->alpha_, limits->delta_, -g);
+      const auto derivative = [&](double sign) {
+          if (!linearize) {return;}
+          gradient.setZero(limits->dofs_);
+          for (size_t c = 0; c < limits->angular_columns_.size(); ++c) {
+            if (limits->angular_columns_[c] >= 0) {gradient(limits->angular_columns_[c]) = sign * map(axis, c);}
+          }
+        };
+      derivative(1.0);
+      add(state.base_rpy(axis) - limits->lower_limits_(axis), limits->alpha_, limits->delta_);
+      derivative(-1.0);
+      add(limits->upper_limits_(axis) - state.base_rpy(axis), limits->alpha_, limits->delta_);
     }
+    return;
   }
   const auto norm_margin = [&](const auto & norm) {
       if (norm.always_active_ || !norm.marker_valid_) {return;}
-      PostureRegion region;
-      posture_region(task, region, true);
-      const double sigma = region.error.norm();
-      Eigen::RowVectorXd g = Eigen::RowVectorXd::Zero(region.jacobian.cols());
-      if (sigma > 1e-9) {g = (region.error / sigma).transpose() * region.jacobian;}
-      // d(limit - ||error||)/dt = direction * J.
-      add(norm.limit_ - sigma, norm.alpha_, norm.delta_, g);
+      const double sigma = norm.last_norm_;
+      if (linearize) {
+        PostureRegion region;
+        posture_region(task, region, true);
+        gradient.setZero(region.jacobian.cols());
+        if (sigma > 0.0) {gradient.noalias() = (region.error / sigma).transpose() * region.jacobian;}
+      }
+      add(norm.limit_ - sigma, norm.alpha_, norm.delta_);
     };
   if (const auto * norm = dynamic_cast<const FramePositionNormLimitsTask *>(&task)) {norm_margin(*norm);}
   if (const auto * norm = dynamic_cast<const FrameOrientationNormLimitsTask *>(&task)) {norm_margin(*norm);}
@@ -865,24 +878,36 @@ std::vector<PreventiveMargin> StpikTaskAccess::preventive_margins(
     if (pose->marker_valid_) {
       for (size_t axis = 0; axis < pose->axes_.size(); ++axis) {
         if (!pose->axes_[axis]) {continue;}
-        const auto g = pose->local_jacobian_.row(axis).eval();
-        add(pose->threshold_(axis) - pose->last_error_(axis), pose->alpha_(axis), pose->delta_(axis), g);
-        add(pose->threshold_(axis) + pose->last_error_(axis), pose->alpha_(axis), pose->delta_(axis), -g);
+        if (linearize) {gradient = pose->local_jacobian_.row(axis);}
+        add(pose->threshold_(axis) - pose->last_error_(axis), pose->alpha_(axis), pose->delta_(axis));
+        if (linearize) {gradient = -pose->local_jacobian_.row(axis);}
+        add(pose->threshold_(axis) + pose->last_error_(axis), pose->alpha_(axis), pose->delta_(axis));
       }
     }
   }
   if (const auto * collision = dynamic_cast<const SelfCollisionAvoidanceTask *>(&task)) {
-    // Compute every pair, including inactive rows whose runtime Jacobian is zero.
-    for (const auto & pair : collision->pairs_) {
+    const auto visit_clearance = [&](double clearance) {
+        add(clearance, collision->activation_distance_, collision->release_distance_, collision->safe_distance_);
+      };
+    if (!linearize) {
+      for (double clearance : collision->clearances_) {
+        if (std::isfinite(clearance)) {visit_clearance(clearance);}
+      }
+      return;
+    }
+    // Inactive pairs still need derivatives for SQP hard constraints.
+    gradient.resize(collision->jacobian_.cols());
+    for (size_t i = 0; i < collision->pairs_.size(); ++i) {
+      const auto & pair = collision->pairs_[i];
       const auto & a = collision->capsules_[pair[0]], & b = collision->capsules_[pair[1]];
       const auto & a0 = collision->endpoints_[a.start_index], & a1 = collision->endpoints_[a.end_index];
       const auto & b0 = collision->endpoints_[b.start_index], & b1 = collision->endpoints_[b.end_index];
       const auto d = capsule_distance(a0.position, a1.position, b0.position, b1.position,
         a.radius, b.radius, collision->parallel_epsilon_, collision->segment_length_epsilon_);
       if (!d.valid || d.axis_distance <= collision->degenerate_axis_distance_) {continue;}
-      const Eigen::RowVectorXd g = ((d.q - d.p) / d.axis_distance).transpose() *
+      gradient.noalias() = ((d.q - d.p) / d.axis_distance).transpose() *
         ((1 - d.t) * b0.jacobian + d.t * b1.jacobian - (1 - d.s) * a0.jacobian - d.s * a1.jacobian);
-      add(d.clearance, collision->activation_distance_, collision->release_distance_, g);
+      visit_clearance(d.clearance);
     }
     for (const auto & pair : collision->plane_pairs_) {
       const auto & capsule = collision->capsules_[pair[0]];
@@ -896,17 +921,26 @@ std::vector<PreventiveMargin> StpikTaskAccess::preventive_margins(
       const auto d = capsule_plane_distance(rotation * ra, rotation * rb, capsule.radius,
         plane.normal_axis, plane.allowed_sign, plane.position, plane.bounds_min, plane.bounds_max);
       if (!d.valid || !d.intersects) {continue;}
-      Eigen::RowVectorXd g = Eigen::RowVectorXd::Zero(collision->jacobian_.cols());
-      for (Eigen::Index c = 0; c < g.size(); ++c) {
+      for (Eigen::Index c = 0; c < gradient.size(); ++c) {
         const Eigen::Vector3d ja = rotation * (a.jacobian.col(c).head<3>() -
           ref.jacobian.col(c).head<3>() + ra.cross(ref.jacobian.col(c).tail<3>()));
         const Eigen::Vector3d jb = rotation * (b.jacobian.col(c).head<3>() -
           ref.jacobian.col(c).head<3>() + rb.cross(ref.jacobian.col(c).tail<3>()));
-        g(c) = d.gradient_a.dot(ja) + d.gradient_b.dot(jb);
+        gradient(c) = d.gradient_a.dot(ja) + d.gradient_b.dot(jb);
       }
-      add(d.clearance, collision->activation_distance_, collision->release_distance_, g);
+      visit_clearance(d.clearance);
     }
   }
+}
+
+std::vector<PreventiveMargin> StpikTaskAccess::preventive_margins(
+  const TaskBase & task, const WholeBodyState & state)
+{
+  std::vector<PreventiveMargin> out;
+  Eigen::RowVectorXd gradient;
+  visit_margins(task, state, gradient, true, [&](double deficit, double hard, const auto & row) {
+    out.push_back({deficit, row, hard});
+  });
   return out;
 }
 
@@ -933,63 +967,6 @@ std::optional<double> StpikTaskAccess::active_set_margin(
     }
   }
   return smallest;
-}
-
-double posture_limit_cost(
-  double distance, double activation, double preventive, bool active, double active_penalty)
-{
-  if (active) {
-    const double depth = std::clamp(
-      (activation - distance) / std::max(activation, 1e-12), 0.0, 1.0);
-    return active_penalty * (1.0 + depth * depth);
-  }
-  const double proximity = std::clamp(
-    (preventive - distance) / std::max(preventive - activation, 1e-12), 0.0, 1.0);
-  return proximity * proximity;
-}
-
-PostureSafetyCosts StpikTaskAccess::posture_safety_costs(
-  const TaskBase & task, const WholeBodyState & state, double active_penalty)
-{
-  PostureSafetyCosts costs;
-  if (!task.enabled()) {return costs;}
-  const auto bounded_cost = [&](double value, double lower, double upper,
-      double alpha, double delta, bool lower_active, bool upper_active) {
-      return std::max(
-        posture_limit_cost(value - lower, alpha, delta, lower_active, active_penalty),
-        posture_limit_cost(upper - value, alpha, delta, upper_active, active_penalty));
-    };
-  if (const auto * limits = dynamic_cast<const JointLimitsTask *>(&task)) {
-    for (Eigen::Index i = 0; i < limits->lower_limits_.size(); ++i) {
-      if (limits->upper_limits_(i) <= limits->lower_limits_(i)) {continue;}
-      costs.joints = std::max(costs.joints, bounded_cost(
-        state.joint_positions(i), limits->lower_limits_(i), limits->upper_limits_(i),
-        limits->alpha_, limits->delta_, limits->lower_active_[i], limits->upper_active_[i]));
-    }
-  }
-  if (const auto * limits = dynamic_cast<const StabilizeLimitsTask *>(&task)) {
-    for (Eigen::Index i = 0; i < 2; ++i) {
-      costs.stabilize = std::max(costs.stabilize, bounded_cost(
-        state.base_rpy(i), limits->lower_limits_(i), limits->upper_limits_(i),
-        limits->alpha_, limits->delta_, limits->lower_active_[i], limits->upper_active_[i]));
-    }
-  }
-  if (const auto * collision = dynamic_cast<const SelfCollisionAvoidanceTask *>(&task)) {
-    costs.self_collision = posture_limit_cost(
-      collision->last_.min_clearance - collision->safe_distance_,
-      collision->activation_distance_ - collision->safe_distance_,
-      collision->release_distance_ - collision->safe_distance_,
-      collision->last_.active_pairs > 0, active_penalty);
-    const double deficit = std::max(0.0, collision->release_distance_ - collision->last_.min_clearance);
-    const double normalized = deficit / (collision->release_distance_ - collision->safe_distance_);
-    costs.collision_margin = normalized * normalized;
-  }
-  if (dynamic_cast<const FacingDistanceTask *>(&task)) {
-    facing_preventive_margins(task, &costs.facing_distance, active_penalty);
-  } else if (dynamic_cast<const FacingRollTask *>(&task)) {
-    facing_preventive_margins(task, &costs.facing_roll, active_penalty);
-  }
-  return costs;
 }
 
 bool StpikTaskAccess::safety(const TaskBase & task, const WholeBodyState & state,
@@ -1057,6 +1034,14 @@ bool StpikTaskAccess::safety(const TaskBase & task, const WholeBodyState & state
     detail << "Facing distance " << distance->measured_distance_ << " m beyond the limit "
            << distance->band().limit() << " m";
     result.message = detail.str();
+    return false;
+  }
+  if (const auto * roll = dynamic_cast<const FacingRollTask *>(&task);
+    roll && roll->mode() == FacingMode::SetBased && roll->aligned() &&
+    roll->band().beyond_limit(std::max(0.0, std::abs(roll->last_roll_error_) - tolerance)))
+  {
+    result.code = "FACING_ROLL_LIMIT";
+    result.constraint = task.id();
     return false;
   }
   result.task_id.clear();

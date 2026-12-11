@@ -29,8 +29,14 @@ task_priority_controller:
     posture.nominal.equality_tolerance: 0.02
     # initial posture check only, per equality row: m / rad
     posture.equality_tolerance: 0.02
-    posture.facing_margin_weight: 1.0
-    posture.collision_margin_weight: 1.0
+    posture.nullspace_tolerance: 0.005  # pointing (rad) and distance (m) during the transition
+    posture.minimum_step: 0.001  # smallest backtracking step in generalized coordinates
+    posture.correction_iterations: 4
+    posture.move_base: false  # pose reconfiguration may opt in to base DOFs
+    posture.translation_scale: 0.15  # m; movement cost normalization
+    posture.nominal.minimum_step: 0.001
+    posture.nominal.constraint_weight: 100.0
+    posture.nominal.regularization: 0.0001
     stpik.dt: 0.01
     # Cartesian path/goal tolerances come exclusively from the action goal.
     stpik.stall_window: 1.0

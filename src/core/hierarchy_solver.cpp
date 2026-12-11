@@ -46,18 +46,17 @@ WholeBodyCommand HierarchySolver::solve(const std::vector<TaskComputation> & tas
     projector.diagonal().head(prefix->locked_leading_dofs).setZero();
   }
 
+  Eigen::MatrixXd projector_update(dofs_, dofs_);
   if (diagnostic) {
     *diagnostic = Diagnostic{};
     diagnostic->minimum_singular_values.assign(tasks.size(), std::numeric_limits<double>::infinity());
     diagnostic->rank_deficient.assign(tasks.size(), false);
   }
-  size_t task_index = 0;
-  for (const auto & task : tasks) {
-    const size_t index = task_index++;
-    if (prefix && index == prefix->before_task) {
+  const auto capture_prefix = [&] {
+      prefix->particular = out.generalized_velocity;
+      if (!prefix->scales.size()) {prefix->projector = projector; return;}
       if (prefix->scales.size() != projector.rows() || !prefix->scales.allFinite() ||
         (prefix->scales.array() <= 0).any()) {throw std::invalid_argument("Invalid tangent coordinate scales");}
-      prefix->particular = out.generalized_velocity;
       Eigen::JacobiSVD<Eigen::MatrixXd> svd(projector, Eigen::ComputeFullU);
       const Eigen::Index free = (svd.singularValues().array() > 0.5).count();
       prefix->rank = dofs_ - prefix->locked_leading_dofs - free;
@@ -66,7 +65,11 @@ WholeBodyCommand HierarchySolver::solve(const std::vector<TaskComputation> & tas
       if (free) {
         prefix->basis = scaled.householderQr().householderQ() * Eigen::MatrixXd::Identity(projector.rows(), free);
       }
-    }
+    };
+  size_t task_index = 0;
+  for (const auto & task : tasks) {
+    const size_t index = task_index++;
+    if (prefix && index == prefix->before_task) {capture_prefix();}
     if (!task.active || task.jacobian.cols() != static_cast<Eigen::Index>(dofs_) ||
         task.desired_velocity.size() != task.jacobian.rows() || !task.jacobian.allFinite() ||
         !task.desired_velocity.allFinite())
@@ -128,20 +131,22 @@ WholeBodyCommand HierarchySolver::solve(const std::vector<TaskComputation> & tas
       projector.setIdentity();
       continue;
     }
-    const Eigen::MatrixXd strict_inverse = strict_pseudo_inverse(augmented);
+    const Eigen::MatrixXd strict_inverse = strict_pseudo_inverse(augmented, task.jacobian.norm());
     if (strict_inverse.rows() != static_cast<Eigen::Index>(dofs_) ||
         strict_inverse.cols() != augmented.rows() || !strict_inverse.allFinite())
     {
       if (diagnostic) {diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = "Nullspace inverse failed";}
       continue;
     }
-    projector -= projector * strict_inverse * augmented;
+    projector_update.noalias() = (projector * strict_inverse) * augmented;
+    projector -= projector_update;
     if (!projector.allFinite()) {
       if (diagnostic) {diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = "Nonfinite nullspace";}
       projector.setIdentity();
     }
   }
 
+  if (prefix && prefix->before_task == tasks.size()) {capture_prefix();}
   out.generalized_velocity = apply_velocity_limits(out.generalized_velocity);
   return out;
 }
@@ -196,7 +201,7 @@ Eigen::MatrixXd HierarchySolver::weighted_inverse(const Eigen::MatrixXd & jacobi
   }
 }
 
-Eigen::MatrixXd HierarchySolver::strict_pseudo_inverse(const Eigen::MatrixXd & matrix) const
+Eigen::MatrixXd HierarchySolver::strict_pseudo_inverse(const Eigen::MatrixXd & matrix, double reference_norm) const
 {
   if (matrix.rows() == 0 || matrix.cols() == 0 || !matrix.allFinite()) {
     return Eigen::MatrixXd::Zero(matrix.cols(), matrix.rows());
@@ -207,9 +212,8 @@ Eigen::MatrixXd HierarchySolver::strict_pseudo_inverse(const Eigen::MatrixXd & m
     return Eigen::MatrixXd::Zero(matrix.cols(), matrix.rows());
   }
 
-  const double max_singular = svd.singularValues().maxCoeff();
   const double tolerance =
-    std::max(matrix.rows(), matrix.cols()) * std::numeric_limits<double>::epsilon() * max_singular;
+    std::max(matrix.rows(), matrix.cols()) * std::numeric_limits<double>::epsilon() * reference_norm;
   Eigen::VectorXd inv_sigma = svd.singularValues();
   for (Eigen::Index i = 0; i < inv_sigma.size(); ++i) {
     inv_sigma(i) = inv_sigma(i) > tolerance ? 1.0 / inv_sigma(i) : 0.0;

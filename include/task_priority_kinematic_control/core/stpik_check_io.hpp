@@ -32,6 +32,9 @@ public:
     const auto scalar = [node](const std::string & name, double value) {
       if (!node->has_parameter(name)) {node->template declare_parameter<double>(name, value);}
     };
+    for (const auto & [name, member] : PostureCostOptions::parameters) {
+      scalar(std::string("posture.") + name, PostureCostOptions{}.*member);
+    }
     scalar("stpik.dt", 0.01); scalar("stpik.stall_window", 1.0);
     scalar("stpik.min_position_progress", 0.0001); scalar("stpik.min_orientation_progress", 0.001);
     scalar("stpik.numerical_tolerance", 1e-6); scalar("stpik.singular_value_tolerance", 1e-6);
@@ -48,6 +51,9 @@ public:
   static StpikOptions read_options(NodeT * node)
   {
     StpikOptions out;
+    for (const auto & [name, member] : PostureCostOptions::parameters) {
+      out.cost.*member = node->get_parameter(std::string("posture.") + name).as_double();
+    }
     out.dt = node->get_parameter("stpik.dt").as_double();
     out.stall_window = node->get_parameter("stpik.stall_window").as_double();
     out.min_position_progress = node->get_parameter("stpik.min_position_progress").as_double();

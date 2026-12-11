@@ -178,7 +178,10 @@ bool FacingTaskCommon::set_offset_option(const std::string & field,
 bool FacingTaskCommon::side_state(const KinematicsBackend & backend, Side side,
   FrameState & state, std::string & message) const
 {
-  state = backend.get_frame_state(side == Side::Left ? left_frame_ : right_frame_);
+  if (!backend.read_frame_state(side == Side::Left ? left_frame_ : right_frame_, state)) {
+    message = side == Side::Left ? "Left facing frame unavailable" : "Right facing frame unavailable";
+    return false;
+  }
   if (offset(side).apply(state, message)) {return true;}
   message = (side == Side::Left ? "left: " : "right: ") + message;
   return false;

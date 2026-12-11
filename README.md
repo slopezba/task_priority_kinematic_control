@@ -1208,46 +1208,25 @@ El paquete depende de:
 
 ## Coste de preparación de postura
 
-El optimizador minimiza la suma ponderada de reconfiguración, inclinación media
-cuadrática, límites articulares, límites de estabilización, autocolisión y obstáculos.
-Los tres costes de tareas de seguridad usan sus límites reales y sus estados de
-activación después de cada actualización, incluida la histéresis. No se modifican
-las condiciones de activación ni los límites del controlador.
+STPIK valida la trayectoria desde la configuración medida. La preparación de postura
+busca una mejora en el espacio nulo de las tareas principales y valida el recorrido
+desde la postura propuesta y su transición. La optimización nominal refina la
+simulación STPIK desde esa postura, con el primer nudo fijo. Cada etapa conserva su
+semilla validada si se agota el presupuesto o si las candidatas válidas no mejoran el
+coste.
 
-Para una distancia `d` al límite de seguridad, la penalización preventiva es
-`clamp((dp - d) / (dp - da), 0, 1)^2`. `da` es la distancia de activación y `dp`
-la distancia de liberación: `alpha`/`delta` para articulaciones y estabilización;
-`activation_distance - safe_distance`/`release_distance - safe_distance` para
-autocolisión. Fuera de `dp` el coste es cero.
+Las dos optimizaciones minimizan la media temporal del coste de desplazamiento,
+inclinación, roll en facing y proximidad a los límites. Cada margen aporta una
+penalización cuadrática al superar su umbral de activación. En autocolisión se usa
+`activation_distance` para el coste suave y `safe_distance` para la validación dura.
+La referencia de desplazamiento es la configuración medida y
+`posture.translation_scale` normaliza la traslación de la base. Los pesos se
+configuran bajo `posture.*_weight`; un peso cero desactiva ese término.
 
-Si la tarea está activa, el coste salta a
-`K * (1 + clamp((da - d) / max(da, 1e-12), 0, 1)^2)`, con
-`K = posture.activation_penalty` (100 por defecto, debe ser mayor que 1).
-Se toma el máximo entre todos los elementos y todos los instantes del recorrido
-cartesiano desde la postura candidata. La recolocación también se valida, pero no
-se puntúa: así la proximidad inicial común no impide valorar una postura mejor.
-Una violación de seguridad sigue rechazando la candidata,
-contando `stpik.numerical_tolerance`, independientemente del peso del coste.
-
-Los pesos son `posture.movement_weight` (0.05), `posture.tilt_weight` (1),
-`posture.joint_weight` (1), `posture.stabilize_weight` (1),
-`posture.self_collision_weight` (1) y `posture.clearance_weight` (1).
-Este último mide solo obstáculos externos de MoveIt, con la misma función por
-tramos y distancias `posture.obstacle_activation_distance` (0.02 m) y
-`posture.collision_buffer` (0.06 m). La autocolisión geométrica de MoveIt continúa
-siendo motivo de rechazo; su distancia no duplica el coste de autocolisión.
-
-El coste articular anterior basado en `posture.joint_buffer` queda sustituido;
-ese parámetro solo conserva su uso en la generación heurística de candidatos.
-Los parámetros se leen en cada nueva búsqueda y se guardan con la propuesta.
-
-Los rechazos por colisión incluyen su origen en el feedback de fallo y el resultado:
-`source=MoveIt` muestra hasta cinco contactos con nombres de enlaces u objetos,
-tipo `self_collision` o `robot_world` y profundidad de penetración en metros.
-`source=task` identifica la tarea de evitación, la pareja de cápsulas o plano,
-la separación mínima, la distancia segura y posibles fallos de geometría.
-El origen identifica la comprobación que rechazó la candidata; no implica que
-la otra comprobación se haya ejecutado o que también hubiera rechazado el estado.
+El resultado indica el nivel usado, la razón del fallback cuando corresponde, el
+coste, la separación mínima entre cápsulas o planos y las activaciones por tarea.
+Cada activación cuenta una entrada en el estado activo, incluida una tarea activa
+en la primera muestra.
 
 ## Tarea `robot_nominal` y trayectoria nominal
 
@@ -1267,45 +1246,15 @@ filtradas por `activation` (por defecto roll y pitch quedan para `stabilize`).
 - `CheckCartesianTrajectory` acepta `nominal_joints`/`nominal_base` y la simula emitida en
   cada paso. Exige una `RobotNominalTask` habilitada (`NOMINAL_TASK_UNAVAILABLE`).
 
-El cálculo de la nominal está en `src/core/nominal_trajectory.cpp`. Se lanza desde
-`prepare_cartesian_posture` con `full_trajectory: true`, y los parámetros son
-`posture.nominal.*`: `budget`, `knot_dt`, `max_knots`, `iterations`, `trust_position`,
-`trust_angle`, `trust_joint`, `smooth_weight`, `soft_task_weight`, `equality_tolerance`, `velocity_fraction`,
-`global_layers`, `global_samples`, `global_seed` y `global_fallback`. El método está descrito
-en [la guía del planificador](../sura_manipulation_actions/docs/single_arm_cartesian_planner.md).
-
-
-`posture.nominal.equality_tolerance` vale `0.02` y se aplica por fila a las tareas
-de igualdad de la jerarquía: ±2 cm por eje de posición y ±0.02 rad para errores
-angulares (aproximadamente 1.15°). Las igualdades de prioridad alta son factibles
-dentro del margen; las de prioridad inferior no penalizan errores dentro de él.
-Las tareas norm con `always_active: true` también usan ese margen. Las tareas
-set-based conservan sus límites configurados; las tolerancias de seguimiento
-del camino y del objetivo siguen viniendo de la acción. El margen se lee al
-preparar cada nueva planificación; no cambia las ganancias del controlador.
-
-
-La optimización de trayectoria usa una jerarquía preventiva, sin multiplicar por un
-peso enorme los costes de seguridad. Primero recupera la factibilidad si la semilla
-incumple restricciones. En cada paso SQP factible resuelve dos QP: minimiza la suma
-normalizada de déficits respecto al umbral de liberación y después optimiza suavidad,
-inclinación, márgenes y movimiento inicial, acotando cada déficit al resultado del
-primer QP (tolerancia `1e-5`). La aceptación no lineal prioriza el coste preventivo
-(tolerancia `1e-7`); la búsqueda por capas también lo compara antes del coste secundario.
-
-Se consideran las tareas habilitadas incluidas por la jerarquía del planificador:
-`JointLimitsTask`, `StabilizeLimitsTask`, `FramePoseLimitsTask`,
-`FramePositionNormLimitsTask`, `FrameOrientationNormLimitsTask` y todas las parejas
-cápsula/cápsula y cápsula/plano de `SelfCollisionAvoidanceTask`, aunque todavía estén
-inactivas. Las normas `always_active` no reciben este objetivo. Un déficit cero
-significa haber alcanzado el margen de liberación; uno corresponde a activación y
-valores mayores a haberla sobrepasado. Los umbrales proceden de cada tarea, por lo
-que respetan también el margen necesario para salir de la histéresis. No cambia las
-restricciones obligatorias ni la validación final STPIK. `NominalPlan.preventive_cost`
-expone este coste por separado de `cost`. El primer nudo fijo no se penaliza.
-
-Esta jerarquía es local: no garantiza evitar toda activación si el recorrido no lo
-permite ni explorar todas las posturas; la búsqueda global sigue siendo un fallback.
+El cálculo está en `src/core/nominal_trajectory.cpp`. La acción
+`prepare_cartesian_posture` recibe `full_trajectory: true`. Los ajustes
+`posture.nominal.*` incluyen `budget`, `knot_dt`, `max_knots`, `iterations`,
+`trust_position`, `trust_angle`, `trust_joint`, `minimum_step`,
+`constraint_weight`, `regularization`, `equality_tolerance` y `velocity_fraction`.
+El margen del SQP por fila de igualdad por encima de la tarea de pose es
+`posture.nominal.equality_tolerance` (0.02 en metros o radianes).
+STPIK decide la aceptación final con las tolerancias del goal y los límites
+de las tareas de seguridad.
 
 ## Notas de uso
 

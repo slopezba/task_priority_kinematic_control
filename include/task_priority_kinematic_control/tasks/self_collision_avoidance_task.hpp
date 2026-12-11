@@ -114,6 +114,7 @@ private:
   // Fixed candidate columns and persistent latches, in the same order as task rows.
   std::vector<std::vector<Eigen::Index>> pair_columns_;
   std::vector<unsigned char> pair_active_;
+  std::vector<double> clearances_;
   std::vector<unsigned char> active_joints_;
   size_t ignored_pair_count_ = 0;
   double safe_distance_ = 0.05;

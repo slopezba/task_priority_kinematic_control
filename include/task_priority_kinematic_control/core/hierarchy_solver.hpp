@@ -30,13 +30,14 @@ public:
     std::vector<bool> rank_deficient;
   };
   // Capture the exact strict projector of the existing traversal before this task.
-  // Velocities are physical. Columns of basis are orthonormal after division by scales.
+  // An empty scales vector requests the physical projector directly. Otherwise
+  // columns of basis are orthonormal after division by scales.
   struct Prefix
   {
     size_t before_task = 0;
     size_t locked_leading_dofs = 0;
     Eigen::VectorXd scales, particular;
-    Eigen::MatrixXd basis;
+    Eigen::MatrixXd basis, projector;
     size_t rank = 0;
   };
   WholeBodyCommand solve(const std::vector<TaskComputation> & tasks,
@@ -49,7 +50,7 @@ public:
 
 private:
   Eigen::MatrixXd weighted_inverse(const Eigen::MatrixXd & jacobian) const;
-  Eigen::MatrixXd strict_pseudo_inverse(const Eigen::MatrixXd & matrix) const;
+  Eigen::MatrixXd strict_pseudo_inverse(const Eigen::MatrixXd & matrix, double reference_norm) const;
   Eigen::VectorXd apply_velocity_limits(const Eigen::VectorXd & command) const;
 
   size_t dofs_ = 0;

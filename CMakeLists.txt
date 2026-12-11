@@ -12,8 +12,6 @@ find_package(controller_interface REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(osqp_vendor REQUIRED)
 find_package(osqp REQUIRED)
-find_package(moveit_core REQUIRED)
-find_package(srdfdom REQUIRED)
 find_package(hardware_interface REQUIRED)
 find_package(Threads REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -72,6 +70,7 @@ add_library(${core_target} SHARED
   src/core/exploration_strategy.cpp
   src/core/stpik_check.cpp
   src/core/initial_posture.cpp
+  src/core/posture_cost.cpp
   src/core/nominal_trajectory.cpp
   src/core/posture_action.cpp
   src/core/stpik_check_io.cpp
@@ -123,8 +122,6 @@ target_link_libraries(${core_target}
 )
 
 ament_target_dependencies(${core_target}
-  srdfdom
-  moveit_core
   controller_interface
   ament_index_cpp
   control_msgs
@@ -198,8 +195,6 @@ ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(
   osqp_vendor
   osqp
-  moveit_core
-  srdfdom
   Eigen3
   Threads
   controller_interface

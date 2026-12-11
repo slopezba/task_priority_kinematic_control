@@ -3,6 +3,7 @@
 #include "task_priority_kinematic_control/core/hierarchy_solver.hpp"
 #include "task_priority_kinematic_control/core/task_manager.hpp"
 #include "sura_manipulation_actions/action/check_cartesian_trajectory.hpp"
+#include "task_priority_kinematic_control/core/posture_cost.hpp"
 #include <chrono>
 #include <functional>
 #include <optional>
@@ -20,6 +21,7 @@ class FacingTaskCommon;
 
 struct StpikOptions
 {
+  PostureCostOptions cost;
   double dt = 0.01;
   double stall_window = 1.0;
   // Maximum progress requirements per window. Near the goal, use 10% of the
@@ -74,29 +76,17 @@ struct PreventiveMargin
 {
   double deficit = 0.0;
   Eigen::RowVectorXd gradient;
+  double hard_deficit = -std::numeric_limits<double>::infinity();
 };
-
-struct PostureSafetyCosts
-{
-  double joints = 0.0;
-  double stabilize = 0.0;
-  double self_collision = 0.0;
-  double collision_margin = 0.0;
-  double facing_distance = 0.0;
-  double facing_roll = 0.0;
-};
-
-// Distance to the hard safety boundary, activation distance, and preventive distance.
-// Activation follows the task's latch (including hysteresis), not just distance.
-double posture_limit_cost(
-  double distance, double activation, double preventive, bool active, double active_penalty);
 
 class StpikTaskAccess
 {
-  static std::vector<PreventiveMargin> facing_preventive_margins(
-    const TaskBase &, double * cost = nullptr, double active_penalty = 0.0);
-
 public:
+  using MarginVisitor = std::function<void(double deficit, double hard_deficit,
+    const Eigen::Ref<const Eigen::RowVectorXd> & gradient)>;
+  static void visit_margins(const TaskBase &, const WholeBodyState &,
+    Eigen::RowVectorXd & gradient, bool linearize, const MarginVisitor &);
+
   // Caller serializes with the controller's task/state mutex. Never configures plugins.
   // When supplied, request time bounds offset age even if taking the snapshot was delayed.
   static StpikSnapshot capture(const WholeBodyState &, const std::shared_ptr<WholeBodyModel> &,
@@ -124,8 +114,6 @@ public:
     const TaskBase &, const WholeBodyState &);
   static std::optional<double> active_set_margin(
     const TaskBase &, const WholeBodyState &, const Eigen::MatrixXd & active_jacobian);
-  static PostureSafetyCosts posture_safety_costs(
-    const TaskBase &, const WholeBodyState &, double active_penalty);
 
 private:
   static std::shared_ptr<TaskBase> copy(const TaskBase &, std::string &);
@@ -166,6 +154,7 @@ public:
     const StpikOptions &, const Canceled & canceled = {}, const Progress & progress = {},
     const std::function<void(const WholeBodyState &, double)> & observe = {},
     const std::function<void(const WholeBodyState &, double)> & reference = {},
-    const ValidateTasks & validate_tasks = {}, Rollout * rollout = nullptr);
+    const ValidateTasks & validate_tasks = {}, Rollout * rollout = nullptr,
+    const WholeBodyState * cost_origin = nullptr);
 };
 }  // namespace task_priority_kinematic_control
