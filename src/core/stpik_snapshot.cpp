@@ -345,6 +345,10 @@ std::string StpikTaskAccess::key(const TaskBase & task, bool streamed)
       append(out, source.limit_);
       append(out, source.alpha_);
       append(out, source.delta_);
+      if constexpr (std::is_same_v<std::decay_t<decltype(source)>, FramePositionNormLimitsTask>) {
+        // The release margin already encodes the default hold margin.
+        if (source.hold_margin_ != source.delta_) {append(out, source.hold_margin_);}
+      }
       append(out, source.gain_);
       append(out, source.eps_);
       append(out, source.max_velocity_);

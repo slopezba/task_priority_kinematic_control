@@ -376,6 +376,11 @@ void TaskPriorityController::declare_task_parameters()
     auto_declare_if_missing(this, prefix + "threshold", std::vector<double>{});
     auto_declare_if_missing(this, prefix + "activation_margin", std::vector<double>{});
     auto_declare_if_missing(this, prefix + "release_margin", std::vector<double>{});
+    if (get_node()->get_parameter(prefix + "plugin").as_string() ==
+      "task_priority_kinematic_control/FramePositionNormLimitsTask")
+    {
+      auto_declare_if_missing(this, prefix + "hold_margin", std::vector<double>{});
+    }
     auto_declare_if_missing(this, prefix + "target_yaw", 0.0);
     auto_declare_if_missing(this, prefix + "goal_tolerance", std::vector<double>{});
     auto_declare_if_missing(this, prefix + "trajectory_timeout", 0.5);

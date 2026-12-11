@@ -461,7 +461,9 @@ rcl_interfaces::msg::SetParametersResult validate_joint_limits_marker_parameter_
     const bool debug_task = tilt || pose_limits || norm_task || manipulability;
     if (norm_task) {
       for (const auto & parameter : parameters) {
-        if (parameter.get_name() == prefix + "always_active") {
+        if (parameter.get_name() == prefix + "always_active" ||
+          (position_norm && parameter.get_name() == prefix + "hold_margin"))
+        {
           result.successful = false;
           result.reason = parameter.get_name() + " requires reloading the controller";
           return result;

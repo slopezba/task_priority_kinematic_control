@@ -1312,6 +1312,7 @@ permite ni explorar todas las posturas; la búsqueda global sigue siendo un fall
 - Los tamaños de `dof_weights` y `velocity_limits` deben coincidir con `total_dofs` para cubrir todos los DOFs.
 - Los límites articulares se ordenan como `left_arm_joints` seguido de `right_arm_joints`.
 - `priority` menor significa tarea más importante.
+- `FramePositionNormLimitsTask` admite `hold_margin`, un array opcional de un `double` que por defecto toma `release_margin`. En modo set-based, el objetivo activo es `threshold - hold_margin` y se exige `release_margin <= hold_margin < threshold`. Para cambiarlo, recarga el controlador.
 - Las tareas de pose y posición capturan el objetivo medido al habilitarse con actualización automática; para moverlas, envía un objetivo o feedforward.
 - El backend Pinocchio está registrado, pero no debe usarse en ejecución hasta que se implemente.
 - Si el nodo no recibe navegación o joints, no publica comandos útiles y reporta `waiting_for_state`.

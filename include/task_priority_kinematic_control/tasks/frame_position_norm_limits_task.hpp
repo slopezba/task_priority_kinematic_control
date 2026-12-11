@@ -21,6 +21,7 @@ struct FramePositionNormSnapshot
   double limit = 0.0;       // radius
   double alpha = 0.0;       // activation margin
   double delta = 0.0;       // release margin
+  double hold_margin = 0.0;  // margin of the active set-based target
   std::array<bool, 3> axes{{true, true, true}};
   bool active = false;
   bool always_active = false;
@@ -53,7 +54,7 @@ struct FramePositionNormDebugChannel
 //   axes [x y z] -> sphere of radius `threshold`, [x y] -> cylinder (z free),
 //   [z] -> slab |e_z| <= threshold.
 // Set-based (default): the row only activates when sigma >= threshold - activation_margin,
-// pushes sigma back to threshold - release_margin and releases with hysteresis.
+// drives sigma toward threshold - hold_margin and releases at threshold - release_margin + eps.
 // always_active: the row is always active and drives sigma to zero.
 class FramePositionNormLimitsTask : public TaskBaseCommon
 {
@@ -102,6 +103,7 @@ private:
   double limit_ = 0.05;
   double alpha_ = 0.01;
   double delta_ = 0.02;
+  double hold_margin_ = 0.02;
   double gain_ = 1.0;
   double eps_ = 1e-4;
   double max_velocity_ = 0.1;

@@ -224,6 +224,11 @@ void RuntimeNode::declare_parameters()
     declare_if_missing<std::vector<std::string>>(*this, prefix + "sync_tasks", {});
     declare_if_missing<std::vector<double>>(*this, prefix + "target", {});
     declare_if_missing<std::vector<int64_t>>(*this, prefix + "activation", {});
+    if (this->get_parameter(prefix + "plugin").as_string() ==
+      "task_priority_kinematic_control/FramePositionNormLimitsTask")
+    {
+      declare_if_missing<std::vector<double>>(*this, prefix + "hold_margin", {});
+    }
     declare_if_missing<double>(*this, prefix + "target_yaw", 0.0);
     declare_if_missing<std::vector<double>>(*this, prefix + "goal_tolerance", {});
     declare_if_missing<double>(*this, prefix + "trajectory_timeout", 0.5);

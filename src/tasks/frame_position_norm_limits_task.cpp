@@ -79,6 +79,8 @@ void FramePositionNormLimitsTask::configure(
       0.2 * limit_, "activation_margin");
   delta_ = single_value(get_double_array_param(parameters, "release_margin", {}),
       0.4 * limit_, "release_margin");
+  hold_margin_ = single_value(get_double_array_param(parameters, "hold_margin", {}),
+      delta_, "hold_margin");
   const auto gains = get_double_array_param(parameters, "gain", {});
   gain_ = gains.empty() ? get_double_param(parameters, "gain_scalar", 1.0) :
     single_value(gains, 1.0, "gain");
@@ -99,6 +101,10 @@ void FramePositionNormLimitsTask::configure(
     throw std::invalid_argument(
             "FramePositionNormLimitsTask: require 0 <= activation_margin < release_margin < threshold "
             "and eps < release_margin - activation_margin");
+  }
+  if (!(delta_ <= hold_margin_ && hold_margin_ < limit_)) {
+    throw std::invalid_argument(
+            "FramePositionNormLimitsTask: require release_margin <= hold_margin < threshold");
   }
 
   dofs_ = static_cast<Eigen::Index>(context.model->total_dofs());
@@ -124,6 +130,7 @@ void FramePositionNormLimitsTask::configure(
   debug_channel_.buffer.initialize([&](FramePositionNormSnapshot & snapshot) {
       snapshot = FramePositionNormSnapshot{};
       snapshot.limit = limit_; snapshot.alpha = alpha_; snapshot.delta = delta_;
+      snapshot.hold_margin = hold_margin_;
       snapshot.axes = axes_; snapshot.always_active = always_active_;
     });
   reset();
@@ -222,7 +229,7 @@ void FramePositionNormLimitsTask::update_into(
   } else {
     if (!row_active_ && sigma >= limit_ - alpha_) {row_active_ = true;}
     if (row_active_ && sigma <= limit_ - delta_ + eps_) {row_active_ = false;}
-    target_sigma = limit_ - delta_;
+    target_sigma = limit_ - hold_margin_;
   }
   if (!row_active_) {
     record_status(out, "inside_limit");
@@ -362,6 +369,7 @@ void FramePositionNormLimitsTask::observe_command(const WholeBodyCommand &, int6
   snapshot.limit = limit_;
   snapshot.alpha = alpha_;
   snapshot.delta = delta_;
+  snapshot.hold_margin = hold_margin_;
   snapshot.axes = axes_;
   snapshot.active = last_active_;
   snapshot.always_active = always_active_;

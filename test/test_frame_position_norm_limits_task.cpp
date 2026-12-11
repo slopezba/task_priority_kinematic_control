@@ -144,6 +144,63 @@ TEST_F(PositionNormTest, HysteresisAvoidsChattering)
   EXPECT_TRUE(at({0.081, 0, 0}).active);
 }
 
+TEST_F(PositionNormTest, EmptyHoldMarginUsesReleaseMargin)
+{
+  const auto omitted = at({0.085, 0, 0});
+  auto parameters = norm_parameters();
+  parameters["hold_margin"] = rclcpp::Parameter("hold_margin", std::vector<double>{});
+  configure(task, parameters);
+  const auto empty = at({0.085, 0, 0});
+  EXPECT_EQ(empty.active, omitted.active);
+  EXPECT_EQ(empty.status_message, omitted.status_message);
+  EXPECT_EQ(empty.error(0), omitted.error(0));
+  EXPECT_EQ(empty.desired_velocity(0), omitted.desired_velocity(0));
+}
+
+TEST_F(PositionNormTest, HoldMarginDrivesPastReleaseBound)
+{
+  auto parameters = norm_parameters();
+  parameters["hold_margin"] = rclcpp::Parameter("hold_margin", std::vector<double>{0.055});
+  parameters["debug"] = rclcpp::Parameter("debug", true);
+  configure(task, parameters);
+
+  EXPECT_FALSE(at({0.079, 0, 0}).active);
+  const auto holding = at({0.085, 0, 0});
+  ASSERT_TRUE(holding.active);
+  EXPECT_EQ(holding.status_message, "holding_limit");
+  EXPECT_NEAR(holding.error(0), 0.045 - 0.085, 1e-12);
+  EXPECT_NEAR(holding.desired_velocity(0), 0.045 - 0.085, 1e-12);
+
+  FramePositionNormLimitsTask copy(task);
+  EXPECT_EQ(copy.update(state, backend).desired_velocity(0), holding.desired_velocity(0));
+  task.observe_command(WholeBodyCommand{}, 1000);
+  const auto * snapshot = task.consume_snapshot();
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->delta, 0.04);
+  EXPECT_EQ(snapshot->hold_margin, 0.055);
+
+  const auto before_release = at({0.0605, 0, 0});
+  ASSERT_TRUE(before_release.active);
+  EXPECT_LT(before_release.desired_velocity(0), 0.0);
+  const auto released = at({0.0599, 0, 0});
+  EXPECT_EQ(released.status_message, "inside_limit");
+  EXPECT_FALSE(released.active);
+  EXPECT_FALSE(task.row_active());
+  EXPECT_EQ(released.desired_velocity(0), 0.0);
+  EXPECT_FALSE(task.build_status().active);
+}
+
+TEST_F(PositionNormTest, InvalidHoldMarginsAreRejected)
+{
+  auto parameters = norm_parameters();
+  for (const double margin : {0.039, 0.1, 0.11}) {
+    SCOPED_TRACE(margin);
+    parameters["hold_margin"] = rclcpp::Parameter("hold_margin", std::vector<double>{margin});
+    FramePositionNormLimitsTask bad;
+    EXPECT_THROW(bad.configure("bad", "p", parameters, TaskContext{model}), std::invalid_argument);
+  }
+}
+
 TEST_F(PositionNormTest, MaskedAxisIsFreeCylinder)
 {
   auto parameters = norm_parameters();

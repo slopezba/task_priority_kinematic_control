@@ -1464,6 +1464,32 @@ TEST_F(StpikTest, LocalRejoinRequiresConsecutiveFeasibleNominalChecks)
   EXPECT_EQ(second.candidates, 1u);
 }
 
+TEST_F(StpikTest, PositionNormHoldMarginIsCapturedAndFingerprintChanges)
+{
+  const TaskContext context{model, backend};
+  const auto make_norm = [&](std::vector<double> hold_margin) {
+      auto norm = std::make_shared<FramePositionNormLimitsTask>();
+      norm->configure("base_region", "FramePositionNormLimitsTask", {
+        {"threshold", rclcpp::Parameter("threshold", std::vector<double>{0.1})},
+        {"hold_margin", rclcpp::Parameter("hold_margin", hold_margin)}}, context);
+      norm->update(state, *backend);
+      return norm;
+    };
+  tasks.push_back(make_norm({0.055}));
+  auto captured = snapshot();
+  ASSERT_TRUE(captured.unavailable_reason.empty()) << captured.unavailable_reason;
+  ASSERT_EQ(captured.tasks.size(), tasks.size());
+
+  auto moved = state;
+  moved.base_position.x() += 0.085;
+  const auto out = captured.tasks.back()->update(moved, *captured.backend);
+  ASSERT_TRUE(out.active);
+  EXPECT_NEAR(out.desired_velocity(0), 0.045 - 0.085, 1e-12);
+
+  tasks.back() = make_norm({});
+  EXPECT_NE(captured.configuration, snapshot().configuration);
+}
+
 TEST_F(StpikTest, LocalCostWeightsAddManipulabilityAndTerminalContinuability)
 {
   auto request = local_goal(true);
