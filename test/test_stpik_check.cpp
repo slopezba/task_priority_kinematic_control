@@ -654,6 +654,61 @@ TEST_F(SplitFacingStpikTest, SimulatesTheSplitHierarchyUsingShiftedTrackingAndPh
   for (const auto & task : tasks) {EXPECT_FALSE(task->enabled());}
 }
 
+TEST_F(SplitFacingStpikTest, PlanningSnapshotIsReusedAndCheckedForDriftAtAdmission)
+{
+  using namespace std::chrono_literals;
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto node = std::make_shared<rclcpp::Node>("frozen_stpik_seed_test", rclcpp::NodeOptions().context(context));
+  rclcpp::ExecutorOptions executor_options;
+  executor_options.context = context;
+  rclcpp::executors::SingleThreadedExecutor executor(executor_options);
+  executor.add_node(node);
+  int freshness_checks = 0;
+  StpikCheckIO io;
+  io.configure(node.get(), [this](const auto &, const auto &) {return snapshot();},
+    [&](const auto &, const auto &, const auto &, auto & reason) {
+      ++freshness_checks;
+      reason = "Live state left the snapshot tolerance";
+      return false;
+    });
+  auto client = rclcpp_action::create_client<StpikAction>(node, "task_priority/check_cartesian_trajectory");
+  ASSERT_TRUE(client->wait_for_action_server(2s));
+
+  auto request = split_goal();
+  request.planning_only = true;
+  auto sent = client->async_send_goal(request);
+  ASSERT_EQ(executor.spin_until_future_complete(sent, 3s), rclcpp::FutureReturnCode::SUCCESS);
+  auto handle = sent.get();
+  ASSERT_TRUE(handle);
+  auto result = client->async_get_result(handle);
+  ASSERT_EQ(executor.spin_until_future_complete(result, 3s), rclcpp::FutureReturnCode::SUCCESS);
+  const auto planned = result.get().result;
+  ASSERT_TRUE(planned);
+  ASSERT_EQ(planned->outcome, planned->SUCCESS) << planned->message;
+  ASSERT_NE(planned->validation_id, 0u);
+  EXPECT_EQ(freshness_checks, 0);
+
+  request.validation_id = planned->validation_id;
+  request.planning_only = false;
+  const auto seed = io.planning_seed(request, StpikCheckIO::read_options(node.get()));
+  ASSERT_TRUE(seed);
+  EXPECT_DOUBLE_EQ(seed->second.cost, planned->cost);
+  EXPECT_TRUE(seed->first.initial_state.joint_positions.isApprox(state.joint_positions));
+
+  sent = client->async_send_goal(request);
+  ASSERT_EQ(executor.spin_until_future_complete(sent, 3s), rclcpp::FutureReturnCode::SUCCESS);
+  handle = sent.get();
+  ASSERT_TRUE(handle);
+  result = client->async_get_result(handle);
+  ASSERT_EQ(executor.spin_until_future_complete(result, 3s), rclcpp::FutureReturnCode::SUCCESS);
+  const auto rejected = result.get().result;
+  ASSERT_TRUE(rejected);
+  EXPECT_EQ(rejected->outcome, rejected->UNAVAILABLE);
+  EXPECT_EQ(rejected->code, "STALE_SNAPSHOT");
+  EXPECT_EQ(freshness_checks, 1);
+}
+
 TEST_F(SplitFacingStpikTest, FreezesOffsetFreshnessAtRequestTimeDespiteDelayedCapture)
 {
   using namespace std::chrono_literals;

@@ -275,7 +275,7 @@ TEST_F(NominalPlannerTest, FullRankPostureReturnsTheMeasuredState)
   const auto plan = optimize_posture(snapshot(), request(0.0, 1.0), {}, {}, {}, {});
   EXPECT_FALSE(plan.move);
   EXPECT_EQ(plan.summary.level, "stpik");
-  EXPECT_NE(plan.summary.fallback_reason.find("no null space"), std::string::npos);
+  EXPECT_NE(plan.summary.kept_reason.find("no null space"), std::string::npos);
   EXPECT_TRUE(plan.target.joint_positions.isApprox(state.joint_positions));
   EXPECT_DOUBLE_EQ(plan.summary.cost, plan.summary.baseline_cost);
 }
@@ -303,7 +303,7 @@ TEST_F(NominalPlannerTest, MissingNominalTaskKeepsTheValidatedRollout)
   const auto plan = optimize_nominal_trajectory(snapshot(), request(0.0, 1.0), {}, {}, {}, {});
   EXPECT_EQ(plan.validation.outcome, plan.validation.SUCCESS);
   EXPECT_TRUE(plan.joints.points.empty());
-  EXPECT_NE(plan.fallback_reason.find("RobotNominalTask"), std::string::npos);
+  EXPECT_NE(plan.kept_reason.find("RobotNominalTask"), std::string::npos);
 }
 
 TEST_F(NominalPlannerTest, HierarchyValidationUsesEqualityMarginAndPreservesSetBasedLimit)
@@ -496,6 +496,7 @@ protected:
     goal.path_tolerance = {0.1, 0.1, 0.1, 0.1, 0.15, 0.01};
     goal.goal_tolerance = {0.05, 0.05, 0.05, 0.05, 0.1, 0.003};
     simulation.dt = 0.02;
+    simulation.screening_dt = 0.05;
     simulation.wall_timeout = 60;
     options.knot_dt = 0.2;
     options.budget = 60;
@@ -510,10 +511,6 @@ protected:
       path, timing, reason)) << reason;
     goal.facing_path = facing::toMessage(left_goal, right_goal, path.knots());
     goal.facing_timing = timing.phases();
-    goal.facing_motion_limits = {0.02, 0.2, 0.02, 0.2};
-    goal.facing_angular_step = 0.02;
-    goal.facing_orientation_fraction = 0.5;
-    goal.facing_orientation_phase_distance = from.distance - 0.001;
   }
 
   NominalPlan optimize()
@@ -548,13 +545,13 @@ TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncrement
   PostureOptions settings;
   settings.radius = 0.04;
   const auto ip = optimize_posture(snapshot(), goal, simulation, settings, {}, {});
-  ASSERT_TRUE(ip.move) << ip.summary.fallback_reason;
+  ASSERT_TRUE(ip.move) << ip.summary.kept_reason;
   ASSERT_GE(ip.path.size(), 2u);
   EXPECT_LT(ip.summary.cost, ip.summary.baseline_cost);
 
   const auto transition = facing_posture_check_goal(ip);
   sura_manipulation_actions::WholeBodyNominal nominal;
-  ASSERT_TRUE(nominal.init(transition.nominal_joints, transition.nominal_base, reason)) << reason;
+  ASSERT_TRUE(nominal.init(transition.transition_joints, transition.transition_base, reason)) << reason;
   for (double t = 0.0; t < nominal.duration(); t += simulation.dt) {
     sura_manipulation_actions::WholeBodyNominalSample sample;
     ASSERT_TRUE(nominal.sample(t, sample, reason)) << reason;
@@ -567,19 +564,54 @@ TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncrement
     EXPECT_LT(rows.error.head<4>().cwiseAbs().maxCoeff(), settings.nullspace_tolerance);
     EXPECT_LT(std::abs(rows.error(5)), settings.nullspace_tolerance);
   }
-  EXPECT_NO_THROW(check_repositioning(ip, {}));
+  double observed = 0.0;
+  const auto rollout = StpikCheck::run(snapshot(), transition, simulation, {}, {},
+    [&](const WholeBodyState & measured, double time) {
+      if (time > nominal.duration()) {return;}
+      const auto left = backend->compute_frame_state(measured, "left").pose;
+      const auto right = backend->compute_frame_state(measured, "right").pose;
+      EXPECT_TRUE(facing::withinTransition(
+        facing::evaluate(left, right, {}, {}, left_goal, right_goal, from, 0.02),
+        settings.nullspace_tolerance));
+      observed = time;
+    });
+  ASSERT_EQ(rollout.outcome, rollout.SUCCESS) << rollout.message;
+  EXPECT_GE(observed, nominal.duration() - simulation.dt);
 
-  // Mirror the client by rebuilding the facing path at the proposed posture.
-  const auto selected = posture_snapshot(ip);
-  const auto left = backend->compute_frame_state(ip.target, "left").pose;
-  const auto right = backend->compute_frame_state(ip.target, "right").pose;
-  ASSERT_TRUE(facing::endpoints(left, right, left_goal, right_goal, to.roll,
-    to.distance, 0.02, from, to, reason)) << reason;
-  set_path();
-  const auto wt = optimize_nominal_trajectory(selected, goal, simulation, options, {}, {}, &state);
+  const auto wt = optimize_nominal_trajectory(posture_snapshot(ip), goal, simulation, options,
+    {}, {}, &state, [&](const NominalPlan & candidate, const StpikOptions & check_options,
+      const StpikCheck::Canceled & canceled, const StpikCheck::Observer & observe) {
+        auto check = ip;
+        check.simulation = check_options;
+        const auto continuation = nominal_tracking_goal(goal, candidate);
+        return recheck_posture(check, canceled, &state, &continuation, observe);
+      }, ip.summary.cost);
   ASSERT_EQ(wt.validation.outcome, wt.validation.SUCCESS) << wt.validation.message;
   EXPECT_LE(wt.cost, ip.summary.cost + 1e-9);
   EXPECT_TRUE(wt.knots.front().tail(3).isApprox(ip.target.joint_positions));
+}
+
+TEST_F(FacingNominalTest, AnInvalidTransitionLeavesTheValidatedGeometricPlan)
+{
+  state.joint_positions(2) = 0.96;
+  backend->update(state);
+  std::string reason;
+  ASSERT_TRUE(facing::endpoints(backend->get_frame_state("left").pose,
+    backend->get_frame_state("right").pose, left_goal, right_goal,
+    std::numeric_limits<double>::quiet_NaN(), from.distance, 0.02, from, to, reason)) << reason;
+  to.roll = facing::wrapAngle(from.roll - 0.25);
+  set_path();
+  goal.path_tolerance[4] = goal.goal_tolerance[4] = 0.35;
+  PostureOptions settings;
+  settings.radius = 0.04;
+  // Any movement candidate needs the full transition duration, regardless of its cost.
+  goal.transition_timeout = settings.duration * 0.5;
+  const auto incumbent = optimize_posture(snapshot(), goal, simulation, settings, {}, {});
+  EXPECT_EQ(incumbent.summary.level, "stpik");
+  EXPECT_TRUE(incumbent.summary.baseline_feasible);
+  EXPECT_EQ(incumbent.summary.cost, incumbent.summary.baseline_cost);
+  EXPECT_FALSE(incumbent.move);
+  EXPECT_TRUE(incumbent.target.joint_positions.isApprox(state.joint_positions));
 }
 
 TEST_F(FacingNominalTest, PrimaryPathUsesTheReferenceTaskControlledPoints)

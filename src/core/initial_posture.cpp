@@ -55,14 +55,6 @@ std::shared_ptr<TaskBase> find(const TaskList & tasks, const std::string & id)
   }
   throw std::runtime_error("Missing posture task: " + id);
 }
-StpikSnapshot clone(const StpikSnapshot & s)
-{
-  if (!s.unavailable_reason.empty()) {throw std::runtime_error(s.unavailable_reason);}
-  auto c = StpikTaskAccess::capture(s.initial_state, s.model, s.backend, s.solver, s.tasks);
-  if (!c.unavailable_reason.empty()) {throw std::runtime_error(c.unavailable_reason);}
-  c.captured = s.captured;
-  return c;
-}
 V coords(const WholeBodyState & s)
 {
   V v(6 + s.joint_positions.size());
@@ -363,20 +355,11 @@ void describe_configuration(
     target.joint_positions.data() + target.joint_positions.size());
 }
 
-class TransitionUnsettled : public std::runtime_error
-{
-public:
-  using std::runtime_error::runtime_error;
-};
-
 void require_success(const StpikAction::Result & result)
 {
   if (result.outcome == result.SUCCESS) {return;}
   const std::string detail = result.code + " at t=" + std::to_string(result.time_from_start) +
     " s [" + result.task_id + "/" + result.constraint + "]: " + result.message;
-  if (result.code == "TRANSITION_STALLED" || result.code == "TRANSITION_TIMEOUT") {
-    throw TransitionUnsettled(detail);
-  }
   throw std::runtime_error(detail);
 }
 
@@ -385,7 +368,6 @@ struct FacingGeometry
   std::shared_ptr<FacingTaskCommon> task;
   facing::PureAxis left, right;
   facing::Path path;
-  facing::ToleranceRamp ramp;
 
   FacingGeometry(const TaskList & tasks, const Preparation::Goal & goal)
   : task(std::dynamic_pointer_cast<FacingTaskCommon>(find(tasks, goal.task_id)))
@@ -394,7 +376,6 @@ struct FacingGeometry
     if (!task || !facing::fromMessage(goal.facing_path, left, right, path, error)) {
       throw std::runtime_error("Invalid facing posture request: " + error);
     }
-    ramp = facing::rampFromMessage(goal.facing_path);
   }
 
   void frames(const KinematicsBackend & backend, FrameState & a, FrameState & b) const
@@ -406,25 +387,7 @@ struct FacingGeometry
     {throw std::runtime_error(error);}
   }
 
-  void retarget(const KinematicsBackend & backend, StpikAction::Goal & goal) const
-  {
-    FrameState a, b;
-    frames(backend, a, b);
-    facing::Reference start, target;
-    std::string error;
-    facing::Path rebuilt;
-    facing::Timing timing;
-    const auto & end = path.knots().back().reference;
-    const auto & limits = goal.facing_motion_limits;
-    if (!facing::endpoints(a.pose, b.pose, left, right, end.roll, end.distance,
-        task->min_distance(), start, target, error, false) ||
-      !facing::geometricPath(start, target, goal.facing_orientation_fraction,
-        goal.facing_angular_step, goal.facing_orientation_phase_distance,
-        {limits[1], limits[0], limits[3], limits[2]}, rebuilt, timing, error))
-    {throw std::runtime_error(error);}
-    goal.facing_path = facing::toMessage(left, right, rebuilt.knots(), ramp);
-    goal.facing_timing = timing.phases();
-  }
+
 };
 
 // Apply a spatial increment in the controller's active coordinates.
@@ -482,10 +445,10 @@ StpikAction::Goal facing_posture_check_goal(const PosturePlan & plan)
   std::string error;
   if (!sura_manipulation_actions::buildWholeBodyNominal(times, base, joints,
       plan.snapshot.model->all_joint_names(), plan.snapshot.model->world_frame(),
-      check.nominal_joints, check.nominal_base, error))
+      check.transition_joints, check.transition_base, error))
   {throw std::runtime_error(error);}
   // Each segment stays on its chord. Derivatives at the knots are zero.
-  for (auto & point : check.nominal_joints.points) {
+  for (auto & point : check.transition_joints.points) {
     std::fill(point.velocities.begin(), point.velocities.end(), 0.0);
     std::fill(point.accelerations.begin(), point.accelerations.end(), 0.0);
   }
@@ -496,7 +459,7 @@ StpikAction::Goal posture_tracking_goal(const Preparation::Goal & g) {return tra
 
 StpikSnapshot posture_snapshot(const PosturePlan & p)
 {
-  auto sim = clone(p.snapshot);
+  auto sim = StpikTaskAccess::clone(p.snapshot);
   if (p.move && p.request.facing_path.points.empty()) {
     const auto commands = prepare_tasks(sim.tasks, *sim.model, p.request);
     posture_path_reference(commands, p, p.options.duration);
@@ -507,15 +470,12 @@ StpikSnapshot posture_snapshot(const PosturePlan & p)
   return sim;
 }
 
-void check_repositioning(const PosturePlan & p, const StpikCheck::Canceled & canceled)
+namespace
 {
-  if (!p.move) {return;}
-  auto sim = clone(p.snapshot);
-  if (!p.request.facing_path.points.empty()) {
-    require_success(StpikCheck::run(std::move(sim), facing_posture_check_goal(p),
-      p.simulation, canceled));
-    return;
-  }
+WholeBodyState settle_pose(const PosturePlan & p, const StpikCheck::Canceled & canceled)
+{
+  if (!p.move) {return p.snapshot.initial_state;}
+  auto sim = StpikTaskAccess::clone(p.snapshot);
   auto hold = tracking(p.request);
   hold.trajectory.target_pose = hold.trajectory.start_pose;
   hold.trajectory.duration = p.options.duration + p.options.settle;
@@ -530,30 +490,30 @@ void check_repositioning(const PosturePlan & p, const StpikCheck::Canceled & can
     [&](const auto & state, double) {reached = state;},
     [&](const auto &, double time) {posture_path_reference(commands, p, time);}, validate));
   if (!posture_reached(reached, p.target, p.options)) {
-    throw TransitionUnsettled("Repositioning failed to settle within the posture tolerance");
+    throw std::runtime_error("Repositioning failed to settle within the posture tolerance");
   }
-  // The tracking path must also work from the state actually reached in the transition.
-  auto settled = posture_snapshot(p);
-  settled.initial_state = std::move(reached);
-  require_success(StpikCheck::run(std::move(settled), tracking(p.request), p.simulation, canceled));
+  return reached;
 }
+}  // namespace
 
 StpikAction::Result recheck_posture(const PosturePlan & p, const StpikCheck::Canceled & canceled,
-  const WholeBodyState * origin)
+  const WholeBodyState * origin, const StpikAction::Goal * continuation,
+  const StpikCheck::Observer & observe_continuation)
 {
-  auto sim = posture_snapshot(p);
-  auto goal = tracking(p.request);
-  if (!p.request.facing_path.points.empty()) {
-    goal = facing_posture_check_goal(p);
-    if (p.move) {
-      goal.nominal_joints = trajectory_msgs::msg::JointTrajectory();
-      goal.nominal_base = trajectory_msgs::msg::MultiDOFJointTrajectory();
-      sim.backend->update(sim.initial_state);
-      FacingGeometry(sim.tasks, p.request).retarget(*sim.backend, goal);
-    }
+  const bool facing = !p.request.facing_path.points.empty();
+  auto sim = facing ? StpikTaskAccess::clone(p.snapshot) : posture_snapshot(p);
+  auto goal = continuation ? *continuation :
+    (facing ? facing_posture_check_goal(p) : tracking(p.request));
+  if (facing && p.move && continuation) {
+    const auto transition = facing_posture_check_goal(p);
+    goal.transition_joints = transition.transition_joints;
+    goal.transition_base = transition.transition_base;
+    goal.transition_task_tolerance = transition.transition_task_tolerance;
+  } else if (!facing && p.move) {
+    sim.initial_state = settle_pose(p, canceled);
   }
-  const auto result = StpikCheck::run(std::move(sim), goal, p.simulation, canceled, {}, {}, {},
-    {}, nullptr, origin ? origin : &p.snapshot.initial_state);
+  const auto result = StpikCheck::run(std::move(sim), goal, p.simulation, canceled, {},
+    observe_continuation, {}, {}, nullptr, origin ? origin : &p.snapshot.initial_state, true);
   require_success(result);
   return result;
 }
@@ -561,7 +521,8 @@ StpikAction::Result recheck_posture(const PosturePlan & p, const StpikCheck::Can
 PosturePlan optimize_posture(
   StpikSnapshot snapshot, const Preparation::Goal & goal,
   const StpikOptions & simulation, const PostureOptions & options,
-  const StpikCheck::Canceled & canceled, const std::function<void(unsigned)> & feedback)
+  const StpikCheck::Canceled & canceled, const std::function<void(unsigned)> & feedback,
+  const StpikAction::Result * baseline)
 {
   PosturePlan best;
   best.snapshot = std::move(snapshot);
@@ -570,21 +531,21 @@ PosturePlan optimize_posture(
   best.options = options;
   best.target = best.snapshot.initial_state;
   // A baseline rollout gets the normal STPIK timeout even at zero optimization budget.
-  summarize_rollout(recheck_posture(best, canceled), best.summary);
+  summarize_rollout(baseline ? *baseline : recheck_posture(best, canceled), best.summary);
   best.summary.level = "stpik";
   best.summary.baseline_feasible = true;
   best.summary.baseline_cost = best.summary.cost;
   describe_configuration(best.summary, *best.snapshot.model, best.target);
   if (options.budget <= 0.0) {
-    best.summary.fallback_reason = "Initial posture budget is zero";
+    best.summary.kept_reason = "Initial posture budget is zero";
     return best;
   }
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(options.budget);
   const auto stop = [&] {return (canceled && canceled()) || std::chrono::steady_clock::now() >= deadline;};
-  best.summary.fallback_reason = "No feasible null-space step lowered the rollout cost";
+  best.summary.kept_reason = "No feasible null-space step lowered the rollout cost";
   try {
-    auto probe = clone(best.snapshot);
+    auto probe = StpikTaskAccess::clone(best.snapshot);
     const bool facing = !goal.facing_path.points.empty();
     std::optional<FacingGeometry> geometry;
     if (facing) {
@@ -698,12 +659,37 @@ PosturePlan optimize_posture(
     auto current = best.target, trial = current;
     update(current, true);
     double step = options.radius;
-    unsigned evaluations = 1;
-    while (step >= options.minimum_step && !stop()) {
+    unsigned evaluations = 0;
+    size_t screened_size = 0;
+    std::vector<std::pair<double, size_t>> shortlist;
+    shortlist.reserve(options.max_candidates);
+    candidate.simulation.dt = std::min(simulation.screening_dt, simulation.stall_window);
+    double screening_seconds = 0.0;
+    const auto time_for_screening = [&] {
+        const double validation_seconds = shortlist.empty() ? 0.0 :
+          screening_seconds * candidate.simulation.dt / simulation.dt;
+        return std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count() >
+          screening_seconds + validation_seconds;
+      };
+    const auto screen = [&] {
+        const auto start = std::chrono::steady_clock::now();
+        screened_size = candidate.path.size();
+        try {
+          const auto report = recheck_posture(candidate, stop);
+          shortlist.emplace_back(report.cost, screened_size);
+        } catch (const std::runtime_error &) {
+          // A rejected screen never changes the incumbent.
+        }
+        screening_seconds = std::max(screening_seconds,
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        ++evaluations;
+        if (feedback) {feedback(evaluations);}
+      };
+    while (step >= options.minimum_step && !stop() && time_for_screening()) {
       if (!std::isfinite(update(current, false))) {break;}
       solver.solve(equalities, nullptr, simulation.singular_value_tolerance, &prefix);
       if (prefix.projector.norm() <= simulation.singular_value_tolerance) {
-        if (!best.move) {best.summary.fallback_reason = "Primary tasks have no null space";}
+        if (!best.move) {best.summary.kept_reason = "Primary tasks have no null space";}
         break;
       }
       gradient.setZero();
@@ -733,33 +719,42 @@ PosturePlan optimize_posture(
       candidate.target = trial;
       candidate.path.push_back(trial);
       candidate.move = true;
-      try {
-        summarize_rollout(recheck_posture(candidate, stop), candidate.summary);
-        if (candidate.summary.cost < best.summary.cost) {
-          check_repositioning(candidate, stop);
-          candidate.summary.level = "ip";
-          candidate.summary.fallback_reason.clear();
-          describe_configuration(candidate.summary, *candidate.snapshot.model, trial);
-          best = candidate;
-        }
-        current = trial;
-      } catch (const TransitionUnsettled & error) {
-        // A safety latch can prevent a hold at a prefix endpoint. The full
-        // path to a later endpoint still has to pass transition validation.
-        current = trial;
-        if (!best.move) {best.summary.fallback_reason = error.what();}
-      } catch (const std::runtime_error & error) {
-        candidate.path.pop_back();
-        step *= 0.5;
-        if (!best.move) {best.summary.fallback_reason = error.what();}
+      current = trial;
+      if ((candidate.path.size() - 1) % options.screening_stride == 0) {
+        screen();
+        if (evaluations == options.max_candidates) {break;}
       }
-      if (feedback) {feedback(++evaluations);}
     }
-  } catch (const std::runtime_error & error) {
-    if (!best.move) {best.summary.fallback_reason = error.what();}
+    if (!stop() && time_for_screening() && candidate.move && screened_size != candidate.path.size() &&
+      evaluations < options.max_candidates)
+    {screen();}
+
+    std::sort(shortlist.begin(), shortlist.end());
+    candidate.simulation = simulation;
+    for (const auto & [cost, size] : shortlist) {
+      if (stop()) {break;}
+      // Each endpoint is a prefix of the same descending path.
+      candidate.target = candidate.path[size - 1];
+      try {
+        PosturePlan finalist = candidate;
+        finalist.path.resize(size);
+        const auto report = recheck_posture(finalist, stop);
+        if (!(report.cost < best.summary.cost)) {continue;}
+        summarize_rollout(report, finalist.summary);
+        finalist.summary.level = "ip";
+        finalist.summary.kept_reason.clear();
+        describe_configuration(finalist.summary, *finalist.snapshot.model, finalist.target);
+        best = std::move(finalist);
+        break;
+      } catch (const std::runtime_error &) {
+        // A coarse pass is only a shortlist entry.
+      }
+    }
+  } catch (const std::runtime_error &) {
+    if (!best.move) {best.summary.kept_reason = "Initial posture refinement unavailable";}
   }
   if (canceled && canceled()) {throw std::runtime_error("Posture search canceled");}
-  if (!best.move && stop()) {best.summary.fallback_reason = "Initial posture budget exhausted";}
+  if (!best.move && stop()) {best.summary.kept_reason = "Planning budget exhausted during posture search";}
   return best;
 }
 }  // namespace task_priority_kinematic_control

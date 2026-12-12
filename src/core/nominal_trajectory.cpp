@@ -163,9 +163,11 @@ class Planner
 public:
   Planner(const StpikSnapshot & start, const Preparation::Goal & goal, const StpikOptions & simulation,
     const NominalOptions & options, const StpikCheck::Canceled & canceled,
-    const NominalFeedback & feedback, const WholeBodyState * cost_origin)
+    const NominalFeedback & feedback, const WholeBodyState * cost_origin, const NominalValidation & validate,
+    std::optional<double> incumbent_cost)
   : start_(start), goal_(goal), simulation_(simulation), options_(options),
-    canceled_(canceled), feedback_(feedback), cost_origin_(cost_origin ? *cost_origin : start.initial_state)
+    canceled_(canceled), feedback_(feedback), validate_(validate),
+    cost_origin_(cost_origin ? *cost_origin : start.initial_state), incumbent_cost_(incumbent_cost)
   {
     if (!start.unavailable_reason.empty() || !start.model || !start.backend) {
       throw std::runtime_error("Nominal planning snapshot unavailable: " + start.unavailable_reason);
@@ -211,29 +213,29 @@ public:
     best.times = times_;
     best.facing_path = goal_.facing_path;
     best.method = "stpik_rollout";
+    deadline_ = std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(options_.budget));
     report("Nominal: STPIK rollout seed");
     best.validation = rollout(best.knots);
-    best.cost = best.validation.cost;
+    best.cost = incumbent_cost_.value_or(best.validation.cost);
     if (best.validation.outcome != best.validation.SUCCESS) {
       throw std::runtime_error(best.validation.code + ": " + best.validation.message);
     }
     if (options_.budget == 0.0) {
-      best.fallback_reason = "Nominal optimization budget is zero";
+      best.kept_reason = "Nominal optimization budget is zero";
       return best;
     }
-    deadline_ = std::chrono::steady_clock::now() +
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::duration<double>(options_.budget));
-    best.fallback_reason = "SQP found no lower-cost trajectory that passed STPIK";
+    best.kept_reason = "SQP found no lower-cost trajectory that passed STPIK";
     try {
       classify();
       refine(best);
     } catch (const std::runtime_error & error) {
-      if (best.joints.points.empty()) {best.fallback_reason = error.what();}
+      if (best.joints.points.empty()) {best.kept_reason = error.what();}
     }
     if (canceled_ && canceled_()) {throw std::runtime_error("Nominal trajectory planning canceled");}
     if (best.joints.points.empty() && expired()) {
-      best.fallback_reason = "Nominal optimization budget exhausted";
+      best.kept_reason = "Nominal optimization budget exhausted";
     }
     return best;
   }
@@ -304,9 +306,8 @@ private:
   }
   StpikSnapshot clone() const
   {
-    auto out = StpikTaskAccess::capture(start_.initial_state, start_.model, start_.backend, start_.solver, start_.tasks);
+    auto out = StpikTaskAccess::clone(start_);
     if (!out.unavailable_reason.empty()) {throw std::runtime_error(out.unavailable_reason);}
-    out.captured = start_.captured;
     return out;
   }
   bool expired() const {return (canceled_ && canceled_()) || std::chrono::steady_clock::now() >= deadline_;}
@@ -386,19 +387,26 @@ private:
   // Seeds
   StpikAction::Result rollout(std::vector<V> & seed)
   {
-    seed.assign(times_.size(), V());
+    seed.assign(times_.size(), V(n_));
     seed[0] = coords(start_.initial_state);
     size_t next = 1;
-    auto sim = clone();
-    const auto check = nominal_tracking_goal(goal_, NominalPlan());
-    auto result = StpikCheck::run(std::move(sim), check, simulation_,
-      canceled_, {}, [&](const WholeBodyState & state, double time) {
+    const auto stop = [&] {return options_.budget > 0.0 ? expired() : canceled_ && canceled_();};
+    const auto observe = [&](const WholeBodyState & state, double time) {
         while (next < times_.size() && time + simulation_.numerical_tolerance >= times_[next]) {
-          seed[next] = coords(state);
-          if (base_locked_) {seed[next].head<6>() = current_.head<6>();}
-          ++next;
+          auto & knot = seed[next++];
+          knot << state.base_position, state.base_rpy, state.joint_positions;
+          if (base_locked_) {knot.head<6>() = current_.head<6>();}
         }
-      }, {}, {}, nullptr, &cost_origin_);
+      };
+    StpikAction::Result result;
+    if (validate_) {
+      auto coarse = simulation_;
+      coarse.dt = std::min(coarse.screening_dt, coarse.stall_window);
+      result = validate_(NominalPlan(), coarse, stop, observe);
+    } else {
+      const auto check = nominal_tracking_goal(goal_, NominalPlan());
+      result = StpikCheck::run(clone(), check, simulation_, stop, {}, observe, {}, {}, nullptr, &cost_origin_);
+    }
     for (; next < times_.size(); ++next) {seed[next] = seed[next - 1];}
     return result;
   }
@@ -623,9 +631,18 @@ private:
     trust.tail(joints_).setConstant(options_.trust_joint);
     if (base_locked_) {trust.head<6>().setZero();}
     auto x = best.knots, candidate = x, trial = x;
+    std::optional<NominalPlan> screened;
+    auto screened_options = simulation_;
+    screened_options.dt = std::min(simulation_.screening_dt, simulation_.stall_window);
+    auto screening_time = std::chrono::steady_clock::duration::zero();
+    const auto time_for_screening = [&] {
+        const auto reserve = screened ? screening_time * (1.0 + screened_options.dt / simulation_.dt) :
+          screening_time * 1.0;
+        return deadline_ - std::chrono::steady_clock::now() > reserve;
+      };
     Evaluation current, evaluation;
     evaluate(x, current);
-    for (int iteration = 0; iteration < static_cast<int>(options_.iterations) && !expired(); ++iteration) {
+    for (int iteration = 0; iteration < static_cast<int>(options_.iterations) && !expired() && time_for_screening(); ++iteration) {
       bool accepted = false;
       if (step(x, current, trust, candidate)) {
         for (double alpha = 1.0; alpha * trust.maxCoeff() >= options_.minimum_step && !expired(); alpha *= 0.5) {
@@ -637,10 +654,12 @@ private:
           x.swap(trial);
           std::swap(current, evaluation);
           accepted = true;
-          std::string failure;
-          auto plan = current.safe ? finish(x, failure) : std::nullopt;
-          if (plan && plan->cost < best.cost) {best = std::move(*plan);}
-          else if (best.joints.points.empty() && !failure.empty()) {best.fallback_reason = std::move(failure);}
+          if (current.safe && time_for_screening()) {
+            const auto start = std::chrono::steady_clock::now();
+            auto plan = finish(x, screened_options);
+            screening_time = std::max(screening_time, std::chrono::steady_clock::now() - start);
+            if (plan && (!screened || plan->cost < screened->cost)) {screened = std::move(plan);}
+          }
           break;
         }
       }
@@ -649,9 +668,14 @@ private:
         if (trust.maxCoeff() < options_.minimum_step) {break;}
       }
     }
+    if (screened && !expired()) {
+      if (auto plan = finish(screened->knots, simulation_); plan && plan->cost < best.cost) {
+        best = std::move(*plan);
+      }
+    }
   }
 
-  std::optional<NominalPlan> finish(const std::vector<V> & x, std::string & failure)
+  std::optional<NominalPlan> finish(const std::vector<V> & x, const StpikOptions & simulation)
   {
     if (expired()) {return std::nullopt;}
     NominalPlan plan;
@@ -665,15 +689,17 @@ private:
     std::string error;
     if (!sura_manipulation_actions::buildWholeBodyNominal(times_, base, joints, start_.model->all_joint_names(),
       start_.model->world_frame(), plan.joints, plan.base, error))
-    {failure = error; return std::nullopt;}
+    {return std::nullopt;}
     if (facing_) {plan.facing_path = goal_.facing_path;}
-    plan.validation = StpikCheck::run(clone(), nominal_tracking_goal(goal_, plan), simulation_,
-      [this] {return expired();}, {}, {}, {}, {}, nullptr, &cost_origin_);
-    if (plan.validation.outcome != plan.validation.SUCCESS) {
-      failure = plan.validation.code + ": " + plan.validation.message;
-      report("Nominal: " + failure);
+    const StpikCheck::Canceled stop = [this] {return expired();};
+    try {
+      plan.validation = validate_ ? validate_(plan, simulation, stop, {}) :
+        StpikCheck::run(clone(), nominal_tracking_goal(goal_, plan), simulation,
+          stop, {}, {}, {}, {}, nullptr, &cost_origin_);
+    } catch (const std::runtime_error &) {
       return std::nullopt;
     }
+    if (plan.validation.outcome != plan.validation.SUCCESS) {return std::nullopt;}
     plan.cost = plan.validation.cost;
     return plan;
   }
@@ -684,7 +710,9 @@ private:
   const NominalOptions & options_;
   StpikCheck::Canceled canceled_;
   NominalFeedback feedback_;
+  const NominalValidation & validate_;
   const WholeBodyState & cost_origin_;
+  std::optional<double> incumbent_cost_;
   std::chrono::steady_clock::time_point deadline_;
   sura_manipulation_actions::CartesianPosePath path_;
   bool facing_ = false;
@@ -749,11 +777,12 @@ StpikAction::Goal nominal_tracking_goal(const Preparation::Goal & goal, const No
 NominalPlan optimize_nominal_trajectory(
   const StpikSnapshot & start, const Preparation::Goal & goal, const StpikOptions & simulation,
   const NominalOptions & options, const StpikCheck::Canceled & canceled,
-  const NominalFeedback & feedback, const WholeBodyState * cost_origin)
+  const NominalFeedback & feedback, const WholeBodyState * cost_origin, const NominalValidation & validate,
+  std::optional<double> incumbent_cost)
 {
   std::string reason;
   if (!options.valid(reason)) {throw std::runtime_error(reason);}
-  Planner planner(start, goal, simulation, options, canceled, feedback, cost_origin);
+  Planner planner(start, goal, simulation, options, canceled, feedback, cost_origin, validate, incumbent_cost);
   return planner.plan();
 }
 }  // namespace task_priority_kinematic_control

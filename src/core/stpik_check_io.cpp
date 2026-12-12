@@ -17,17 +17,25 @@ bool StpikCheckIO::same_request(const StpikAction::Goal & a, const StpikAction::
     a.roll_window_time == b.roll_window_time && a.distance_settle_time == b.distance_settle_time &&
     a.distance_drift_limit == b.distance_drift_limit &&
     a.roll_band_margin == b.roll_band_margin)) &&
+    a.transition_joints == b.transition_joints && a.transition_base == b.transition_base &&
     a.transition_task_tolerance == b.transition_task_tolerance &&
     a.transition_joint_tolerance == b.transition_joint_tolerance &&
     a.transition_timeout == b.transition_timeout &&
-    a.facing_motion_limits == b.facing_motion_limits &&
-    a.facing_orientation_fraction == b.facing_orientation_fraction &&
-    a.facing_orientation_phase_distance == b.facing_orientation_phase_distance &&
-    a.facing_angular_step == b.facing_angular_step &&
     a.facing_disabled_tasks == b.facing_disabled_tasks &&
     a.nominal_progress == b.nominal_progress &&
     a.nominal_activation == b.nominal_activation && a.simulate_tasks_enabled == b.simulate_tasks_enabled &&
     a.facing_tasks == b.facing_tasks && a.facing_guard_tasks == b.facing_guard_tasks;
+}
+
+std::optional<std::pair<StpikSnapshot, StpikAction::Result>> StpikCheckIO::planning_seed(
+  const StpikAction::Goal & goal, const StpikOptions & options)
+{
+  std::scoped_lock lock(mutex_);
+  if (!goal.validation_id || goal.validation_id != validated_id_ || !validated_snapshot_ ||
+    !validated_request_.planning_only || !same_request(goal, validated_request_) ||
+    options.configuration_key() != validated_settings_.configuration_key())
+  {return std::nullopt;}
+  return std::make_pair(*validated_snapshot_, planning_report_);
 }
 
 bool StpikCheckIO::facing_ready(
@@ -116,11 +124,15 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
     visualization_epoch_.fetch_add(1);
     pending_visualization_ = {};
     auto snapshot = capture_(request_, request_time);
-    // Metadata is immutable; the worker receives owning copies of all mutable tasks/backend.
-    snapshot_ = snapshot;
+    // Retain the original task state for admission and further candidate planning.
+    snapshot_ = StpikTaskAccess::clone(snapshot);
     progress_time_.store(0.0); progress_total_.store(1.0);
     const auto goal = request_;
-    const auto settings = settings_;
+    auto settings = settings_;
+    if (!std::isfinite(goal.budget) || goal.budget < 0.0) {
+      throw std::invalid_argument("Invalid STPIK planning budget");
+    }
+    if (goal.budget > 0.0) {settings.wall_timeout = std::min(settings.wall_timeout, goal.budget);}
     worker_ = std::async(std::launch::async,
       [this, snapshot = std::move(snapshot), goal, settings]() mutable {
         Work work;
@@ -204,13 +216,14 @@ void StpikCheckIO::poll()
     {
       std::string reason;
       if (!snapshot_ || options_().configuration_key() != settings_.configuration_key() ||
-        !validate_(*snapshot_, request_, settings_, reason)) {
+        (!request_.planning_only && !validate_(*snapshot_, request_, settings_, reason))) {
         result.outcome = StpikAction::Result::UNAVAILABLE;
         result.code = "STALE_SNAPSHOT"; result.message = reason.empty() ? "STPIK settings changed during simulation" : reason;
       } else {
         validated_snapshot_ = std::move(snapshot_); validated_request_ = request_;
         validated_settings_ = settings_; validated_id_ = ++next_id_;
         result.validation_id = validated_id_;
+        if (request_.planning_only) {planning_report_ = result;}
         if (work.visualize) {
           pending_visualization_ = [this, publisher = visualization_publisher_,
               id = request_.prediction.visualization_id, epoch = visualization_epoch_.load(),

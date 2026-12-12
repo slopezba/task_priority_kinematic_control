@@ -595,6 +595,17 @@ StpikSnapshot StpikTaskAccess::capture(const WholeBodyState & state,
   return out;
 }
 
+StpikSnapshot StpikTaskAccess::clone(const StpikSnapshot & source)
+{
+  if (!source.unavailable_reason.empty()) {return source;}
+  auto isolated = capture(source.initial_state, source.model, source.backend, source.solver,
+    source.tasks, source.streamed_pose, std::nullopt, source.streamed_facing);
+  isolated.captured = source.captured;
+  isolated.source_backend = source.source_backend;
+  isolated.configuration = source.configuration;
+  return isolated;
+}
+
 bool StpikTaskAccess::compatible(const StpikSnapshot & snapshot, const WholeBodyState & state,
   const WholeBodyModel & model, const KinematicsBackend * backend, const HierarchySolver & solver,
   const std::vector<std::shared_ptr<TaskBase>> & tasks, const StpikOptions & options,

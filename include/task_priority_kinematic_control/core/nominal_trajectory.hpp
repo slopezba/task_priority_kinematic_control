@@ -4,6 +4,7 @@
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
 #include <trajectory_msgs/msg/multi_dof_joint_trajectory.hpp>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,17 +39,20 @@ struct NominalPlan
   sura_manipulation_actions::msg::FacingPath facing_path;
   std::string method;
   double cost = 0.0;
-  std::string fallback_reason;
+  std::string kept_reason;
   StpikAction::Result validation;
 };
 
+using NominalValidation = std::function<StpikAction::Result(
+  const NominalPlan &, const StpikOptions &, const StpikCheck::Canceled &, const StpikCheck::Observer &)>;
 using NominalFeedback = std::function<void(const std::string &)>;
 
 // Empty nominal messages mean the controller should execute the validated seed directly.
 NominalPlan optimize_nominal_trajectory(
   const StpikSnapshot & start, const Preparation::Goal & goal, const StpikOptions & simulation,
   const NominalOptions & options, const StpikCheck::Canceled & canceled,
-  const NominalFeedback & feedback, const WholeBodyState * cost_origin = nullptr);
+  const NominalFeedback & feedback, const WholeBodyState * cost_origin = nullptr,
+  const NominalValidation & validate = {}, std::optional<double> incumbent_cost = std::nullopt);
 
 // Tracking request of `goal` carrying the nominal for robot_nominal.
 StpikAction::Goal nominal_tracking_goal(const Preparation::Goal & goal, const NominalPlan & plan);

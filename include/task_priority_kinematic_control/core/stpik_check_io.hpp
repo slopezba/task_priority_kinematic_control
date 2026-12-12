@@ -35,7 +35,7 @@ public:
     for (const auto & [name, member] : PostureCostOptions::parameters) {
       scalar(std::string("posture.") + name, PostureCostOptions{}.*member);
     }
-    scalar("stpik.dt", 0.01); scalar("stpik.stall_window", 1.0);
+    scalar("stpik.dt", 0.05); scalar("stpik.screening_dt", 0.2); scalar("stpik.stall_window", 1.0);
     scalar("stpik.min_position_progress", 0.0001); scalar("stpik.min_orientation_progress", 0.001);
     scalar("stpik.numerical_tolerance", 1e-6); scalar("stpik.singular_value_tolerance", 1e-6);
     scalar("stpik.wall_timeout", 30.0); scalar("stpik.snapshot_joint_tolerance", 0.02);
@@ -55,6 +55,7 @@ public:
       out.cost.*member = node->get_parameter(std::string("posture.") + name).as_double();
     }
     out.dt = node->get_parameter("stpik.dt").as_double();
+    out.screening_dt = node->get_parameter("stpik.screening_dt").as_double();
     out.stall_window = node->get_parameter("stpik.stall_window").as_double();
     out.min_position_progress = node->get_parameter("stpik.min_position_progress").as_double();
     out.min_orientation_progress = node->get_parameter("stpik.min_orientation_progress").as_double();
@@ -97,6 +98,9 @@ public:
       [this](const std::shared_ptr<Handle> handle) {accept(handle);});
     timer_ = node->create_wall_timer(std::chrono::milliseconds(20), [this]() {poll();});
   }
+
+  std::optional<std::pair<StpikSnapshot, StpikAction::Result>> planning_seed(
+    const StpikAction::Goal &, const StpikOptions &);
 
   // May be called at lifecycle shutdown before the host destroys state/backend.
   void stop();
@@ -195,6 +199,7 @@ private:
   std::atomic<uint64_t> visualization_epoch_{0};
   std::optional<StpikSnapshot> snapshot_, validated_snapshot_;
   StpikAction::Goal request_, validated_request_;
+  StpikAction::Result planning_report_;
   StpikOptions settings_, validated_settings_;
   uint64_t next_id_ = 0, validated_id_ = 0;
   rclcpp_action::Server<StpikAction>::SharedPtr server_;

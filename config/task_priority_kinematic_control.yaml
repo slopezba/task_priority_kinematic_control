@@ -32,7 +32,10 @@ task_priority_runtime:
     posture.nominal.minimum_step: 0.001
     posture.nominal.constraint_weight: 100.0
     posture.nominal.regularization: 0.0001
-    stpik.dt: 0.01
+    stpik.dt: 0.05  # validation integration step [s]
+    stpik.screening_dt: 0.2  # candidate screening integration step [s]
+    posture.screening_stride: 3  # accepted descent steps between screenings
+    posture.max_candidates: 5  # maximum screened posture candidates
     # Cartesian path/goal tolerances come exclusively from the action goal.
     stpik.stall_window: 1.0
     stpik.min_position_progress: 0.0001

@@ -15,6 +15,7 @@ struct PostureOptions
   double nullspace_tolerance = 0.005;
   double minimum_step = 0.001;
   int correction_iterations = 4;
+  unsigned screening_stride = 3, max_candidates = 5;
   bool move_base = false;
 };
 struct PosturePlan
@@ -50,7 +51,7 @@ StpikCheck::ValidateTasks validate_posture_hierarchy(
 PosturePlan optimize_posture(
   StpikSnapshot snapshot, const Preparation::Goal &,
   const StpikOptions &, const PostureOptions &, const StpikCheck::Canceled &,
-  const std::function<void(unsigned)> & feedback);
+  const std::function<void(unsigned)> & feedback, const StpikAction::Result * baseline = nullptr);
 // Cartesian tracking request equivalent to a posture preparation goal.
 StpikAction::Goal posture_tracking_goal(const Preparation::Goal &);
 // Build the check for a candidate using the measured start in plan.snapshot.
@@ -58,9 +59,8 @@ StpikAction::Goal facing_posture_check_goal(const PosturePlan &);
 // Isolated snapshot at the planned posture, with the posture holds already at it,
 // as the controller is after a successful repositioning.
 StpikSnapshot posture_snapshot(const PosturePlan &);
-// Simulate only the repositioning from the snapshot to p.target (tool held at the
-// path start and the posture holds follow the validated path).
-void check_repositioning(const PosturePlan &, const StpikCheck::Canceled &);
+// Replay the transition and the exact continuation as one candidate.
 StpikAction::Result recheck_posture(const PosturePlan &, const StpikCheck::Canceled &,
-  const WholeBodyState * cost_origin = nullptr);
+  const WholeBodyState * cost_origin = nullptr, const StpikAction::Goal * continuation = nullptr,
+  const StpikCheck::Observer & observe_continuation = {});
 }

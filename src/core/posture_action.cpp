@@ -10,12 +10,12 @@ PostureAction::PostureAction(
   rclcpp_lifecycle::LifecycleNode::SharedPtr node, std::mutex & mutex,
   WholeBodyState & state, std::shared_ptr<WholeBodyModel> & model, KinematicsBackendPtr & backend,
   HierarchySolver & solver, TaskManager & manager, CartesianTrajectoryCoordinator & coordinator,
-  std::function<bool()> ready)
+  StpikCheckIO & checker, std::function<bool()> ready)
 : node_(node), mutex_(mutex), state_(state), model_(model), backend_(backend), solver_(solver),
-  manager_(manager), coordinator_(coordinator), ready_(std::move(ready))
+  manager_(manager), coordinator_(coordinator), checker_(checker), ready_(std::move(ready))
 {
   for (const auto & pair:std::vector<std::pair<std::string, double>>{
-      {"budget", 30}, {"radius", 0.15}, {"duration", 6}, {"settle", 4},
+      {"radius", 0.15}, {"duration", 6}, {"settle", 4},
       {"position_tolerance", 0.01}, {"orientation_tolerance", 0.035}, {"joint_tolerance", 0.035},
       {"equality_tolerance", 0.02}, {"nullspace_tolerance", 0.005}, {"minimum_step", 0.001}})
   {
@@ -26,8 +26,12 @@ PostureAction::PostureAction(
   if (!node_->has_parameter("posture.correction_iterations")) {
     node_->declare_parameter("posture.correction_iterations", 4);
   }
+  for (const auto & [name, value] : {std::pair{"screening_stride", 3}, {"max_candidates", 5}}) {
+    const auto key = std::string("posture.") + name;
+    if (!node_->has_parameter(key)) {node_->declare_parameter(key, value);}
+  }
   for (const auto & pair:std::vector<std::pair<std::string, double>>{
-      {"budget", 30}, {"knot_dt", 0.25}, {"max_knots", 60}, {"iterations", 8},
+      {"knot_dt", 0.25}, {"max_knots", 60}, {"iterations", 8},
       {"trust_position", 0.08}, {"trust_angle", 0.15}, {"trust_joint", 0.3},
       {"equality_tolerance", 0.02}, {"velocity_fraction", 0.8},
       {"minimum_step", 0.001}, {"constraint_weight", 100.0}, {"regularization", 1e-4}})
@@ -39,7 +43,7 @@ PostureAction::PostureAction(
     node_, "task_priority/prepare_cartesian_posture",
     [this](const auto &, std::shared_ptr<const Preparation::Goal> g) {
       bool idle = false;
-      if (g->operation > g->APPLY || !busy_.compare_exchange_strong(idle, true)) {
+      if (g->operation > g->RECHECK || !busy_.compare_exchange_strong(idle, true)) {
         return rclcpp_action::GoalResponse::REJECT;
       }
       cancel_ = false;
@@ -70,7 +74,6 @@ PostureOptions PostureAction::settings() const
       return v;
     };
   PostureOptions options;
-  options.budget = value("budget", true);
   options.radius = value("radius");
   options.duration = value("duration");
   options.settle = value("settle", true);
@@ -86,6 +89,13 @@ PostureOptions PostureAction::settings() const
     throw std::runtime_error("Invalid posture.correction_iterations");
   }
   options.correction_iterations = static_cast<int>(iterations);
+  const auto stride = node_->get_parameter("posture.screening_stride").as_int();
+  const auto candidates = node_->get_parameter("posture.max_candidates").as_int();
+  if (stride < 1 || stride > std::numeric_limits<unsigned>::max() ||
+    candidates < 1 || candidates > std::numeric_limits<unsigned>::max())
+  {throw std::runtime_error("Invalid posture screening counts");}
+  options.screening_stride = static_cast<unsigned>(stride);
+  options.max_candidates = static_cast<unsigned>(candidates);
   return options;
 }
 NominalOptions PostureAction::nominal_settings() const
@@ -94,7 +104,7 @@ NominalOptions PostureAction::nominal_settings() const
       return node_->get_parameter(std::string("posture.nominal.") + name).as_double();
     };
   NominalOptions options;
-  options.budget = value("budget"); options.knot_dt = value("knot_dt");
+  options.knot_dt = value("knot_dt");
   options.max_knots = value("max_knots"); options.iterations = value("iterations");
   options.trust_position = value("trust_position"); options.trust_angle = value("trust_angle");
   options.trust_joint = value("trust_joint");
@@ -130,93 +140,121 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         f->evaluations = evaluations;
         h->publish_feedback(f);
       };
-    const auto refine = [&](const PosturePlan & p, const StpikSnapshot & snapshot, const WholeBodyState & origin) {
-        try {
-          auto nominal = optimize_nominal_trajectory(snapshot, g, p.simulation, nominal_settings(),
-            canceled, [&](const std::string & stage) {feedback(stage);}, &origin);
-          if (!nominal.joints.points.empty() && nominal.cost <= r->proposal.cost) {
-            summarize_rollout(nominal.validation, r->proposal);
-            r->proposal.level = "wt";
-            fill_nominal(nominal, *r);
-            return std::optional<NominalPlan>(std::move(nominal));
-          }
-          r->proposal.fallback_reason = nominal.fallback_reason.empty() ?
-            "Nominal cost exceeded the initial-posture rollout cost" : nominal.fallback_reason;
-        } catch (const std::runtime_error & error) {
-          r->proposal.fallback_reason = error.what();
+    const auto remaining = [&] {
+        return g.budget - std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - request_time).count();
+      };
+    const auto capture = [&] {
+        std::scoped_lock lock(mutex_);
+        if (!ready_() || coordinator_.owns_tasks()) {
+          throw std::runtime_error("Controller unavailable or reserved");
         }
-        return std::optional<NominalPlan>();
+        return StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks(), {}, request_time);
+      };
+    const auto matches = [&] {
+        return plan_ && plan_->summary.preparation_id == g.preparation_id &&
+          plan_->request.task_id == g.task_id && plan_->request.tip_frame == g.tip_frame &&
+          plan_->request.trajectory == g.trajectory && plan_->request.facing_path == g.facing_path &&
+          plan_->request.facing_timing == g.facing_timing && plan_->request.facing_tasks == g.facing_tasks &&
+          plan_->request.facing_guard_tasks == g.facing_guard_tasks;
       };
     if (g.operation == g.PLAN) {
+      if (!std::isfinite(g.budget) || remaining() <= 0.0) {
+        throw std::runtime_error("Cartesian planning budget exhausted");
+      }
+      checked_.reset();
       if (facing && g.full_trajectory && g.preparation_id) {
-        if (!plan_ || plan_->summary.preparation_id != g.preparation_id ||
-          plan_->request.facing_path.points.empty() || plan_->request.task_id != g.task_id ||
-          plan_->request.facing_tasks != g.facing_tasks ||
-          plan_->request.facing_guard_tasks != g.facing_guard_tasks)
-        {throw std::runtime_error("Unknown or expired facing posture proposal");}
-        {
-          std::scoped_lock lock(mutex_);
-          std::string error;
-          if (!ready_() || coordinator_.owns_tasks() ||
-            !StpikTaskAccess::compatible(plan_->snapshot, state_, *model_, backend_.get(), solver_,
-              manager_.tasks(), plan_->simulation, error))
-          {throw std::runtime_error("Obsolete facing posture proposal: " + error);}
-        }
-        r->proposal = plan_->summary;
-        refine(*plan_, posture_snapshot(*plan_), plan_->snapshot.initial_state);
+        if (!matches()) {throw std::runtime_error("Unknown facing posture proposal");}
       } else {
         plan_.reset();
         nominal_.reset();
-        StpikSnapshot snapshot;
-        {
-          std::scoped_lock lock(mutex_);
-          if (!ready_() || coordinator_.owns_tasks()) {
-            throw std::runtime_error("Controller unavailable or reserved");
-          }
-          snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks(), {}, request_time);
+        auto options = settings();
+        auto simulation = StpikCheckIO::read_options(node_.get());
+        if (!std::isfinite(g.initial_posture_fraction) ||
+          g.initial_posture_fraction < 0.0 || g.initial_posture_fraction > 1.0)
+        {throw std::runtime_error("Invalid initial posture budget fraction");}
+        auto baseline_goal = nominal_tracking_goal(g, NominalPlan());
+        baseline_goal.validation_id = g.baseline_validation_id;
+        auto baseline = checker_.planning_seed(baseline_goal, simulation);
+        if (g.baseline_validation_id && !baseline) {
+          throw std::runtime_error("Planning snapshot for the geometric path is unavailable");
         }
-        auto p = optimize_posture(std::move(snapshot), g, StpikCheckIO::read_options(node_.get()),
-          settings(), canceled, [&](unsigned n) {feedback("Evaluating null-space posture", n);});
-        p.summary.preparation_id =
+        auto snapshot = baseline ? std::move(baseline->first) : capture();
+        options.budget = std::max(0.0, remaining() * (g.full_trajectory ? g.initial_posture_fraction : 1.0));
+        const auto budget_stop = [&] {return canceled() || remaining() <= 0.0;};
+        plan_ = optimize_posture(std::move(snapshot), g, simulation, options, budget_stop,
+          [&](unsigned n) {feedback("Screening null-space posture", n);}, baseline ? &baseline->second : nullptr);
+        plan_->summary.preparation_id =
           static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-        r->proposal = p.summary;
-        if (facing) {
-          const auto transition = facing_posture_check_goal(p);
-          r->transition_joints = transition.nominal_joints;
-          r->transition_base = transition.nominal_base;
-          r->transition_task_tolerance = p.options.nullspace_tolerance;
+      }
+      const auto & p = *plan_;
+      r->proposal = p.summary;
+      r->initial_posture = p.summary;
+      if (facing) {
+        const auto transition = facing_posture_check_goal(p);
+        r->transition_joints = transition.transition_joints;
+        r->transition_base = transition.transition_base;
+        r->transition_task_tolerance = p.options.nullspace_tolerance;
+      }
+      if (g.full_trajectory && remaining() > 0.0) {
+        try {
+          auto options = nominal_settings();
+          options.budget = std::max(0.0, remaining());
+          const auto validate = [&](const NominalPlan & candidate, const StpikOptions & simulation,
+              const StpikCheck::Canceled & stop, const StpikCheck::Observer & observe) {
+              PosturePlan trial = p;
+              trial.simulation = simulation;
+              const auto continuation = nominal_tracking_goal(g, candidate);
+              return recheck_posture(trial, stop, nullptr, &continuation, observe);
+            };
+          auto nominal = optimize_nominal_trajectory(posture_snapshot(p), g, p.simulation, options,
+            canceled, [&](const std::string & stage) {feedback(stage);},
+            &p.snapshot.initial_state, validate, p.summary.cost);
+          if (!nominal.joints.points.empty() && nominal.cost < p.summary.cost) {
+            summarize_rollout(nominal.validation, r->proposal);
+            r->proposal.level = "wt";
+            fill_nominal(nominal, *r);
+            nominal_ = std::move(nominal);
+          } else {
+            r->proposal.kept_reason = "No lower-cost nominal passed validation";
+          }
+        } catch (const std::runtime_error &) {
+          r->proposal.kept_reason = "No nominal refinement admitted within the planning budget";
         }
-        if (g.full_trajectory) {
-          nominal_ = refine(p, posture_snapshot(p), p.snapshot.initial_state);
-        }
-        plan_ = std::move(p);
       }
     } else {
-      if (!plan_ || facing || !g.preparation_id ||
-        plan_->summary.preparation_id != g.preparation_id ||
-        g.trajectory != plan_->request.trajectory || g.task_id != plan_->request.task_id ||
-        g.tip_frame != plan_->request.tip_frame)
-      {throw std::runtime_error("Unknown or expired posture proposal");}
-      auto p = std::move(*plan_);
-      plan_.reset();
-      auto nominal = std::move(nominal_);
-      nominal_.reset();
-      const auto origin = p.snapshot.initial_state;
-      apply(p, canceled, request_time);
-      r->proposal = p.summary;
-      if (g.full_trajectory && nominal) {
-        auto validation = StpikCheck::run(posture_snapshot(p), nominal_tracking_goal(g, *nominal),
-          p.simulation, canceled, {}, {}, {}, {}, nullptr, &origin);
-        if (validation.outcome == validation.SUCCESS && validation.cost <= p.summary.cost) {
-          nominal->cost = validation.cost;
-          summarize_rollout(validation, r->proposal);
-          r->proposal.level = "wt";
-          fill_nominal(*nominal, *r);
-        } else {
-          r->proposal.fallback_reason = validation.outcome == validation.SUCCESS ?
-            "Nominal cost exceeded the settled posture rollout cost" : validation.code + ": " + validation.message;
-        }
+      if (facing || !g.preparation_id || !matches() || (g.full_trajectory && !nominal_)) {
+        throw std::runtime_error("Unknown posture proposal");
       }
+      if (g.operation == g.RECHECK) {
+        checked_.reset();
+        auto actual = capture();
+        auto plan = *plan_;
+        {
+          std::scoped_lock lock(mutex_);
+          std::string reason;
+          if (!StpikTaskAccess::compatible(plan.snapshot, state_, *model_, backend_.get(),
+              solver_, manager_.tasks(), plan.simulation, reason))
+          {throw std::runtime_error("Obsolete posture proposal: " + reason);}
+        }
+        const auto origin = plan.snapshot.initial_state;
+        plan.snapshot = std::move(actual);
+        if (!plan.move) {plan.target = plan.snapshot.initial_state;}
+        const auto goal = g.full_trajectory ? nominal_tracking_goal(plan.request, *nominal_) :
+          posture_tracking_goal(plan.request);
+        recheck_posture(plan, [&] {return canceled() || remaining() <= 0.0;}, &origin, &goal);
+        checked_ = std::move(plan);
+        checked_nominal_ = g.full_trajectory;
+      } else {
+        r->preflight_rejected = true;
+        if (!checked_ || checked_nominal_ != g.full_trajectory) {
+          throw std::runtime_error("Posture proposal needs preflight validation");
+        }
+        auto plan = std::move(*checked_);
+        checked_.reset();
+        apply(plan, canceled, r->preflight_rejected);
+      }
+      r->proposal = plan_->summary;
     }
     r->success = true; r->message = "Posture preparation complete";
   } catch (const std::exception & e) {
@@ -233,9 +271,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
     RCLCPP_DEBUG(node_->get_logger(), "Posture action result delivery failed: %s", error.what());
   }
 }
-void PostureAction::apply(
-  PosturePlan & p, const StpikCheck::Canceled & canceled,
-  std::chrono::steady_clock::time_point request_time)
+void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled, bool & preflight_rejected)
 {
   if (p.simulation.configuration_key() != StpikCheckIO::read_options(node_.get()).configuration_key()) {
     throw std::runtime_error("STPIK settings changed after posture planning");
@@ -243,34 +279,12 @@ void PostureAction::apply(
   std::unique_lock<std::mutex> lock(mutex_);
   std::string error;
   if (canceled() || !ready_() || coordinator_.owns_tasks() ||
-    !StpikTaskAccess::compatible(
-      p.snapshot, state_, *model_, backend_.get(), solver_,
+    !StpikTaskAccess::compatible(p.snapshot, state_, *model_, backend_.get(), solver_,
       manager_.tasks(), p.simulation, error))
-  {
-    throw std::runtime_error("Obsolete posture proposal: " + error);
-  }
-  const auto origin = p.snapshot.initial_state;
-  p.snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks(), {}, request_time);
-  if (!p.snapshot.unavailable_reason.empty()) {
-    throw std::runtime_error(p.snapshot.unavailable_reason);
-  }
-  if (!p.move) {p.target = p.snapshot.initial_state;}
-  lock.unlock();
-  check_repositioning(p, canceled);
-  if (!p.move) {
-    summarize_rollout(recheck_posture(p, canceled, &origin), p.summary);
-    return;
-  }
-  lock.lock();
-  if (canceled() || !ready_() || coordinator_.owns_tasks() ||
-    !StpikTaskAccess::compatible(
-      p.snapshot, state_, *model_, backend_.get(), solver_,
-      manager_.tasks(), p.simulation, error))
-  {
-    throw std::runtime_error("Controller changed during posture revalidation: " + error);
-  }
+  {throw std::runtime_error("Controller changed after posture preflight: " + error);}
+  if (p.move && !coordinator_.reserve_posture(p.request.task_id)) {throw std::runtime_error("Controller busy");}
+  preflight_rejected = false;
   if (!p.move) {return;}
-  if (!coordinator_.reserve_posture(p.request.task_id)) {throw std::runtime_error("Controller busy");}
   try {
     const auto tasks = manager_.tasks();
     auto validate_tasks = validate_posture_hierarchy(
@@ -326,13 +340,5 @@ void PostureAction::apply(
     throw;
   }
   coordinator_.release(state_, *backend_, error, true);
-  // The real plant can settle anywhere inside the goal tolerances. Check the path
-  // once more from that measured configuration with the STPIK hierarchy.
-  p.snapshot = StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks());
-  if (!p.snapshot.unavailable_reason.empty()) {throw std::runtime_error(p.snapshot.unavailable_reason);}
-  p.target = state_;
-  p.move = false;
-  lock.unlock();
-  summarize_rollout(recheck_posture(p, canceled, &origin), p.summary);
 }
 }

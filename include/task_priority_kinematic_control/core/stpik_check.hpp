@@ -23,6 +23,7 @@ struct StpikOptions
 {
   PostureCostOptions cost;
   double dt = 0.01;
+  double screening_dt = 0.2;
   double stall_window = 1.0;
   // Maximum progress requirements per window. Near the goal, use 10% of the
   // error outside per-axis goal tolerances, with numerical_tolerance as a floor.
@@ -94,6 +95,7 @@ public:
     const std::vector<std::shared_ptr<TaskBase>> &, const std::string & streamed_pose = {},
     std::optional<std::chrono::steady_clock::time_point> request_time = std::nullopt,
     const std::vector<std::string> & streamed_facing = {});
+  static StpikSnapshot clone(const StpikSnapshot &);
   static bool compatible(const StpikSnapshot &, const WholeBodyState &, const WholeBodyModel &,
     const KinematicsBackend *,
     const HierarchySolver &, const std::vector<std::shared_ptr<TaskBase>> &,
@@ -127,6 +129,7 @@ class StpikCheck
 public:
   using Canceled = std::function<bool()>;
   using Progress = std::function<void(double, double)>;
+  using Observer = std::function<void(const WholeBodyState &, double)>;
   using ValidateTasks = std::function<void(const std::vector<TaskComputation> &)>;
   struct Rollout
   {
@@ -152,9 +155,8 @@ public:
   // Consumes its private snapshot. Integration is purely kinematic, never hardware IO.
   static StpikAction::Result run(StpikSnapshot, const StpikAction::Goal &,
     const StpikOptions &, const Canceled & canceled = {}, const Progress & progress = {},
-    const std::function<void(const WholeBodyState &, double)> & observe = {},
-    const std::function<void(const WholeBodyState &, double)> & reference = {},
+    const Observer & observe = {}, const Observer & reference = {},
     const ValidateTasks & validate_tasks = {}, Rollout * rollout = nullptr,
-    const WholeBodyState * cost_origin = nullptr);
+    const WholeBodyState * cost_origin = nullptr, bool observe_continuation = false);
 };
 }  // namespace task_priority_kinematic_control

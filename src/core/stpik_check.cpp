@@ -124,7 +124,7 @@ public:
   }
 
   void sample(StpikAction::Result & out, const WholeBodyState & state,
-    const std::vector<TaskComputation> & computations, double time, double roll = 0.0)
+    const std::vector<TaskComputation> & computations, double time, double roll = 0.0, bool score = true)
   {
     if (!cost_) {return;}
     const double dt = time - previous_time_;
@@ -143,11 +143,14 @@ public:
       any_active_ |= active;
       active_[i] = active;
     }
-    const double cost = cost_->sample(state, roll);
-    integral_ += 0.5 * (previous_cost_ + cost) * dt;
+    if (score) {
+      const double cost = cost_->sample(state, roll);
+      if (cost_start_ < 0.0) {cost_start_ = time;}
+      else {integral_ += 0.5 * (previous_cost_ + cost) * dt;}
+      previous_cost_ = cost;
+      out.cost = time > cost_start_ ? integral_ / (time - cost_start_) : cost;
+    }
     previous_time_ = time;
-    previous_cost_ = cost;
-    out.cost = time > 0.0 ? integral_ / time : cost;
     out.set_based_active_percent = time > 0.0 ? 100.0 * active_time_ / time : 0.0;
     out.peak_tilt = std::max(out.peak_tilt, state.base_rpy.head<2>().norm());
     if (lower_.size() && lower_.size() == state.joint_positions.size()) {
@@ -164,6 +167,7 @@ private:
   std::vector<size_t> indices_;
   Eigen::VectorXd lower_, upper_;
   double previous_time_ = 0.0, previous_cost_ = 0.0, integral_ = 0.0, active_time_ = 0.0;
+  double cost_start_ = -1.0;
   bool any_active_ = false;
 };
 
@@ -172,7 +176,7 @@ StpikAction::Result run_facing(
   const StpikCheck::Canceled & canceled, const StpikCheck::Progress & progress,
   const std::function<void(const WholeBodyState &, double)> & observe,
   const StpikCheck::ValidateTasks & validate_tasks, StpikCheck::Rollout * rollout,
-  StpikAction::Result out, RolloutMetrics & metrics)
+  StpikAction::Result out, RolloutMetrics & metrics, bool observe_continuation)
 {
   namespace facing = sura_manipulation_actions::facing;
   WholeBodyState state = snapshot.initial_state;
@@ -189,52 +193,55 @@ StpikAction::Result run_facing(
   const bool geometric = !goal.facing_timing.empty();
   const bool predictive = rollout && rollout->facing_phase;
   facing::Timing timing;
-  sura_manipulation_actions::WholeBodyNominal nominal;
-  std::vector<Eigen::Index> nominal_columns;
+  sura_manipulation_actions::WholeBodyNominal nominal, transition;
+  std::vector<Eigen::Index> nominal_columns, transition_columns;
   std::vector<double> times;
   const auto & values = goal.nominal_progress;
-  const bool has_nominal = !geometric || !goal.nominal_joints.points.empty() ||
-    !goal.nominal_base.points.empty();
+  const bool has_transition = !goal.transition_joints.points.empty() || !goal.transition_base.points.empty();
+  const auto configure_nominal = [&](auto & trajectory, const auto & joints, const auto & base, auto & columns) {
+      if (!trajectory.init(joints, base, reason)) {return false;}
+      if (trajectory.frame() != snapshot.model->world_frame()) {
+        reason = "Nominal trajectory must use the Task Priority world frame";
+        return false;
+      }
+      for (const auto & name : snapshot.model->all_joint_names()) {
+        const auto found = std::find(trajectory.joint_names().begin(), trajectory.joint_names().end(), name);
+        if (found == trajectory.joint_names().end()) {
+          reason = "Nominal trajectory is missing joint " + name;
+          return false;
+        }
+        columns.push_back(static_cast<Eigen::Index>(found - trajectory.joint_names().begin()));
+      }
+      return true;
+    };
   if (geometric) {
-    if (!values.empty()) {
-      return fail("INVALID_TRAJECTORY", "Geometric facing timing supplies the progress profile");
+    if (!values.empty() || !goal.nominal_joints.points.empty() || !goal.nominal_base.points.empty()) {
+      return fail("INVALID_TRAJECTORY", "Geometric tracking uses facing timing and a separate transition");
     }
     if (!timing.init(goal.facing_timing, reason)) {return fail("INVALID_TRAJECTORY", reason);}
-  }
-  if (has_nominal) {
-    if (!nominal.init(goal.nominal_joints, goal.nominal_base, reason)) {return fail("INVALID_NOMINAL", reason);}
-    if (nominal.frame() != snapshot.model->world_frame()) {
-      return fail("FRAME_MISMATCH", "Nominal trajectory must use the Task Priority world frame");
-    }
-    for (const auto & name : snapshot.model->all_joint_names()) {
-      const auto found = std::find(nominal.joint_names().begin(), nominal.joint_names().end(), name);
-      if (found == nominal.joint_names().end()) {
-        return fail("INVALID_NOMINAL", "Nominal trajectory is missing joint " + name);
-      }
-      nominal_columns.push_back(static_cast<Eigen::Index>(found - nominal.joint_names().begin()));
+  } else {
+    if (!configure_nominal(nominal, goal.nominal_joints, goal.nominal_base, nominal_columns)) {
+      return fail("INVALID_NOMINAL", reason);
     }
     for (const auto & point : goal.nominal_joints.points) {
-      times.push_back(point.time_from_start.sec + 1e-9 * point.time_from_start.nanosec);
-      if (times.size() > 1 && times.back() <= times[times.size() - 2])
-      {return fail("INVALID_TRAJECTORY", "Joint trajectory times must increase");}
+      times.push_back(sura_manipulation_actions::baseTrajectorySeconds(point.time_from_start));
     }
-    if (geometric) {
-      if (times.size() < 2 || times.front() != 0.0) {
-        return fail("INVALID_NOMINAL", "Facing transition needs timed knots starting at zero");
-      }
-      if (!std::isfinite(goal.transition_task_tolerance) || goal.transition_task_tolerance <= 0.0 ||
-        !std::isfinite(goal.transition_joint_tolerance) || goal.transition_joint_tolerance <= 0.0 ||
-        !std::isfinite(goal.transition_timeout) || goal.transition_timeout <= 0.0)
-      {return fail("INVALID_NOMINAL", "Joint transition tolerance and timeout must be finite and positive");}
-    } else {
-      if (times.size() < 2 || times.front() != 0.0 || values.size() != times.size())
-      {return fail("INVALID_TRAJECTORY", "Facing needs a timed nominal trajectory with one progress per point");}
-      for (size_t i = 0; i < values.size(); ++i) {
-        if (!std::isfinite(values[i]) || values[i] < 0.0 || values[i] > 1.0 || (!predictive && i && values[i] < values[i - 1]))
-        {return fail("INVALID_TRAJECTORY", "nominal_progress must be nondecreasing in [0, 1]");}
-      }
+    if (times.size() < 2 || values.size() != times.size()) {
+      return fail("INVALID_TRAJECTORY", "Facing needs one progress value per nominal knot");
+    }
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (!std::isfinite(values[i]) || values[i] < 0.0 || values[i] > 1.0 ||
+        (!predictive && i && values[i] < values[i - 1]))
+      {return fail("INVALID_TRAJECTORY", "nominal_progress must be nondecreasing in [0, 1]");}
     }
   }
+  if (has_transition &&
+    (predictive || goal.transition_joints.points.size() < 2 ||
+      !configure_nominal(transition, goal.transition_joints, goal.transition_base, transition_columns) ||
+      !std::isfinite(goal.transition_task_tolerance) || goal.transition_task_tolerance <= 0.0 ||
+      !std::isfinite(goal.transition_joint_tolerance) || goal.transition_joint_tolerance <= 0.0 ||
+      !std::isfinite(goal.transition_timeout) || goal.transition_timeout <= 0.0))
+  {return fail("INVALID_NOMINAL", "Invalid facing transition: " + reason);}
   Vector6 path_tolerance, goal_tolerance;
   for (size_t i = 0; i < 6; ++i) {
     if (!std::isfinite(goal.path_tolerance[i]) || goal.path_tolerance[i] < 0.0 ||
@@ -297,7 +304,7 @@ StpikAction::Result run_facing(
         [&id](const auto & entry) {return entry.second->id() == id;}))
     {return fail("FACING_TASK_UNAVAILABLE", "Expected an enabled facing task '" + id + "'");}
   }
-  if (has_nominal) {
+  if (!geometric || has_transition) {
     if (goal.simulate_tasks_enabled && secondary && !secondary->enabled()) {secondary->set_enabled(true);}
     if (!secondary || !secondary->enabled()) {
       return fail("NOMINAL_TASK_UNAVAILABLE", "An enabled RobotNominalTask is required");
@@ -320,7 +327,7 @@ StpikAction::Result run_facing(
       }
     }
     if (!StpikTaskAccess::facing_equality(*task)) {continue;}
-    if (has_nominal && secondary->priority() <= task->priority()) {
+    if ((!geometric || has_transition) && secondary->priority() <= task->priority()) {
       return fail("NOMINAL_TASK_UNAVAILABLE", "RobotNominalTask must have lower priority than '" + task->id() + "'");
     }
     if (!candidate) {required_active.push_back(index);}
@@ -333,16 +340,12 @@ StpikAction::Result run_facing(
   for (size_t i = 0; i < snapshot.tasks.size(); ++i) {snapshot.tasks[i]->prepare_computation(computations[i]);}
   const auto wall_start = std::chrono::steady_clock::now();
   const int64_t initial_ns = state.ros_time_valid ? state.ros_time_ns : 1000000000LL;
-  double duration = geometric ? timing.duration() : times.back();
+  const double duration = geometric ? timing.duration() : times.back();
   double path_start = 0.0;
-  bool transitioning = geometric && has_nominal;
-  facing::TransitionProgress watchdog;
+  bool transitioning = has_transition;
   const auto ramp = facing::rampFromMessage(goal.facing_path);
-  const auto tracking_checker = [&](double path_duration) {
-      return facing::FacingTracking(tracking_parameters, ramp, path_tolerance, goal_tolerance,
-        path_duration + goal.goal_time_tolerance, roll_band, options.numerical_tolerance);
-    };
-  auto checker = tracking_checker(duration);
+  facing::FacingTracking checker(tracking_parameters, ramp, path_tolerance, goal_tolerance,
+    duration + goal.goal_time_tolerance, roll_band, options.numerical_tolerance);
   out.left_path.header.frame_id = out.right_path.header.frame_id = snapshot.model->world_frame();
   double next_sample = 0.0, last_sample = -1.0;
   const auto append_paths = [&](const FrameState & left, const FrameState & right, int64_t stamp) {
@@ -356,14 +359,15 @@ StpikAction::Result run_facing(
       pose.pose = poseMessage(right.pose);
       out.right_path.poses.push_back(pose);
     };
-  facing::Path hold_path;
-  sura_manipulation_actions::msg::FacingReference hold_reference;
+  const auto & held = path.knots().front().reference;
+  const auto hold_reference = facing::referenceMessage(left_goal, right_goal, path, 0.0, 0.0);
+  FrameState left, right;
+  Eigen::VectorXd joint_target(state.joint_positions.size()), joint_rates(joint_target.size());
   const std::vector<bool> no_nominal_rows(6 + state.joint_positions.size(), false);
   auto transition_mask = no_nominal_rows;
   std::fill(transition_mask.begin() + 6, transition_mask.end(), true);
-  FrameState left, right;
-  Eigen::VectorXd joint_target(nominal_columns.size()), joint_rates(joint_target.size());
   sura_manipulation_actions::WholeBodyNominalSample sample;
+  bool release_transition = false;
   double time = 0.0;
   while (true) {
     out.time_from_start = time;
@@ -384,58 +388,41 @@ StpikAction::Result run_facing(
       };
     if (transitioning) {
       if (!read_poses()) {return fail("TRANSITION_TRACKING", reason);}
-      if (time == 0.0) {
-        facing::Reference held, unused;
-        const auto & target = path.knots().back().reference;
-        if (!facing::endpoints(left.pose, right.pose, left_goal, right_goal, target.roll,
-            target.distance, primary->min_distance(), held, unused, reason, false) ||
-          !hold_path.init({{0.0, held}, {1.0, held}}, reason))
-        {return fail("TRANSITION_TRACKING", reason);}
-        hold_reference = facing::referenceMessage(left_goal, right_goal, hold_path, 0.0, 0.0);
-      }
       const auto rows = facing::evaluate(left.pose, right.pose, {}, {}, left_goal, right_goal,
-        hold_path.knots().front().reference, primary->min_distance());
-      if (!rows.valid || rows.error.head<4>().cwiseAbs().maxCoeff() > goal.transition_task_tolerance ||
-        std::abs(rows.error(5)) > goal.transition_task_tolerance)
-      {return fail("TRANSITION_TRACKING", "Pointing or distance departed from the transition reference");}
+        held, primary->min_distance());
+      if (!facing::withinTransition(rows, goal.transition_task_tolerance)) {
+        return fail("TRANSITION_TRACKING", "Pointing or distance departed from the transition reference");
+      }
+      if (!transition.sample(time, sample, reason)) {return fail("INVALID_NOMINAL", reason);}
+      double deviation = 0.0;
+      for (Eigen::Index j = 0; j < joint_target.size(); ++j) {
+        deviation = std::max(deviation,
+          std::abs(sample.joints(transition_columns[j]) - state.joint_positions(j)));
+      }
+      if (time >= transition.duration() && deviation <= goal.transition_joint_tolerance) {
+        transitioning = false;
+        release_transition = geometric;
+        path_start = time;
+        next_sample = time;
+      } else if (time >= goal.transition_timeout) {
+        return fail("TRANSITION_TIMEOUT", "Joint transition timed out before reaching the proposed posture");
+      }
     }
-    if (has_nominal) {
-      if (!nominal.sample(geometric && !transitioning ? nominal.duration() : time, sample, reason)) {
+    if (transitioning || !geometric || release_transition) {
+      const auto & columns = transitioning || geometric ? transition_columns : nominal_columns;
+      if (!transitioning && !geometric && !nominal.sample(time - path_start, sample, reason)) {
         return fail("INVALID_NOMINAL", reason);
       }
       for (Eigen::Index j = 0; j < joint_target.size(); ++j) {
-        joint_target(j) = sample.joints(nominal_columns[static_cast<size_t>(j)]);
-        joint_rates(j) = sample.joint_velocities(nominal_columns[static_cast<size_t>(j)]);
+        joint_target(j) = sample.joints(columns[j]);
+        joint_rates(j) = sample.joint_velocities(columns[j]);
       }
-      if (transitioning) {
-        const double deviation = (joint_target - state.joint_positions).lpNorm<Eigen::Infinity>();
-        if (time > nominal.duration() && deviation <= goal.transition_joint_tolerance) {
-          transitioning = false;
-          path_start = time;
-          if (!read_poses()) {return fail("FACING_UNDEFINED", reason);}
-          const auto target = path.knots().back().reference;
-          facing::Reference start, rebuilt_target;
-          const auto & limits = goal.facing_motion_limits;
-          if (!facing::endpoints(left.pose, right.pose, left_goal, right_goal, target.roll,
-              target.distance, primary->min_distance(), start, rebuilt_target, reason, false) ||
-            !facing::geometricPath(start, rebuilt_target, goal.facing_orientation_fraction,
-              goal.facing_angular_step, goal.facing_orientation_phase_distance,
-              {limits[1], limits[0], limits[3], limits[2]}, path, timing, reason))
-          {return fail("INVALID_TRAJECTORY", reason);}
-          duration = timing.duration();
-          checker = tracking_checker(duration);
-          next_sample = time;
-        } else if (time >= goal.transition_timeout) {
-          return fail("TRANSITION_TIMEOUT", "Joint transition timed out before reaching the proposed posture");
-        } else if (time >= nominal.duration() && watchdog.stalled(deviation, time)) {
-          return fail("TRANSITION_STALLED", "Joint transition stalled before reaching the proposed posture");
-        }
-      }
-      const auto & activation = geometric ? (transitioning ? transition_mask : no_nominal_rows) :
-        goal.nominal_activation;
-      if (!apply_robot_nominal_reference(snapshot.tasks, *secondary, sample.base, sample.base_rates, joint_target, joint_rates,
-          reason, activation))
+      const auto & activation = transitioning ? transition_mask :
+        (geometric ? no_nominal_rows : goal.nominal_activation);
+      if (!apply_robot_nominal_reference(snapshot.tasks, *secondary, sample.base, sample.base_rates,
+          joint_target, joint_rates, reason, activation))
       {return fail("REFERENCE_REJECTED", "robot_nominal rejected its reference: " + reason);}
+      release_transition = false;
     }
     const double path_end = path_start + duration;
     const bool path_ended = time >= path_end;
@@ -491,8 +478,10 @@ StpikAction::Result run_facing(
       next_sample = time + 0.2;
     }
     if (validate_tasks) {validate_tasks(computations);}
-    if (observe) {observe(state, time);}
-    const bool fixed_base = options.fixed_base || transitioning || predictive;
+    if (observe && (!observe_continuation || !transitioning)) {
+      observe(state, observe_continuation ? path_time : time);
+    }
+    const bool fixed_base = options.fixed_base || predictive;
     if (fixed_base && !predictive) {
       const auto base_dofs = snapshot.model->base_dofs();
       for (auto & computation : computations) {
@@ -516,8 +505,8 @@ StpikAction::Result run_facing(
     }
     const sura_manipulation_actions::ToolPoses measured{left.pose, right.pose};
     const auto rows = facing::evaluate(left.pose, right.pose, {}, {},
-      left_goal, right_goal, transitioning ? hold_path.knots().front().reference : path.sample(s), primary->min_distance());
-    metrics.sample(out, state, computations, time, rows.roll_valid ? rows.error(4) : 0.0);
+      left_goal, right_goal, transitioning ? held : path.sample(s), primary->min_distance());
+    metrics.sample(out, state, computations, time, rows.roll_valid ? rows.error(4) : 0.0, !transitioning);
     if (predictive) {
       if (rollout->observe_pose) {rollout->observe_pose(time, measured);}
       if (!rows.valid || !rows.error.allFinite()) {
@@ -576,7 +565,8 @@ StpikAction::Result run_facing(
       return fail("GOAL_TOLERANCE", "Facing rollout did not rejoin the path before its deadline");
     }
     if (progress) {progress(time, transitioning ? goal.transition_timeout + end : path_start + end);}
-    const double boundary = transitioning ? goal.transition_timeout :
+    const double boundary = transitioning ?
+      (time < transition.duration() ? std::min(transition.duration(), goal.transition_timeout) : goal.transition_timeout) :
       (path_ended ? path_end + goal.goal_time_tolerance : path_end);
     const double next = boundary - (time + options.dt) < 1e-12 ? boundary : time + options.dt;
     const double step = next - time;
@@ -596,7 +586,7 @@ bool StpikOptions::valid(std::string & reason) const
       return false;
     }
   }
-  for (double positive : {dt, stall_window, min_position_progress, min_orientation_progress,
+  for (double positive : {dt, screening_dt, stall_window, min_position_progress, min_orientation_progress,
       singular_value_tolerance, wall_timeout})
   {
     if (!std::isfinite(positive) || positive <= 0.0) {
@@ -611,7 +601,7 @@ bool StpikOptions::valid(std::string & reason) const
       reason = "STPIK numerical, snapshot and rejoin tolerances must be finite and nonnegative"; return false;
     }
   }
-  if (dt < 1e-6 || dt > stall_window)
+  if (dt < 1e-6 || dt > stall_window || screening_dt < 1e-6)
   {reason = "Invalid STPIK dt (require 1e-6 <= dt <= stall_window)"; return false;}
   for (double limit : velocity_limits) {
     if (!std::isfinite(limit) || limit <= 0.0) {reason = "STPIK velocity limits must be positive"; return false;}
@@ -622,7 +612,7 @@ bool StpikOptions::valid(std::string & reason) const
 std::string StpikOptions::configuration_key() const
 {
   std::ostringstream out;
-  out << std::setprecision(17) << dt << ':' << stall_window << ':' << min_position_progress
+  out << std::setprecision(17) << dt << ':' << screening_dt << ':' << stall_window << ':' << min_position_progress
       << ':' << min_orientation_progress << ':' << numerical_tolerance << ':'
       << singular_value_tolerance << ':' << wall_timeout << ':' << snapshot_joint_tolerance << ':'
       << snapshot_position_tolerance << ':' << snapshot_orientation_tolerance << ':'
@@ -636,7 +626,8 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
   const StpikOptions & options, const Canceled & canceled, const Progress & progress,
   const std::function<void(const WholeBodyState &, double)> & observe,
   const std::function<void(const WholeBodyState &, double)> & reference_update,
-  const ValidateTasks & validate_tasks, Rollout * rollout, const WholeBodyState * cost_origin)
+  const ValidateTasks & validate_tasks, Rollout * rollout, const WholeBodyState * cost_origin,
+  bool observe_continuation)
 {
   StpikAction::Result out;
   out.outcome = StpikAction::Result::FAIL;
@@ -672,7 +663,8 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
   RolloutMetrics metrics(snapshot, options, cost_origin, !rollout || !rollout->command);
   if (!goal.facing_path.points.empty()) {
     try {
-      return run_facing(snapshot, goal, options, canceled, progress, observe, validate_tasks, rollout, out, metrics);
+      return run_facing(snapshot, goal, options, canceled, progress, observe, validate_tasks,
+        rollout, out, metrics, observe_continuation);
     } catch (const std::exception & exception) {
       return fail("SIMULATION_ERROR", exception.what());
     }

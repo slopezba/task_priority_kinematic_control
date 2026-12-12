@@ -10,6 +10,8 @@
 
 namespace task_priority_kinematic_control
 {
+class StpikCheckIO;
+
 class PostureAction
 {
 public:
@@ -17,7 +19,7 @@ public:
   PostureAction(
     rclcpp_lifecycle::LifecycleNode::SharedPtr, std::mutex &, WholeBodyState &,
     std::shared_ptr<WholeBodyModel> &, KinematicsBackendPtr &, HierarchySolver &,
-    TaskManager &, CartesianTrajectoryCoordinator &, std::function<bool()> ready);
+    TaskManager &, CartesianTrajectoryCoordinator &, StpikCheckIO &, std::function<bool()> ready);
   ~PostureAction();
   void interrupt() {cancel_ = true;}
 
@@ -26,8 +28,7 @@ private:
   PostureOptions settings() const;
   NominalOptions nominal_settings() const;
   void fill_nominal(const NominalPlan &, Preparation::Result &) const;
-  void apply(PosturePlan &, const StpikCheck::Canceled &,
-    std::chrono::steady_clock::time_point request_time);
+  void apply(PosturePlan &, const StpikCheck::Canceled &, bool & preflight_rejected);
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::mutex & mutex_;
   WholeBodyState & state_;
@@ -36,9 +37,11 @@ private:
   HierarchySolver & solver_;
   TaskManager & manager_;
   CartesianTrajectoryCoordinator & coordinator_;
+  StpikCheckIO & checker_;
   std::function<bool()> ready_;
   std::atomic_bool busy_{false}, cancel_{false};
-  std::optional<PosturePlan> plan_;
+  std::optional<PosturePlan> plan_, checked_;
+  bool checked_nominal_ = false;
   std::optional<NominalPlan> nominal_;
   rclcpp_action::Server<Preparation>::SharedPtr server_;
   std::thread worker_;

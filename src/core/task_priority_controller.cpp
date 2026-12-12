@@ -1075,7 +1075,7 @@ void TaskPriorityController::configure_external_interfaces()
         state_.navigation_valid && navigation_sample_.is_fresh(navigator_timeout_);
     });
   posture_action_ = std::make_unique<PostureAction>(get_node(),task_mutex_,state_,model_,backend_,solver_,
-    *task_manager_,cartesian_coordinator_,[this] {
+    *task_manager_,cartesian_coordinator_,stpik_check_io_,[this] {
       return trajectory_execution_ready_ && trajectory_action_slots_.empty() && !parameter_update_pending_.load() &&
         get_state().id()==lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE &&
         state_.joints_valid && state_.navigation_valid && navigation_sample_.is_fresh(navigator_timeout_);
