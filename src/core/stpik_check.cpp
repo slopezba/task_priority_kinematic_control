@@ -238,7 +238,6 @@ StpikAction::Result run_facing(
   if (has_transition &&
     (predictive || goal.transition_joints.points.size() < 2 ||
       !configure_nominal(transition, goal.transition_joints, goal.transition_base, transition_columns) ||
-      !std::isfinite(goal.transition_task_tolerance) || goal.transition_task_tolerance <= 0.0 ||
       !std::isfinite(goal.transition_joint_tolerance) || goal.transition_joint_tolerance <= 0.0 ||
       !std::isfinite(goal.transition_timeout) || goal.transition_timeout <= 0.0))
   {return fail("INVALID_NOMINAL", "Invalid facing transition: " + reason);}
@@ -311,12 +310,14 @@ StpikAction::Result run_facing(
     }
   }
   std::vector<std::shared_ptr<FacingTaskCommon>> followers;
+  std::vector<std::string> transition_followers;
   std::vector<size_t> required_active;
   const FacingRollTask * roll_task = nullptr;
   auto roll_order = goal.facing_tasks.end();
   for (const auto & [index, task] : facing_tasks) {
     if (StpikTaskAccess::facing_guard(*task, goal.facing_guard_tasks)) {continue;}
     followers.push_back(task);
+    if (has_transition) {transition_followers.push_back(task->id());}
     const auto * candidate = dynamic_cast<const FacingRollTask *>(task.get());
     if (candidate) {
       if (goal.facing_tasks.empty()) {
@@ -363,11 +364,11 @@ StpikAction::Result run_facing(
   const auto hold_reference = facing::referenceMessage(left_goal, right_goal, path, 0.0, 0.0);
   FrameState left, right;
   Eigen::VectorXd joint_target(state.joint_positions.size()), joint_rates(joint_target.size());
-  const std::vector<bool> no_nominal_rows(6 + state.joint_positions.size(), false);
-  auto transition_mask = no_nominal_rows;
+  std::vector<bool> transition_mask(6 + state.joint_positions.size(), false);
   std::fill(transition_mask.begin() + 6, transition_mask.end(), true);
+  const auto nominal_index = std::find(snapshot.tasks.begin(), snapshot.tasks.end(), secondary) -
+    snapshot.tasks.begin();
   sura_manipulation_actions::WholeBodyNominalSample sample;
-  bool release_transition = false;
   double time = 0.0;
   while (true) {
     out.time_from_start = time;
@@ -390,7 +391,7 @@ StpikAction::Result run_facing(
       if (!read_poses()) {return fail("TRANSITION_TRACKING", reason);}
       const auto rows = facing::evaluate(left.pose, right.pose, {}, {}, left_goal, right_goal,
         held, primary->min_distance());
-      if (!facing::withinTransition(rows, goal.transition_task_tolerance)) {
+      if (!facing::withinTransition(rows, path_tolerance)) {
         return fail("TRANSITION_TRACKING", "Pointing or distance departed from the transition reference");
       }
       if (!transition.sample(time, sample, reason)) {return fail("INVALID_NOMINAL", reason);}
@@ -401,15 +402,15 @@ StpikAction::Result run_facing(
       }
       if (time >= transition.duration() && deviation <= goal.transition_joint_tolerance) {
         transitioning = false;
-        release_transition = geometric;
+        if (geometric) {secondary->clear_reference();}
         path_start = time;
         next_sample = time;
       } else if (time >= goal.transition_timeout) {
         return fail("TRANSITION_TIMEOUT", "Joint transition timed out before reaching the proposed posture");
       }
     }
-    if (transitioning || !geometric || release_transition) {
-      const auto & columns = transitioning || geometric ? transition_columns : nominal_columns;
+    if (transitioning || !geometric) {
+      const auto & columns = transitioning ? transition_columns : nominal_columns;
       if (!transitioning && !geometric && !nominal.sample(time - path_start, sample, reason)) {
         return fail("INVALID_NOMINAL", reason);
       }
@@ -417,12 +418,15 @@ StpikAction::Result run_facing(
         joint_target(j) = sample.joints(columns[j]);
         joint_rates(j) = sample.joint_velocities(columns[j]);
       }
-      const auto & activation = transitioning ? transition_mask :
-        (geometric ? no_nominal_rows : goal.nominal_activation);
-      if (!apply_robot_nominal_reference(snapshot.tasks, *secondary, sample.base, sample.base_rates,
-          joint_target, joint_rates, reason, activation))
-      {return fail("REFERENCE_REJECTED", "robot_nominal rejected its reference: " + reason);}
-      release_transition = false;
+      const bool accepted = transitioning ?
+        (secondary->set_reference(sample.base, sample.base_rates, joint_target, joint_rates,
+          reason, transition_mask) &&
+        secondary->set_facing_transition(snapshot.tasks, transition_followers, hold_reference, reason)) :
+        apply_robot_nominal_reference(snapshot.tasks, *secondary, sample.base, sample.base_rates,
+          joint_target, joint_rates, reason, goal.nominal_activation);
+      if (!accepted) {
+        return fail("REFERENCE_REJECTED", "robot_nominal rejected its reference: " + reason);
+      }
     }
     const double path_end = path_start + duration;
     const bool path_ended = time >= path_end;
@@ -436,15 +440,20 @@ StpikAction::Result run_facing(
       s = geometric ? timing.progress(path_time, &rate) :
         facing::progressAtTime(times, values, path_time, &rate);
     }
-    const auto reference = transitioning ? hold_reference :
-      facing::referenceMessage(left_goal, right_goal, path, s, rate);
-    for (const auto & task : followers) {
-      if (!task->set_facing_reference(reference, reason)) {
-        out.task_id = task->id();
-        return fail("REFERENCE_REJECTED", reason);
+    if (!transitioning) {
+      const auto reference = facing::referenceMessage(left_goal, right_goal, path, s, rate);
+      for (const auto & task : followers) {
+        if (!task->set_facing_reference(reference, reason)) {
+          out.task_id = task->id();
+          return fail("REFERENCE_REJECTED", reason);
+        }
       }
     }
     TaskManager::update_tasks_into(snapshot.tasks, computations, state, *snapshot.backend);
+    if (transitioning && !computations[nominal_index].active) {
+      out.task_id = secondary->id();
+      return fail("FACING_TASK_INACTIVE", computations[nominal_index].status_message);
+    }
     HierarchySolver::Diagnostic diagnostic;
     std::optional<WholeBodyCommand> initial_command;
     if (predictive) {

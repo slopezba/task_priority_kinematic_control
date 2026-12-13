@@ -31,6 +31,9 @@ class EndEffectorsFacingTask : public FacingTaskCommon
 public:
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
   bool requires_positive_distance() const override {return true;}
+  bool tracks_pointing() const override
+  {return activation_.head<4>().all() && (gains_.head<4>().array() > 0.0).all();}
+  bool tracks_distance() const override {return activation_(5) && gains_(5) > 0.0;}
   void append_state(std::ostream & out, bool streamed = false) const override;
 
 protected:

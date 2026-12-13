@@ -427,6 +427,8 @@ std::string StpikTaskAccess::key(const TaskBase & task, bool streamed)
     append(out, source.timeout_);
     if (!streamed) {append(out, source.has_reference_); append(out, source.reference_mask_);}
     if (!streamed && source.has_reference_) {
+      append(out, source.transition_hold_.has_value());
+      if (source.transition_hold_) {append(out, source.transition_followers_);}
       append(out, source.base_target_); append(out, source.base_rates_);
       append(out, source.joint_target_); append(out, source.joint_velocity_);
       append(out, source.reference_time_);
@@ -777,9 +779,7 @@ bool StpikTaskAccess::posture_region(const TaskBase & task, PostureRegion & regi
 bool StpikTaskAccess::facing_guard(
   const FacingTaskCommon & task, const std::vector<std::string> & guards)
 {
-  const auto * distance = dynamic_cast<const FacingDistanceTask *>(&task);
-  return (distance && distance->mode() == FacingMode::SetBased &&
-    distance->measure_type() == FacingDistanceTask::Measure::Euclidean) ||
+  return task.independent_guard() ||
     std::find(guards.begin(), guards.end(), task.id()) != guards.end();
 }
 

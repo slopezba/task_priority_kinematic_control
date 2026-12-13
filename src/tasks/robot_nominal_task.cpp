@@ -156,6 +156,7 @@ bool RobotNominalTask::set_reference(const Coordinates & base, const Coordinates
   joint_target_ = joints;
   joint_velocity_ = enabled_ ? joint_velocities : Eigen::VectorXd::Zero(joints.size());
   reference_mask_ = mask;
+  transition_hold_.reset();
   has_reference_ = true;
   reference_time_ = steady_now();
   message = "robot_nominal reference updated";
@@ -215,9 +216,92 @@ bool RobotNominalTask::base_masked() const
          std::none_of(reference_mask_.begin(), reference_mask_.begin() + 6, [](bool value) {return value;});
 }
 
+bool RobotNominalTask::set_facing_transition(const std::vector<std::shared_ptr<TaskBase>> & tasks,
+  const std::vector<std::string> & followers, const sura_manipulation_actions::msg::FacingReference & hold,
+  std::string & message)
+{
+  const auto reject = [&] {
+      clear_reference();
+      return false;
+    };
+  if (!base_masked()) {
+    message = "A facing transition requires an arms-only robot_nominal reference";
+    return reject();
+  }
+  if (std::none_of(reference_mask_.begin(), reference_mask_.end(), [](bool row) {return row;})) {
+    clear_reference();
+    return true;
+  }
+  FacingTaskCommon::ReferenceCommand command;
+  if (!FacingTaskCommon::validate_facing_reference(hold, command, message)) {return reject();}
+  command.rate = {};
+  bool pointing = false, distance = false;
+  for (const auto & id : followers) {
+    const auto found = std::find_if(tasks.begin(), tasks.end(),
+      [&](const auto & task) {return task->id() == id;});
+    const auto * task = found == tasks.end() ? nullptr : dynamic_cast<const FacingTaskCommon *>(found->get());
+    if (!task || !task->enabled()) {
+      message = "Facing transition follower unavailable: " + id;
+      return reject();
+    }
+    const bool controls_pointing = task->tracks_pointing();
+    const bool controls_distance = task->tracks_distance();
+    if ((controls_pointing || controls_distance) && task->priority() >= priority()) {
+      message = "Facing transition follower must precede robot_nominal: " + id;
+      return reject();
+    }
+    pointing |= controls_pointing;
+    distance |= controls_distance;
+  }
+  if (!pointing || !distance) {
+    message = "Facing transition requires pointing and distance equality feedback";
+    return reject();
+  }
+  if (transition_followers_ != followers) {transition_followers_ = followers;}
+  transition_hold_ = command;
+  return true;
+}
+
+void RobotNominalTask::apply_facing_hold(const std::vector<std::shared_ptr<TaskBase>> & tasks) const
+{
+  const auto now = steady_now();
+  for (const auto & task : tasks) {
+    if (std::find(transition_followers_.begin(), transition_followers_.end(), task->id()) ==
+      transition_followers_.end()) {continue;}
+    if (auto * facing = dynamic_cast<FacingTaskCommon *>(task.get());
+      facing && !facing->independent_guard())
+    {
+      // A paired hold already defines the target at the selected controlled points.
+      facing->offset(FacingTaskCommon::Side::Left).take_capture_request();
+      facing->offset(FacingTaskCommon::Side::Right).take_capture_request();
+      facing->apply_facing_reference(*transition_hold_, now);
+    }
+  }
+}
+
+bool RobotNominalTask::facing_feedback_active(const std::vector<std::shared_ptr<TaskBase>> & tasks,
+  const std::vector<TaskComputation> & computations, size_t before) const
+{
+  bool pointing = false, distance = false;
+  for (size_t i = 0; i < before; ++i) {
+    const auto & rows = computations[i];
+    if (!rows.active || !rows.jacobian.allFinite() || !rows.desired_velocity.allFinite() ||
+      std::find(transition_followers_.begin(), transition_followers_.end(), tasks[i]->id()) ==
+      transition_followers_.end()) {continue;}
+    if (const auto * facing = dynamic_cast<const FacingTaskCommon *>(tasks[i].get());
+      facing && facing->priority() < priority())
+    {
+      pointing |= facing->tracks_pointing();
+      distance |= facing->tracks_distance();
+    }
+  }
+  return pointing && distance;
+}
+
 void RobotNominalTask::clear_reference()
 {
   has_reference_ = false;
+  transition_hold_.reset();
   reference_mask_.clear();
   base_rates_.setZero();
   joint_velocity_.setZero();
@@ -335,6 +419,10 @@ bool apply_robot_nominal_reference(
   bool zero_velocity)
 {
   if (!task.set_reference(reference, message, zero_velocity)) {return false;}
+  if (!reference.transition_facing_tasks.empty()) {
+    return task.set_facing_transition(tasks, reference.transition_facing_tasks,
+      reference.transition_facing_hold, message);
+  }
   return sync_holds(tasks, task, task.model(), task.base_target(), task.joint_target(), message);
 }
 

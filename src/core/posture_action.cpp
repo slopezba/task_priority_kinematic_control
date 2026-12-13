@@ -194,7 +194,6 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         const auto transition = facing_posture_check_goal(p);
         r->transition_joints = transition.transition_joints;
         r->transition_base = transition.transition_base;
-        r->transition_task_tolerance = p.options.nullspace_tolerance;
       }
       if (g.full_trajectory && remaining() > 0.0) {
         try {

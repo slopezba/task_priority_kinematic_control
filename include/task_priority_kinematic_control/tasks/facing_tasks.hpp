@@ -22,6 +22,8 @@ public:
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
   void append_state(std::ostream & out, bool streamed = false) const override;
   FacingMode mode() const {return mode_;}
+  bool tracks_pointing() const override
+  {return mode_ == FacingMode::Equality && (gains_.array() > 0.0).all();}
 
 protected:
   void configure_rows(const std::map<std::string, rclcpp::Parameter> & parameters) override;
@@ -84,6 +86,9 @@ public:
   void append_state(std::ostream & out, bool streamed = false) const override;
   FacingMode mode() const {return mode_;}
   Measure measure_type() const {return measure_;}
+  bool tracks_distance() const override {return mode_ == FacingMode::Equality && gain_ > 0.0;}
+  bool independent_guard() const override
+  {return mode_ == FacingMode::SetBased && measure_ == Measure::Euclidean;}
   const SetBand & band() const {return band_;}
   // Value and jacobian row of the selected measure; false if undefined.
   bool value(const FrameState & left, const FrameState & right, double & value,

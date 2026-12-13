@@ -61,7 +61,9 @@ public:
             if (auto task = weak.lock()) {
               std::string message;
               if (mutation_guard && !mutation_guard(task->id(), message)) {return;}
-              for (const auto & id : task->sync_tasks()) {
+              const auto & updated_tasks = msg->transition_facing_tasks.empty() ?
+                task->sync_tasks() : msg->transition_facing_tasks;
+              for (const auto & id : updated_tasks) {
                 if (mutation_guard && !mutation_guard(id, message)) {return;}
               }
               std::vector<std::shared_ptr<TaskBase>> tasks;

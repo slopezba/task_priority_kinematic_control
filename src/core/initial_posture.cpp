@@ -432,7 +432,6 @@ StpikAction::Goal facing_posture_check_goal(const PosturePlan & plan)
   StpikAction::Goal check;
   facing::copyCheckSettings(plan.request, check);
   check.simulate_tasks_enabled = true;
-  check.transition_task_tolerance = plan.options.nullspace_tolerance;
   if (!plan.move) {return check;}
   std::vector<double> times;
   std::vector<sura_manipulation_actions::BaseCoordinates> base;
@@ -508,7 +507,6 @@ StpikAction::Result recheck_posture(const PosturePlan & p, const StpikCheck::Can
     const auto transition = facing_posture_check_goal(p);
     goal.transition_joints = transition.transition_joints;
     goal.transition_base = transition.transition_base;
-    goal.transition_task_tolerance = transition.transition_task_tolerance;
   } else if (!facing && p.move) {
     sim.initial_state = settle_pose(p, canceled);
   }

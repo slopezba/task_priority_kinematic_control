@@ -1,4 +1,5 @@
 #include "task_priority_kinematic_control/core/nominal_trajectory.hpp"
+#include "task_priority_kinematic_control/core/task_manager.hpp"
 #include "task_priority_kinematic_control/kinematics/kdl_kinematics_backend.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/end_effector_position_task.hpp"
@@ -15,6 +16,7 @@
 #include "sura_manipulation_actions/facing_timing.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <limits>
 #include <thread>
 
@@ -429,6 +431,8 @@ namespace facing = sura_manipulation_actions::facing;
 class FacingNominalTest : public NominalPlannerTest
 {
 protected:
+  virtual bool has_right_yaw() const {return false;}
+
   void SetUp() override
   {
     NominalPlannerTest::SetUp();
@@ -443,15 +447,28 @@ protected:
         <parent link="right_slide"/><child link="right"/><axis xyz="1 0 0"/>
         <limit lower="-2" upper="2" effort="10" velocity="1"/>
       </joint>)");
-    model->configure("world", "base", "left", "right", {"l"}, {"r", "right_roll"}, {0, 1, 2, 3, 4, 5});
+    std::vector<std::string> right_joints{"r", "right_roll"};
+    if (has_right_yaw()) {
+      const auto wrist = facing_robot.find("<parent link=\"right_slide\"/><child link=\"right\"/>");
+      facing_robot.replace(wrist, std::string("<parent link=\"right_slide\"/>").size(),
+        "<parent link=\"right_wrist\"/>");
+      facing_robot.insert(facing_robot.find("</robot>"), R"(
+        <link name="right_wrist"/>
+        <joint name="right_yaw" type="revolute">
+          <parent link="right_slide"/><child link="right_wrist"/><axis xyz="0 0 1"/>
+          <limit lower="-2" upper="2" effort="10" velocity="1"/>
+        </joint>)");
+      right_joints.insert(right_joints.begin() + 1, "right_yaw");
+    }
+    model->configure("world", "base", "left", "right", {"l"}, right_joints, {0, 1, 2, 3, 4, 5});
     backend->configure(*model, facing_robot, rclcpp::get_logger("facing_nominal_test"));
-    state.joint_positions = state.joint_velocities = Eigen::VectorXd::Zero(3);
+    state.joint_positions = state.joint_velocities = Eigen::VectorXd::Zero(model->all_joint_names().size());
     backend->update(state);
     solver.configure(model->total_dofs());
     solver.set_velocity_limits(Eigen::VectorXd::Constant(model->total_dofs(), 1.0));
     tasks[0]->configure("joint_limits", "JointLimitsTask", {
-      {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-1, -1, -1})},
-      {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{1, 1, 1})}}, context);
+      {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>(state.joint_positions.size(), -1.0))},
+      {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>(state.joint_positions.size(), 1.0))}}, context);
     robot_nominal = nominal_task({"base_pose"});
 
     const auto configure = [&](FacingTaskCommon & task, const std::string & id,
@@ -492,7 +509,8 @@ protected:
     goal.facing_tasks = {"Facing_pointing", "Facing_roll", "Facing_distance", "Facing_max_distance"};
     goal.facing_guard_tasks = {"Facing_max_distance"};
     set_path();
-    goal.nominal_activation = {false, false, false, false, false, false, true, true, true};
+    goal.nominal_activation.assign(6 + state.joint_positions.size(), true);
+    std::fill_n(goal.nominal_activation.begin(), 6, false);
     goal.path_tolerance = {0.1, 0.1, 0.1, 0.1, 0.15, 0.01};
     goal.goal_tolerance = {0.05, 0.05, 0.05, 0.05, 0.1, 0.003};
     simulation.dt = 0.02;
@@ -572,7 +590,7 @@ TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncrement
       const auto right = backend->compute_frame_state(measured, "right").pose;
       EXPECT_TRUE(facing::withinTransition(
         facing::evaluate(left, right, {}, {}, left_goal, right_goal, from, 0.02),
-        settings.nullspace_tolerance));
+        Eigen::Map<const facing::Vector6>(goal.path_tolerance.data())));
       observed = time;
     });
   ASSERT_EQ(rollout.outcome, rollout.SUCCESS) << rollout.message;
@@ -589,6 +607,140 @@ TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncrement
   ASSERT_EQ(wt.validation.outcome, wt.validation.SUCCESS) << wt.validation.message;
   EXPECT_LE(wt.cost, ip.summary.cost + 1e-9);
   EXPECT_TRUE(wt.knots.front().tail(3).isApprox(ip.target.joint_positions));
+}
+
+class FacingTransitionTest : public FacingNominalTest
+{
+protected:
+  bool has_right_yaw() const override {return true;}
+
+  void SetUp() override
+  {
+    FacingNominalTest::SetUp();
+    if (HasFatalFailure()) {return;}
+    using Side = FacingTaskCommon::Side;
+    Eigen::Isometry3d shift = Eigen::Isometry3d::Identity();
+    shift.translation().x() = 0.02;
+    std::string reason;
+    for (const auto & follower : {std::static_pointer_cast<FacingTaskCommon>(facing_task),
+        std::static_pointer_cast<FacingTaskCommon>(distance_task),
+        std::static_pointer_cast<FacingTaskCommon>(roll)})
+    {
+      ASSERT_TRUE(follower->offset(Side::Right).set_timeout(0.0));
+      ASSERT_TRUE(follower->offset(Side::Right).set(shift));
+      ASSERT_TRUE(follower->offset(Side::Right).set_use(true, reason)) << reason;
+      follower->update(state, *backend);
+    }
+    const auto left = facing_task->side_state(*backend, Side::Left);
+    const auto right = facing_task->side_state(*backend, Side::Right);
+    ASSERT_TRUE(facing::endpoints(left.pose, right.pose, left_goal, right_goal,
+      std::numeric_limits<double>::quiet_NaN(), 0.08, facing_task->min_distance(), from, to, reason)) << reason;
+    set_path();
+    goal.path_tolerance[3] = 0.02;
+    goal.goal_time_tolerance = 1.0;
+  }
+
+  facing::Rows rows_at(const WholeBodyState & measured)
+  {
+    using Side = FacingTaskCommon::Side;
+    backend->update(measured);
+    const auto left = facing_task->side_state(*backend, Side::Left);
+    const auto right = facing_task->side_state(*backend, Side::Right);
+    return facing::evaluate(left.pose, right.pose, {}, {}, left_goal, right_goal,
+      from, facing_task->min_distance());
+  }
+
+  PosturePlan off_manifold_plan()
+  {
+    PosturePlan plan;
+    plan.snapshot = snapshot();
+    plan.request = goal;
+    plan.options.duration = 4.0;
+    plan.move = true;
+    plan.target = state;
+    plan.target.joint_positions(2) = 0.015;  // Right pointing row 3, off the held manifold.
+    plan.target.joint_positions(3) = 0.08;   // Free roll.
+    plan.path = {state, plan.target};
+    return plan;
+  }
+};
+
+TEST_F(FacingTransitionTest, StpikProjectsAnOffManifoldJointPathThroughFacingFeedback)
+{
+  const auto plan = off_manifold_plan();
+  EXPECT_GT(std::abs(rows_at(plan.target).error(3)), PostureOptions{}.nullspace_tolerance);
+  double maximum_pointing_error = 0.0, roll_at_end = 0.0;
+  const auto transition = facing_posture_check_goal(plan);
+  const auto result = StpikCheck::run(snapshot(), transition, simulation, {}, {},
+    [&](const WholeBodyState & measured, double time) {
+      if (time > plan.options.duration) {return;}
+      maximum_pointing_error = std::max(maximum_pointing_error, std::abs(rows_at(measured).error(3)));
+      roll_at_end = measured.joint_positions(3);
+    });
+  ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << " " << result.message;
+  EXPECT_LT(maximum_pointing_error, goal.path_tolerance[3] / 10.0);
+  EXPECT_NEAR(roll_at_end, plan.target.joint_positions(3), goal.transition_joint_tolerance);
+}
+
+TEST_F(FacingTransitionTest, ControllerProjectsTheBundledJointPathAndCorrectsPointingDrift)
+{
+  using namespace sura_manipulation_actions;
+  const auto plan = off_manifold_plan();
+  const double open_loop_error = std::abs(rows_at(plan.target).error(3));
+  EXPECT_GT(open_loop_error, PostureOptions{}.nullspace_tolerance);
+
+  const auto transition = facing_posture_check_goal(plan);
+  WholeBodyNominal nominal;
+  std::string reason;
+  ASSERT_TRUE(nominal.init(transition.transition_joints, transition.transition_base, reason)) << reason;
+  facing::Path path;
+  ASSERT_TRUE(facing::fromMessage(goal.facing_path, left_goal, right_goal, path, reason)) << reason;
+  sura_manipulation_actions::msg::RobotNominalReference reference;
+  reference.transition_facing_tasks = {facing_task->id(), roll->id(), distance_task->id()};
+  reference.transition_facing_hold = facing::referenceMessage(left_goal, right_goal, path, 0.0, 0.0);
+  WholeBodyNominalSample workspace;
+  std::vector<TaskComputation> computations(tasks.size());
+  for (size_t i = 0; i < tasks.size(); ++i) {tasks[i]->prepare_computation(computations[i]);}
+  const auto send = [&](double elapsed) {
+      if (!nominal.reference(elapsed, builtin_interfaces::msg::Time(), reference, reason, workspace)) {
+        return false;
+      }
+      reference.activation = goal.nominal_activation;
+      return apply_robot_nominal_reference(tasks, *robot_nominal, reference, reason);
+    };
+
+  auto measured = state;
+  measured.joint_positions(2) = 0.002;
+  const double initial_pointing_error = std::abs(rows_at(measured).error(3));
+  ASSERT_TRUE(send(0.0)) << reason;
+  distance_task->set_enabled(false);
+  TaskManager::update_tasks_into(tasks, computations, measured, *backend);
+  EXPECT_FALSE(computations.back().active) << "Joint motion must wait for distance feedback";
+  distance_task->set_enabled(true);
+  double maximum_pointing_error = 0.0;
+  for (double time = 0.0; time <= nominal.duration(); time += simulation.dt) {
+    backend->update(measured);
+    ASSERT_TRUE(send(time)) << reason;
+    // A standalone reference already queued in the controller must not replace the hold.
+    auto other = reference.transition_facing_hold;
+    other.right_pointing_axis = facing::toMessage(Eigen::Vector3d::UnitY());
+    ASSERT_TRUE(facing_task->set_facing_reference(other, reason)) << reason;
+    TaskManager::update_tasks_into(tasks, computations, measured, *backend);
+    ASSERT_TRUE(computations[2].active);
+    ASSERT_TRUE(computations[4].active);
+    ASSERT_TRUE(computations.back().active) << computations.back().status_message;
+    auto command = solver.solve(computations);
+    TaskManager::finalize_tasks_command(tasks, computations, *model, command, measured.ros_time_ns);
+    measured.joint_positions += simulation.dt * command.generalized_velocity.tail(measured.joint_positions.size());
+    maximum_pointing_error = std::max(maximum_pointing_error, std::abs(rows_at(measured).error(3)));
+  }
+  EXPECT_LT(maximum_pointing_error, goal.path_tolerance[3] / 6.0);
+  EXPECT_LT(std::abs(rows_at(measured).error(3)), initial_pointing_error / 4.0);
+  EXPECT_NEAR(measured.joint_positions(3), plan.target.joint_positions(3), goal.transition_joint_tolerance);
+
+  std::fill(reference.activation.begin(), reference.activation.end(), false);
+  ASSERT_TRUE(apply_robot_nominal_reference(tasks, *robot_nominal, reference, reason)) << reason;
+  EXPECT_FALSE(robot_nominal->has_live_reference());
 }
 
 TEST_F(FacingNominalTest, AnInvalidTransitionLeavesTheValidatedGeometricPlan)

@@ -18,7 +18,6 @@ bool StpikCheckIO::same_request(const StpikAction::Goal & a, const StpikAction::
     a.distance_drift_limit == b.distance_drift_limit &&
     a.roll_band_margin == b.roll_band_margin)) &&
     a.transition_joints == b.transition_joints && a.transition_base == b.transition_base &&
-    a.transition_task_tolerance == b.transition_task_tolerance &&
     a.transition_joint_tolerance == b.transition_joint_tolerance &&
     a.transition_timeout == b.transition_timeout &&
     a.facing_disabled_tasks == b.facing_disabled_tasks &&

@@ -1,8 +1,9 @@
 #pragma once
 
-#include "task_priority_kinematic_control/tasks/task_base.hpp"
+#include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 #include "sura_manipulation_actions/msg/robot_nominal_reference.hpp"
 #include <chrono>
+#include <optional>
 
 namespace task_priority_kinematic_control
 {
@@ -31,6 +32,14 @@ public:
   bool base_masked() const;
   bool set_reference(const sura_manipulation_actions::msg::RobotNominalReference & reference,
     std::string & message, bool zero_velocity = false);
+  // Companion to set_reference for an arms-only facing transition.
+  bool set_facing_transition(const std::vector<std::shared_ptr<TaskBase>> & tasks,
+    const std::vector<std::string> & followers, const sura_manipulation_actions::msg::FacingReference & hold,
+    std::string & message);
+  bool has_facing_transition() const {return transition_hold_ && has_live_reference();}
+  void apply_facing_hold(const std::vector<std::shared_ptr<TaskBase>> & tasks) const;
+  bool facing_feedback_active(const std::vector<std::shared_ptr<TaskBase>> & tasks,
+    const std::vector<TaskComputation> & computations, size_t before) const;
   void clear_reference();
   bool has_live_reference() const;
 
@@ -55,6 +64,8 @@ private:
   Eigen::VectorXd gains_;
   std::vector<bool> activation_;
   std::vector<bool> reference_mask_;
+  std::vector<std::string> transition_followers_;
+  std::optional<FacingTaskCommon::ReferenceCommand> transition_hold_;
   Coordinates base_target_ = Coordinates::Zero();
   Coordinates base_rates_ = Coordinates::Zero();
   Eigen::VectorXd joint_target_;

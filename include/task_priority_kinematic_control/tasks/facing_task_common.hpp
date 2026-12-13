@@ -78,6 +78,9 @@ public:
   double min_distance() const {return min_distance_;}
   // False when a target distance <= 0 is meaningless (euclidean distance).
   virtual bool requires_positive_distance() const {return false;}
+  virtual bool tracks_pointing() const {return false;}
+  virtual bool tracks_distance() const {return false;}
+  virtual bool independent_guard() const {return false;}
   msg::TaskStatus build_status() const override;
   std::vector<double> current_target() const override;
   // Keeps the pointing axes and captures the measured roll and distance as the new target.

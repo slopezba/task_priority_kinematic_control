@@ -2,6 +2,7 @@
 
 #include "task_priority_kinematic_control/tasks/pose_task_common.hpp"
 #include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
+#include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 
 #include <algorithm>
 #include <rclcpp/logging.hpp>
@@ -80,8 +81,19 @@ void TaskManager::update_tasks_into(const std::vector<std::shared_ptr<TaskBase>>
   std::vector<TaskComputation> & computations, const WholeBodyState & state,
   const KinematicsBackend & backend)
 {
+  for (const auto & task : tasks) {
+    const auto * nominal = dynamic_cast<const RobotNominalTask *>(task.get());
+    if (nominal && nominal->has_facing_transition()) {nominal->apply_facing_hold(tasks);}
+  }
   for (size_t i = 0; i < tasks.size(); ++i) {
-    tasks[i]->update_into(state, backend, computations[i]);
+    auto & output = computations[i];
+    tasks[i]->update_into(state, backend, output);
+    if (const auto * nominal = dynamic_cast<const RobotNominalTask *>(tasks[i].get());
+      nominal && nominal->has_facing_transition() && !nominal->facing_feedback_active(tasks, computations, i))
+    {
+      output.active = false;
+      output.status_message = "waiting for facing equality feedback";
+    }
   }
 }
 
