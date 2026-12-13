@@ -784,11 +784,28 @@ bool StpikTaskAccess::facing_guard(
 }
 
 void StpikTaskAccess::visit_margins(const TaskBase & task, const WholeBodyState & state,
-  Eigen::RowVectorXd & gradient, bool linearize, const MarginVisitor & visit)
+  Eigen::RowVectorXd & gradient, bool linearize, const MarginVisitor & visit, bool nearest_per_row)
 {
   if (!task.enabled()) {return;}
+  if (const auto * pointing = dynamic_cast<const FacingPointingTask *>(&task);
+    nearest_per_row && pointing && pointing->mode() == FacingMode::SetBased)
+  {
+    if (!pointing->angles_valid_) {return;}
+    const auto side = [&](const SetBand & band, Eigen::Index index) {
+        const double width = band.activate_at() - band.hold_at();
+        const double deficit = (pointing->angles_(index) - band.hold_at()) / width;
+        if (linearize) {gradient = pointing->angle_jacobian_.row(index) / width;}
+        // Both components of a pointing task side share its angular activation band.
+        for (int component = 0; component < 2; ++component) {
+          visit(deficit, -std::numeric_limits<double>::infinity(), gradient);
+        }
+      };
+    side(pointing->left_band_, 0);
+    side(pointing->right_band_, 1);
+    return;
+  }
   if (const auto * distance = dynamic_cast<const FacingDistanceTask *>(&task);
-    distance && facing_guard(*distance, {}))
+    distance && distance->mode() == FacingMode::SetBased)
   {
     const auto & band = distance->band();
     const double width = band.activate_at() - band.hold_at();
@@ -805,7 +822,8 @@ void StpikTaskAccess::visit_margins(const TaskBase & task, const WholeBodyState 
       {return;}
       gradient /= width;
     }
-    const double limit = band.limit() > 0.0 ? band.limit() : std::numeric_limits<double>::infinity();
+    const double limit = distance->independent_guard() && band.limit() > 0.0 ?
+      band.limit() : std::numeric_limits<double>::infinity();
     visit((value - band.hold_at()) / width, (value - limit) / width, gradient);
     return;
   }
@@ -840,14 +858,44 @@ void StpikTaskAccess::visit_margins(const TaskBase & task, const WholeBodyState 
       if (linearize) {gradient *= -1.0 / width;}
       visit((release - distance) / width, (safe - distance) / width, gradient);
     };
+  const auto add_sides = [&](double lower, double upper, double activation, double release,
+      const auto & derivative) {
+      if (!nearest_per_row || lower <= upper) {
+        derivative(1.0);
+        add(lower, activation, release);
+      }
+      if (!nearest_per_row || upper < lower) {
+        derivative(-1.0);
+        add(upper, activation, release);
+      }
+    };
+  if (const auto * arm = dynamic_cast<const ArmManipulabilityTask *>(&task); nearest_per_row && arm) {
+    if (!arm->frame_valid_) {return;}
+    if (linearize) {
+      gradient.setZero(arm->dofs_);
+      if (arm->last_w_ < arm->w_des_) {
+        const auto backend = arm->context_.backend.lock();
+        if (!backend) {return;}
+        try {
+          if (!arm->last_active_ && !arm->compute_gradient(state, *backend)) {return;}
+        } catch (const std::exception &) {return;}
+        for (size_t i = 0; i < arm->columns_.size(); ++i) {
+          gradient(arm->columns_[i]) = arm->gradient_(i);
+        }
+      }
+    }
+    add(arm->last_w_, arm->w_min_, arm->w_des_);
+    return;
+  }
   if (const auto * limits = dynamic_cast<const JointLimitsTask *>(&task)) {
     if (linearize) {gradient.setZero(limits->dofs_);}
     for (Eigen::Index j = 0; j < limits->lower_limits_.size(); ++j) {
       if (limits->upper_limits_(j) <= limits->lower_limits_(j)) {continue;}
-      if (linearize) {gradient(limits->base_dofs_ + j) = 1.0;}
-      add(state.joint_positions(j) - limits->lower_limits_(j), limits->alpha_, limits->delta_);
-      if (linearize) {gradient(limits->base_dofs_ + j) = -1.0;}
-      add(limits->upper_limits_(j) - state.joint_positions(j), limits->alpha_, limits->delta_);
+      const double lower = state.joint_positions(j) - limits->lower_limits_(j);
+      const double upper = limits->upper_limits_(j) - state.joint_positions(j);
+      add_sides(lower, upper, limits->alpha_, limits->delta_, [&](double sign) {
+        if (linearize) {gradient(limits->base_dofs_ + j) = sign;}
+      });
       if (linearize) {gradient(limits->base_dofs_ + j) = 0.0;}
     }
     return;
@@ -865,34 +913,45 @@ void StpikTaskAccess::visit_margins(const TaskBase & task, const WholeBodyState 
             if (limits->angular_columns_[c] >= 0) {gradient(limits->angular_columns_[c]) = sign * map(axis, c);}
           }
         };
-      derivative(1.0);
-      add(state.base_rpy(axis) - limits->lower_limits_(axis), limits->alpha_, limits->delta_);
-      derivative(-1.0);
-      add(limits->upper_limits_(axis) - state.base_rpy(axis), limits->alpha_, limits->delta_);
+      const double lower = state.base_rpy(axis) - limits->lower_limits_(axis);
+      const double upper = limits->upper_limits_(axis) - state.base_rpy(axis);
+      add_sides(lower, upper, limits->alpha_, limits->delta_, derivative);
     }
     return;
   }
-  const auto norm_margin = [&](const auto & norm) {
+  const auto norm_margin = [&](const auto & norm, Eigen::Index offset) {
       if (norm.always_active_ || !norm.marker_valid_) {return;}
       const double sigma = norm.last_norm_;
       if (linearize) {
-        PostureRegion region;
-        posture_region(task, region, true);
-        gradient.setZero(region.jacobian.cols());
-        if (sigma > 0.0) {gradient.noalias() = (region.error / sigma).transpose() * region.jacobian;}
+        gradient.setZero(norm.frame_.jacobian.cols());
+        if (sigma > 0.0) {
+          const Eigen::Matrix3d target_rotation = norm.target_orientation_.toRotationMatrix();
+          Eigen::Vector3d error;
+          if constexpr (std::is_same_v<std::decay_t<decltype(norm)>, FramePositionNormLimitsTask>) {
+            error = target_rotation.transpose() * (norm.target_position_ - norm.frame_.pose.translation());
+          } else {
+            error = norm.marker_error_;
+          }
+          for (size_t axis = 0; axis < norm.axes_.size(); ++axis) {
+            if (!norm.axes_[axis]) {error(axis) = 0.0;}
+          }
+          const Eigen::Vector3d direction = target_rotation * (error / sigma);
+          gradient.noalias() = direction.transpose() * norm.frame_.jacobian.template middleRows<3>(offset);
+        }
       }
       add(norm.limit_ - sigma, norm.alpha_, norm.delta_);
     };
-  if (const auto * norm = dynamic_cast<const FramePositionNormLimitsTask *>(&task)) {norm_margin(*norm);}
-  if (const auto * norm = dynamic_cast<const FrameOrientationNormLimitsTask *>(&task)) {norm_margin(*norm);}
+  if (const auto * norm = dynamic_cast<const FramePositionNormLimitsTask *>(&task)) {norm_margin(*norm, 0);}
+  if (const auto * norm = dynamic_cast<const FrameOrientationNormLimitsTask *>(&task)) {norm_margin(*norm, 3);}
   if (const auto * pose = dynamic_cast<const FramePoseLimitsTask *>(&task)) {
     if (pose->marker_valid_) {
       for (size_t axis = 0; axis < pose->axes_.size(); ++axis) {
         if (!pose->axes_[axis]) {continue;}
-        if (linearize) {gradient = pose->local_jacobian_.row(axis);}
-        add(pose->threshold_(axis) - pose->last_error_(axis), pose->alpha_(axis), pose->delta_(axis));
-        if (linearize) {gradient = -pose->local_jacobian_.row(axis);}
-        add(pose->threshold_(axis) + pose->last_error_(axis), pose->alpha_(axis), pose->delta_(axis));
+        const double error = pose->last_error_(axis);
+        add_sides(pose->threshold_(axis) - error, pose->threshold_(axis) + error,
+          pose->alpha_(axis), pose->delta_(axis), [&](double sign) {
+            if (linearize) {gradient = sign * pose->local_jacobian_.row(axis);}
+          });
       }
     }
   }

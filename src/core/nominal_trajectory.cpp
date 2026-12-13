@@ -217,16 +217,23 @@ public:
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
         std::chrono::duration<double>(options_.budget));
     report("Nominal: STPIK rollout seed");
-    best.validation = rollout(best.knots);
-    best.cost = incumbent_cost_.value_or(best.validation.cost);
-    if (best.validation.outcome != best.validation.SUCCESS) {
+    size_t reached_knots = 0;
+    best.validation = rollout(best.knots, reached_knots);
+    const bool seed_valid = best.validation.outcome == best.validation.SUCCESS;
+    best.cost = incumbent_cost_.value_or(
+      seed_valid ? best.validation.cost : std::numeric_limits<double>::infinity());
+    // A failed rollout can supply a feasible prefix when there is no incumbent.
+    // The SQP must validate the complete replacement before returning commands.
+    if (!seed_valid && (std::isfinite(best.cost) || best.validation.outcome != best.validation.FAIL ||
+      reached_knots < 2)) {
       throw std::runtime_error(best.validation.code + ": " + best.validation.message);
     }
     if (options_.budget == 0.0) {
       best.kept_reason = "Nominal optimization budget is zero";
       return best;
     }
-    best.kept_reason = "SQP found no lower-cost trajectory that passed STPIK";
+    best.kept_reason = std::isfinite(best.cost) ? "SQP found no lower-cost trajectory that passed STPIK" :
+      "No nominal refinement passed STPIK";
     try {
       classify();
       refine(best);
@@ -385,7 +392,7 @@ private:
 
   // --------------------------------------------------------------------------
   // Seeds
-  StpikAction::Result rollout(std::vector<V> & seed)
+  StpikAction::Result rollout(std::vector<V> & seed, size_t & reached_knots)
   {
     seed.assign(times_.size(), V(n_));
     seed[0] = coords(start_.initial_state);
@@ -407,7 +414,8 @@ private:
       const auto check = nominal_tracking_goal(goal_, NominalPlan());
       result = StpikCheck::run(clone(), check, simulation_, stop, {}, observe, {}, {}, nullptr, &cost_origin_);
     }
-    for (; next < times_.size(); ++next) {seed[next] = seed[next - 1];}
+    reached_knots = next;
+    for (; next < times_.size(); ++next) {seed[next] = seed[reached_knots - 1];}
     return result;
   }
 
@@ -425,6 +433,28 @@ private:
       probe.tasks[i]->prepare_computation(computations[i]);
     }
     Eigen::RowVectorXd roll_gradient(n_), safety_gradient(n_), gradient(n_);
+    Eigen::Matrix3d angular;
+    Knot * active_knot = nullptr;
+    const auto rewrite_gradient = [&](const auto & row) {
+        gradient = row;
+        gradient.segment<3>(3) = (gradient.segment<3>(3) * angular).eval();
+        if (base_locked_) {gradient.head<6>().setZero();}
+      };
+    const PostureCost::Residual save_cost = [&](double value, double weight, const auto & row) {
+        rewrite_gradient(row);
+        auto & knot = *active_knot;
+        if (knot.cost_count == knot.costs.size()) {knot.costs.emplace_back();}
+        auto & residual = knot.costs[knot.cost_count++];
+        residual.gradient = gradient;
+        residual.value = value;
+        residual.weight = weight;
+      };
+    const StpikTaskAccess::MarginVisitor save_bound = [&](double, double hard, const auto & row) {
+        if (!std::isfinite(hard)) {return;}
+        rewrite_gradient(row);
+        add_hard(*active_knot, gradient, hard, -kInfinity, 0.0, violate);
+      };
+    const PostureCost::Residual fixed_knot_cost;
     auto state_at_knot = start_.initial_state;
     state_at_knot.joint_velocities.setZero();
     for (size_t k = 0; k < x.size(); ++k) {
@@ -444,22 +474,11 @@ private:
         knot.tip_j.setZero();
         continue;
       }
-      const auto angular = spatial(coordinates.segment<3>(3));
-      const auto rewrite_gradient = [&](const auto & row) {
-          gradient = row;
-          gradient.segment<3>(3) = (gradient.segment<3>(3) * angular).eval();
-          if (base_locked_) {gradient.head<6>().setZero();}
-        };
-      out.cost += dt_ / total_ * cost.sample(s, facing_ ? knot.tip_e(4) : 0.0,
-        facing_ ? &roll_gradient : nullptr, [&](double value, double weight, const auto & row) {
-          if (k == 0) {return;}
-          rewrite_gradient(row);
-          if (knot.cost_count == knot.costs.size()) {knot.costs.emplace_back();}
-          auto & residual = knot.costs[knot.cost_count++];
-          residual.gradient = gradient;
-          residual.value = value;
-          residual.weight = weight;
-        });
+      angular = spatial(coordinates.segment<3>(3));
+      active_knot = &knot;
+      const double weight = (k == 0 || k + 1 == x.size()) ? 0.5 * dt_ / total_ : dt_ / total_;
+      out.cost += weight * cost.sample(s, facing_ ? knot.tip_e(4) : 0.0,
+        facing_ ? &roll_gradient : nullptr, k == 0 ? fixed_knot_cost : save_cost, total_).cost;
       if (k == 0) {continue;}
       const Vector6 accepted = band(times_[k]);
       for (int i = 0; i < 6; ++i) {
@@ -475,12 +494,7 @@ private:
           out.safe = false;
           violate(1.0);
         }
-        StpikTaskAccess::visit_margins(task, s, safety_gradient, true,
-          [&](double, double hard, const auto & row) {
-            if (!std::isfinite(hard)) {return;}
-            rewrite_gradient(row);
-            add_hard(knot, gradient, hard, -kInfinity, 0.0, violate);
-          });
+        StpikTaskAccess::visit_margins(task, s, safety_gradient, true, save_bound);
       }
       for (const auto & index : considered_) {
         const auto & task = *probe.tasks[index];
@@ -553,10 +567,10 @@ private:
     constexpr int first = 1;
     const int vars = (knots + 1 - first) * n_;
     const auto var = [&](int k, int c) {return (k - first) * n_ + c;};
-    const double w = dt_ / total_;
     Cost cost(vars);
     Constraints rows;
     for (int k = first; k <= knots; ++k) {
+      const double w = (k == knots ? 0.5 : 1.0) * dt_ / total_;
       const auto & knot = e.knots[static_cast<size_t>(k)];
       const V & xk = x[static_cast<size_t>(k)];
       const auto terms_of = [&](const Eigen::RowVectorXd & j, double factor) {
@@ -699,7 +713,7 @@ private:
     } catch (const std::runtime_error &) {
       return std::nullopt;
     }
-    if (plan.validation.outcome != plan.validation.SUCCESS) {return std::nullopt;}
+    if (plan.validation.outcome != plan.validation.SUCCESS || !std::isfinite(plan.validation.cost)) {return std::nullopt;}
     plan.cost = plan.validation.cost;
     return plan;
   }

@@ -34,6 +34,8 @@ task_priority_runtime:
     posture.nominal.regularization: 0.0001
     stpik.dt: 0.05  # validation integration step [s]
     stpik.screening_dt: 0.2  # candidate screening integration step [s]
+    posture.preferred_margin_weight: 0.1  # cost per squared normalized margin deficit
+    posture.activation_time_weight: 0.01  # cost per smooth set-based row-second
     posture.screening_stride: 3  # accepted descent steps between screenings
     posture.max_candidates: 5  # maximum screened posture candidates
     # Cartesian path/goal tolerances come exclusively from the action goal.

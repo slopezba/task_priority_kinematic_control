@@ -1,6 +1,7 @@
 #include "task_priority_kinematic_control/core/posture_action.hpp"
 #include "task_priority_kinematic_control/core/stpik_check_io.hpp"
 #include "task_priority_kinematic_control/tasks/pose_task_common.hpp"
+#include "sura_manipulation_actions/cartesian_tracking.hpp"
 #include <cmath>
 #include <limits>
 
@@ -173,6 +174,9 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         if (!std::isfinite(g.initial_posture_fraction) ||
           g.initial_posture_fraction < 0.0 || g.initial_posture_fraction > 1.0)
         {throw std::runtime_error("Invalid initial posture budget fraction");}
+        if (g.baseline_failed && g.baseline_validation_id) {
+          throw std::runtime_error("A rejected baseline cannot have a validation token");
+        }
         auto baseline_goal = nominal_tracking_goal(g, NominalPlan());
         baseline_goal.validation_id = g.baseline_validation_id;
         auto baseline = checker_.planning_seed(baseline_goal, simulation);
@@ -195,6 +199,13 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         r->transition_joints = transition.transition_joints;
         r->transition_base = transition.transition_base;
       }
+      const auto nominal_kept = [&](const std::string & reason) {
+          if (!facing && r->proposal.level.empty() && !r->proposal.kept_reason.empty()) {
+            r->proposal.kept_reason += " | " + reason;
+          } else {
+            r->proposal.kept_reason = reason;
+          }
+        };
       if (g.full_trajectory && remaining() > 0.0) {
         try {
           auto options = nominal_settings();
@@ -210,16 +221,18 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
             canceled, [&](const std::string & stage) {feedback(stage);},
             &p.snapshot.initial_state, validate, p.summary.cost);
           if (!nominal.joints.points.empty() && nominal.cost < p.summary.cost) {
-            summarize_rollout(nominal.validation, r->proposal);
+            sura_manipulation_actions::copyStpikMetrics(nominal.validation, r->proposal);
             r->proposal.level = "wt";
             fill_nominal(nominal, *r);
             nominal_ = std::move(nominal);
           } else {
-            r->proposal.kept_reason = "No lower-cost nominal passed validation";
+            nominal_kept(nominal.kept_reason);
           }
-        } catch (const std::runtime_error &) {
-          r->proposal.kept_reason = "No nominal refinement admitted within the planning budget";
+        } catch (const std::runtime_error & error) {
+          nominal_kept(error.what());
         }
+      } else if (g.full_trajectory) {
+        nominal_kept("Planning budget exhausted before nominal refinement");
       }
     } else {
       if (facing || !g.preparation_id || !matches() || (g.full_trajectory && !nominal_)) {
@@ -241,7 +254,10 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         if (!plan.move) {plan.target = plan.snapshot.initial_state;}
         const auto goal = g.full_trajectory ? nominal_tracking_goal(plan.request, *nominal_) :
           posture_tracking_goal(plan.request);
-        recheck_posture(plan, [&] {return canceled() || remaining() <= 0.0;}, &origin, &goal);
+        const auto report = recheck_posture(plan, [&] {return canceled() || remaining() <= 0.0;}, &origin, &goal);
+        if (report.outcome != report.SUCCESS) {
+          throw std::runtime_error(report.code + ": " + report.message);
+        }
         checked_ = std::move(plan);
         checked_nominal_ = g.full_trajectory;
       } else {

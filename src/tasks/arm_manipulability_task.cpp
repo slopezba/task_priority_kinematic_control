@@ -145,7 +145,7 @@ double ArmManipulabilityTask::manipulability(const Eigen::MatrixXd & jacobian) c
 }
 
 bool ArmManipulabilityTask::compute_gradient(
-  const WholeBodyState & state, const KinematicsBackend & backend)
+  const WholeBodyState & state, const KinematicsBackend & backend) const
 {
   perturbed_ = state;
   for (size_t k = 0; k < joint_indices_.size(); ++k) {
@@ -169,7 +169,7 @@ void ArmManipulabilityTask::update_into(
   out.desired_velocity.setZero();
   out.active = false;
   last_velocity_ = 0.0;
-  marker_valid_ = false;
+  frame_valid_ = marker_valid_ = false;
   if (!enabled_) {
     row_active_ = false;
     record_status(out, "disabled");
@@ -189,7 +189,7 @@ void ArmManipulabilityTask::update_into(
     record_status(out, "frame_unavailable");
     return;
   }
-  out.has_frame_pose = true;
+  out.has_frame_pose = frame_valid_ = true;
   out.frame_id = frame_id_;
   out.frame_pose = frame_.pose;
 
@@ -319,7 +319,7 @@ bool ArmManipulabilityTask::set_gain_scalar(double gain, std::string & message)
 void ArmManipulabilityTask::reset()
 {
   TaskBaseCommon::reset();
-  row_active_ = false;
+  row_active_ = frame_valid_ = false;
   last_active_ = false;
   last_velocity_ = 0.0;
 }

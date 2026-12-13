@@ -299,6 +299,99 @@ TEST_F(NominalPlannerTest, ZeroBudgetsReturnTheValidatedRollout)
   EXPECT_NEAR(plan.cost, posture.summary.cost, 1e-12);
 }
 
+TEST_F(NominalPlannerTest, PreventiveCostGradientsMatchFiniteDifferencesAcrossTheActivationBand)
+{
+  const auto & limits = tasks.front();
+  limits->configure("joint_limits", "JointLimitsTask", {
+    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-1.0, -1.0})},
+    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{1.0, 1.0})},
+    {"alpha", rclcpp::Parameter("alpha", 0.1)}, {"delta", rclcpp::Parameter("delta", 0.2)}}, context);
+  constexpr double step = 1e-6;
+  for (const bool activation : {false, true}) {
+    PostureCostOptions options;
+    options.joints = options.movement = options.tilt = 0.0;
+    options.preferred_margin = activation ? 0.0 : 1.0;
+    options.activation_time = activation ? 1.0 : 0.0;
+    const auto origin = state;
+    PostureCost cost(options, origin, tasks, model->active_base_dofs());
+    for (double position : {0.86, 0.875, 0.925}) {
+      auto measured = state;
+      measured.joint_positions(0) = position;
+      Eigen::RowVectorXd derivative = Eigen::RowVectorXd::Zero(model->total_dofs());
+      const auto value = cost.sample(measured, 0.0, nullptr,
+        [&](double residual, double weight, const auto & row) {
+          derivative.noalias() += 2.0 * weight * residual * row;
+        });
+      EXPECT_GT(value.cost, 0.0);
+      measured.joint_positions(0) += step;
+      const double upper = cost.sample(measured).cost;
+      measured.joint_positions(0) -= 2.0 * step;
+      const double lower = cost.sample(measured).cost;
+      EXPECT_GT(derivative(model->left_offset()), 0.0);
+      EXPECT_NEAR(derivative(model->left_offset()), (upper - lower) / (2.0 * step), 1e-6);
+    }
+  }
+}
+
+TEST_F(NominalPlannerTest, RolloutWithLessSmoothActivationTimeHasLowerCost)
+{
+  tasks.front()->configure("joint_limits", "JointLimitsTask", {
+    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-1.0, -1.0})},
+    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{1.0, 1.0})},
+    {"alpha", rclcpp::Parameter("alpha", 0.1)}, {"delta", rclcpp::Parameter("delta", 0.2)}}, context);
+  StpikOptions options;
+  options.cost.joints = options.cost.movement = options.cost.tilt = options.cost.preferred_margin = 0.0;
+  options.cost.activation_time = 0.5;
+  const auto hold = [&](double position, double duration) {
+      state.joint_positions(0) = position;
+      backend->update(state);
+      const auto goal = posture_tracking_goal(request(0.0, duration));
+      return StpikCheck::run(snapshot(), goal, options);
+    };
+  const auto comfortable = hold(0.825, 1.0);
+  const auto close = hold(0.875, 1.0);
+  const auto longer = hold(0.875, 2.0);
+  ASSERT_EQ(comfortable.outcome, comfortable.SUCCESS) << comfortable.message;
+  ASSERT_EQ(close.outcome, close.SUCCESS) << close.message;
+  ASSERT_EQ(longer.outcome, longer.SUCCESS) << longer.message;
+  EXPECT_EQ(close.set_based_active_percent, 0.0);
+  EXPECT_GT(close.smooth_activation_seconds, comfortable.smooth_activation_seconds);
+  EXPECT_LT(comfortable.cost, close.cost);
+  EXPECT_NEAR(longer.smooth_activation_seconds, 2.0 * close.smooth_activation_seconds, 1e-9);
+  EXPECT_NEAR(close.cost, options.cost.activation_time * close.smooth_activation_seconds, 1e-9);
+}
+
+TEST_F(NominalPlannerTest, AFailedNominalSeedCannotBeReturnedAsAValidatedPlan)
+{
+  robot_nominal->set_priority(10);
+  NominalOptions options;
+  options.knot_dt = 0.25;
+  const auto goal = request(0.0, 1.0);
+  unsigned validations = 0;
+  const auto failed = [&](const NominalPlan & candidate, const StpikOptions &,
+      const StpikCheck::Canceled &, const StpikCheck::Observer & observe) {
+      auto report = StpikAction::Result();
+      report.outcome = report.FAIL;
+      report.code = "PATH_TRACKING";
+      if (candidate.joints.points.empty()) {
+        auto shifted = state;
+        shifted.joint_positions(1) = 0.2;  // A finite prefix with motion in a free joint.
+        observe(state, 0.0);
+        observe(shifted, 0.5);
+      } else {
+        ++validations;
+      }
+      return report;
+    };
+  const auto plan = optimize_nominal_trajectory(snapshot(), goal, {}, options, {}, {}, nullptr,
+    failed, std::numeric_limits<double>::infinity());
+  EXPECT_EQ(plan.validation.outcome, plan.validation.FAIL);
+  EXPECT_TRUE(std::isinf(plan.cost));
+  EXPECT_TRUE(plan.joints.points.empty());
+  EXPECT_FALSE(plan.kept_reason.empty());
+  EXPECT_GT(validations, 0u);
+}
+
 TEST_F(NominalPlannerTest, MissingNominalTaskKeepsTheValidatedRollout)
 {
   tasks.pop_back();
@@ -607,6 +700,35 @@ TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncrement
   ASSERT_EQ(wt.validation.outcome, wt.validation.SUCCESS) << wt.validation.message;
   EXPECT_LE(wt.cost, ip.summary.cost + 1e-9);
   EXPECT_TRUE(wt.knots.front().tail(3).isApprox(ip.target.joint_positions));
+}
+
+TEST_F(FacingNominalTest, InitialPostureSearchCanStartWithoutAValidatedIncumbent)
+{
+  state.joint_positions(2) = 0.96;
+  backend->update(state);
+  std::string reason;
+  ASSERT_TRUE(facing::endpoints(backend->get_frame_state("left").pose,
+    backend->get_frame_state("right").pose, left_goal, right_goal,
+    std::numeric_limits<double>::quiet_NaN(), from.distance, 0.02, from, to, reason)) << reason;
+  to.roll = facing::wrapAngle(from.roll - 0.25);
+  set_path();
+  goal.path_tolerance[4] = goal.goal_tolerance[4] = 0.35;
+  goal.baseline_failed = true;
+  PostureOptions settings;
+  settings.radius = 0.04;
+  const auto ip = optimize_posture(snapshot(), goal, simulation, settings, {}, {});
+  ASSERT_TRUE(ip.move) << ip.summary.kept_reason;
+  EXPECT_EQ(ip.summary.level, "ip");
+  EXPECT_FALSE(ip.summary.baseline_feasible);
+  EXPECT_TRUE(std::isinf(ip.summary.baseline_cost));
+  EXPECT_TRUE(std::isfinite(ip.summary.cost));
+
+  goal.transition_timeout = settings.duration * 0.5;
+  const auto rejected = optimize_posture(snapshot(), goal, simulation, settings, {}, {});
+  EXPECT_FALSE(rejected.move);
+  EXPECT_TRUE(rejected.summary.level.empty());
+  EXPECT_TRUE(std::isinf(rejected.summary.cost));
+  EXPECT_FALSE(rejected.summary.kept_reason.empty());
 }
 
 class FacingTransitionTest : public FacingNominalTest

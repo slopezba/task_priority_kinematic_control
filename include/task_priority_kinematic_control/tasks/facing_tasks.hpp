@@ -28,12 +28,15 @@ public:
 protected:
   void configure_rows(const std::map<std::string, rclcpp::Parameter> & parameters) override;
   void compute(const FrameState & left, const FrameState & right, TaskComputation & out) override;
-  void clear_latches() override {left_band_.clear(); right_band_.clear();}
+  void clear_latches() override {left_band_.clear(); right_band_.clear(); angles_valid_ = false;}
 
 private:
   FacingMode mode_ = FacingMode::Equality;
   Eigen::Vector4d gains_ = Eigen::Vector4d::Constant(0.5);
   SetBand left_band_, right_band_;
+  Eigen::Vector2d angles_ = Eigen::Vector2d::Zero();
+  Eigen::Matrix<double, 2, Eigen::Dynamic> angle_jacobian_;
+  bool angles_valid_ = false;
   double max_velocity_ = 0.3;
 };
 

@@ -44,7 +44,6 @@ void restore_posture_commands(const TaskList & commands, const TaskList & origin
 bool posture_reached(const WholeBodyState &, const WholeBodyState &, const PostureOptions &);
 bool tip_within(const Eigen::Isometry3d &, const Preparation::Goal &, const TaskBase &, double epsilon);
 void posture_path_reference(const TaskList &, const PosturePlan &, double time);
-void summarize_rollout(const StpikAction::Result &, PostureSummary &);
 StpikCheck::ValidateTasks validate_posture_hierarchy(
   const TaskList &, const std::string & selected, double numerical_tolerance,
   double equality_tolerance = PostureOptions{}.equality_tolerance);
@@ -59,7 +58,7 @@ StpikAction::Goal facing_posture_check_goal(const PosturePlan &);
 // Isolated snapshot at the planned posture, with the posture holds already at it,
 // as the controller is after a successful repositioning.
 StpikSnapshot posture_snapshot(const PosturePlan &);
-// Replay the transition and the exact continuation as one candidate.
+// Replay the transition and the exact continuation as one candidate and return the tracking diagnostic.
 StpikAction::Result recheck_posture(const PosturePlan &, const StpikCheck::Canceled &,
   const WholeBodyState * cost_origin = nullptr, const StpikAction::Goal * continuation = nullptr,
   const StpikCheck::Observer & observe_continuation = {});

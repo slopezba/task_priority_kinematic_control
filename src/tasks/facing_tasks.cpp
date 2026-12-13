@@ -85,6 +85,7 @@ void FacingPointingTask::configure_rows(const std::map<std::string, rclcpp::Para
     left_band_ = SetBand::from_parameters(
       parameters, SetBand::Sides::Upper, 25.0 * kDeg, 20.0 * kDeg, "Task '" + id_ + "'");
     right_band_ = left_band_;
+    angle_jacobian_.setZero(2, context_.model->total_dofs());
   }
 }
 
@@ -111,8 +112,17 @@ void FacingPointingTask::compute(
   }
 
   zero_rows(out, 4, cols);
+  angles_valid_ = true;
+  angles_ << rows.left_angle, rows.right_angle;
   bool any = false;
-  const auto side = [&](SetBand & band, double angle, Eigen::Index row) {
+  const auto side = [&](SetBand & band, Eigen::Index index) {
+      const auto row = 2 * index;
+      const double angle = angles_(index);
+      angle_jacobian_.row(index).setZero();
+      if (angle > band.hold_at() && angle > 0.0) {
+        angle_jacobian_.row(index).noalias() =
+          (-rows.error.segment<2>(row) / angle).transpose() * rows.jacobian.middleRows<2>(row);
+      }
       if (!band.update(angle) || angle <= 0.0) {return;}
       any = true;
       // The two rows are the rotation vector (norm = angle) that aligns the axis; scale it so
@@ -124,8 +134,8 @@ void FacingPointingTask::compute(
         out.jacobian.row(i) = rows.jacobian.row(i);
       }
     };
-  side(left_band_, rows.left_angle, 0);
-  side(right_band_, rows.right_angle, 2);
+  side(left_band_, 0);
+  side(right_band_, 1);
   out.active = any;
   out.status_message = std::string(any ? "holding" : "inside_band") + " left=" +
     fixed(rows.left_angle) + " right=" + fixed(rows.right_angle) + " rad";

@@ -10,7 +10,7 @@
 
 namespace task_priority_kinematic_control
 {
-// Fixed-start SQP refinement of a validated STPIK rollout. Knots are ordered as
+// Fixed-start SQP from a STPIK rollout, with validation of every admitted result. Knots are ordered as
 // [world xyz, ZYX roll/pitch/yaw, controller joints].
 struct NominalOptions
 {

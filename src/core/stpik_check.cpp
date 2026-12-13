@@ -115,7 +115,8 @@ class RolloutMetrics
 public:
   RolloutMetrics(const StpikSnapshot & snapshot, const StpikOptions & options,
     const WholeBodyState * origin, bool score)
-  : tasks_(snapshot.tasks), active_(tasks_.size(), false), indices_(tasks_.size(), tasks_.size())
+  : tasks_(snapshot.tasks), active_(tasks_.size(), false), indices_(tasks_.size(), tasks_.size()),
+    activation_weight_(options.cost.activation_time)
   {
     if (!score) {return;}
     cost_.emplace(options.cost, origin ? *origin : snapshot.initial_state, tasks_,
@@ -143,13 +144,17 @@ public:
       any_active_ |= active;
       active_[i] = active;
     }
+    const auto sample = cost_->sample(state, roll, nullptr, {}, 0.0);
+    out.smooth_activation_seconds += 0.5 * (previous_activation_ + sample.activation) * dt;
+    previous_activation_ = sample.activation;
     if (score) {
-      const double cost = cost_->sample(state, roll);
       if (cost_start_ < 0.0) {cost_start_ = time;}
-      else {integral_ += 0.5 * (previous_cost_ + cost) * dt;}
-      previous_cost_ = cost;
-      out.cost = time > cost_start_ ? integral_ / (time - cost_start_) : cost;
+      else {integral_ += 0.5 * (previous_cost_ + sample.cost) * dt;}
+      previous_cost_ = sample.cost;
     }
+    const double mean = cost_start_ >= 0.0 && time > cost_start_ ?
+      integral_ / (time - cost_start_) : previous_cost_;
+    out.cost = mean + activation_weight_ * out.smooth_activation_seconds;
     previous_time_ = time;
     out.set_based_active_percent = time > 0.0 ? 100.0 * active_time_ / time : 0.0;
     out.peak_tilt = std::max(out.peak_tilt, state.base_rpy.head<2>().norm());
@@ -167,7 +172,8 @@ private:
   std::vector<size_t> indices_;
   Eigen::VectorXd lower_, upper_;
   double previous_time_ = 0.0, previous_cost_ = 0.0, integral_ = 0.0, active_time_ = 0.0;
-  double cost_start_ = -1.0;
+  double cost_start_ = -1.0, previous_activation_ = 0.0;
+  double activation_weight_;
   bool any_active_ = false;
 };
 

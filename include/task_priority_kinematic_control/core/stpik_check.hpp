@@ -85,8 +85,9 @@ class StpikTaskAccess
 public:
   using MarginVisitor = std::function<void(double deficit, double hard_deficit,
     const Eigen::Ref<const Eigen::RowVectorXd> & gradient)>;
+  // Cost sampling visits each solver row once, including rows with no hard bound.
   static void visit_margins(const TaskBase &, const WholeBodyState &,
-    Eigen::RowVectorXd & gradient, bool linearize, const MarginVisitor &);
+    Eigen::RowVectorXd & gradient, bool linearize, const MarginVisitor &, bool nearest_per_row = false);
 
   // Caller serializes with the controller's task/state mutex. Never configures plugins.
   // When supplied, request time bounds offset age even if taking the snapshot was delayed.

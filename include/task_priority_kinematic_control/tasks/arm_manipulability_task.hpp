@@ -90,7 +90,7 @@ public:
 
 private:
   void record_status(TaskComputation & out, const char * message);
-  bool compute_gradient(const WholeBodyState & state, const KinematicsBackend & backend);
+  bool compute_gradient(const WholeBodyState & state, const KinematicsBackend & backend) const;
   void capture_marker_geometry();
 
   std::string frame_id_;
@@ -106,15 +106,15 @@ private:
   double fd_step_ = 1e-4;
   double gradient_epsilon_ = 1e-9;
 
-  bool row_active_ = false;
+  bool row_active_ = false, frame_valid_ = false;
   bool last_active_ = false;
   double last_w_ = 0.0;
   double last_velocity_ = 0.0;
   std::string last_status_ = "idle";
 
   FrameState frame_;
-  WholeBodyState perturbed_;
-  Eigen::VectorXd gradient_;
+  mutable WholeBodyState perturbed_;
+  mutable Eigen::VectorXd gradient_;
 
   double publish_marker_rate_ = 2.0;
   double ellipsoid_scale_ = 0.5;
