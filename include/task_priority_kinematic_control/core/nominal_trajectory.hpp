@@ -18,7 +18,7 @@ struct NominalOptions
   double budget = 30.0;
   double knot_dt = 0.25;
   double max_knots = 60;
-  double iterations = 8;
+  double iterations = 30;
   double trust_position = 0.08;
   double trust_angle = 0.15;
   double trust_joint = 0.3;
@@ -28,6 +28,7 @@ struct NominalOptions
   double minimum_step = 0.001;
   double constraint_weight = 100.0;
   double regularization = 1e-4;
+  double activation_tie_tolerance = 0.01;
   bool valid(std::string & reason) const;
 };
 
@@ -41,7 +42,10 @@ struct NominalPlan
   sura_manipulation_actions::msg::FacingPath facing_path;
   std::string method;
   double cost = 0.0;
-  std::string kept_reason;
+  std::string kept_reason, selection_reason;
+  std::vector<std::string> prevention_task_ids;
+  double prevention_before = 0.0, prevention_after = 0.0;
+  double planned_activation = 0.0, incumbent_activation = 0.0;
   StpikAction::Result validation;
   std::vector<std::pair<uint32_t, std::string>> relaxed_knots;
 };

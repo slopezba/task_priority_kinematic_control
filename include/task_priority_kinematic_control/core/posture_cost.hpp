@@ -24,7 +24,9 @@ struct PostureCostOptions
   // Fraction of the activation-to-release width to leave beyond activation.
   double activation_margin = 1.0;
   double preventive_deficit() const {return 1.0 - activation_margin;}
-  TaskWeights task_weights, task_activation_weights, task_preferred_margin_weights;
+  TaskWeights task_weights, task_activation_weights, task_preferred_margin_weights, task_prevention_weights;
+  std::vector<std::string> prevention_exclude{"Facing_roll"};
+  double prevention_weight(std::string_view task_id) const;
 
   struct Weights {double margin, activation_time, preferred_margin;};
   Weights weights(std::string_view task_id) const;
@@ -43,7 +45,8 @@ struct PostureCostOptions
   static constexpr std::pair<const char *, TaskWeights PostureCostOptions::*> task_parameters[] = {
     {"task_weights", &PostureCostOptions::task_weights},
     {"task_activation_weights", &PostureCostOptions::task_activation_weights},
-    {"task_preferred_margin_weights", &PostureCostOptions::task_preferred_margin_weights}};
+    {"task_preferred_margin_weights", &PostureCostOptions::task_preferred_margin_weights},
+    {"task_prevention_weights", &PostureCostOptions::task_prevention_weights}};
 };
 
 class PostureCost
@@ -67,7 +70,7 @@ public:
   // When supplied, task_samples has task_count() entries in task_id() order.
   Sample sample(const WholeBodyState &, double roll_error = 0.0,
     const Eigen::RowVectorXd * roll_gradient = nullptr, const Residual & linearize = {},
-    double activation_duration = 1.0, Sample * task_samples = nullptr);
+    double activation_duration = 1.0, Sample * task_samples = nullptr, bool secondary_only = false);
   double movement(const WholeBodyState &, const Residual & linearize = {});
 
 private:

@@ -727,6 +727,7 @@ std::string StpikOptions::configuration_key() const
       << rejoin_position_tolerance << ':' << rejoin_orientation_tolerance;
   for (const auto & entry : PostureCostOptions::parameters) {out << ':' << cost.*entry.second;}
   out << ':' << cost.activation_margin;
+  for (const auto & id : cost.prevention_exclude) {out << ':' << id.size() << ':' << id;}
   for (double limit : velocity_limits) {out << ':' << limit;}
   for (const auto & [name, member] : PostureCostOptions::task_parameters) {
     out << ':' << name;

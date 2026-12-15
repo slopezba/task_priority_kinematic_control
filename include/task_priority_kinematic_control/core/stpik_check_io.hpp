@@ -49,6 +49,10 @@ public:
       }
     }
     scalar("posture.nominal.activation_margin", PostureCostOptions{}.activation_margin);
+    if (!node->has_parameter("posture.prevention_exclude")) {
+      node->template declare_parameter<std::vector<std::string>>(
+        "posture.prevention_exclude", PostureCostOptions{}.prevention_exclude);
+    }
     scalar("stpik.dt", 0.05); scalar("stpik.screening_dt", 0.2); scalar("stpik.stall_window", 1.0);
     scalar("stpik.min_position_progress", 0.0001); scalar("stpik.min_orientation_progress", 0.001);
     scalar("stpik.numerical_tolerance", 1e-6); scalar("stpik.singular_value_tolerance", 1e-6);
@@ -78,6 +82,7 @@ public:
         }
       }
     }
+    out.cost.prevention_exclude = node->get_parameter("posture.prevention_exclude").as_string_array();
     out.cost.activation_margin = node->get_parameter("posture.nominal.activation_margin").as_double();
     out.dt = node->get_parameter("stpik.dt").as_double();
     out.screening_dt = node->get_parameter("stpik.screening_dt").as_double();

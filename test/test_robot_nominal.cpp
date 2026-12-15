@@ -16,6 +16,7 @@
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
 #include "sura_manipulation_actions/facing_timing.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
+#include "sura_manipulation_actions/cartesian_tracking.hpp"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <limits>
@@ -342,6 +343,17 @@ TEST(PostureCostOptionsTest, ReadsNamedOverridesAndLiveChanges)
   EXPECT_THROW(StpikCheckIO::read_options(&node), std::invalid_argument);
 }
 
+TEST(NominalPreferenceTest, ComparesValidatedActivationBeforeCost)
+{
+  using sura_manipulation_actions::NominalPreference;
+  using sura_manipulation_actions::preferNominal;
+  const double tie = NominalOptions{}.activation_tie_tolerance;
+  EXPECT_EQ(preferNominal(0.5, 2.0, 1.0, 1.0, tie), NominalPreference::Activation);
+  EXPECT_EQ(preferNominal(1.0, 2.0, 1.0, 1.0, tie), NominalPreference::Keep);
+  EXPECT_EQ(preferNominal(1.0 + tie / 2.0, 0.5, 1.0, 1.0, tie), NominalPreference::Cost);
+  EXPECT_EQ(preferNominal(1.0 + 2.0 * tie, 0.5, 1.0, 1.0, tie), NominalPreference::Keep);
+}
+
 TEST_F(NominalPlannerTest, FullRankPostureReturnsTheMeasuredState)
 {
   auto right = std::make_shared<FramePoseTask>();
@@ -432,6 +444,9 @@ TEST_F(NominalPlannerTest, NominalKeepsTheHoldInsideTheActivationRadius)
   StpikOptions simulation;
   simulation.dt = 0.02;
   simulation.screening_dt = 0.05;
+  simulation.cost.task_weights["right_position_norm"] = 0.0;
+  simulation.cost.task_activation_weights["right_position_norm"] = 0.0;
+  simulation.cost.task_preferred_margin_weights["right_position_norm"] = 0.0;
   const auto goal = request(0.0, 1.0);
   PostureOptions ip;
   ip.budget = 0.0;
@@ -439,13 +454,45 @@ TEST_F(NominalPlannerTest, NominalKeepsTheHoldInsideTheActivationRadius)
   ASSERT_EQ(incumbent.summary.level, "stpik");
   const auto wt = optimize_nominal_trajectory(incumbent, {}, {}, {});
   ASSERT_FALSE(wt.joints.points.empty()) << wt.kept_reason;
-  EXPECT_LT(wt.cost, incumbent.summary.cost);
+  EXPECT_GT(wt.cost, incumbent.summary.cost);
+  EXPECT_LT(wt.planned_activation, wt.incumbent_activation - NominalOptions{}.activation_tie_tolerance);
+  EXPECT_GT(wt.prevention_before, 0.0);
+  EXPECT_NEAR(wt.prevention_after, 0.0, 1e-7);
   EXPECT_TRUE(wt.relaxed_knots.empty());
   // The runtime releases at limit minus release_margin plus eps.
   constexpr double release_radius = 0.05 - 0.02 + 0.0001;
   for (const auto & knot : wt.knots) {
     EXPECT_LE(std::abs(knot_position(knot, "right").y()), release_radius + simulation.numerical_tolerance);
   }
+  EXPECT_DOUBLE_EQ(wt.validation.set_based_active_percent, 0.0);
+}
+
+TEST_F(NominalPlannerTest, PreventsActivationDuringTheCartesianRollout)
+{
+  std::string vertical_robot = robot;
+  const auto right_axis = vertical_robot.find("<axis xyz=\"0 1 0\"/>");
+  ASSERT_NE(right_axis, std::string::npos);
+  vertical_robot.replace(right_axis, std::string("<axis xyz=\"0 1 0\"/>").size(), "<axis xyz=\"0 0 1\"/>");
+  backend->configure(*model, vertical_robot, rclcpp::get_logger("nominal_prevention_test"));
+  backend->update(state);
+  add_position_hold("right", {0, 0, 1});
+
+  auto goal = request(0.044, 2.0);
+  goal.path_tolerance[2] = goal.goal_tolerance[2] = 0.002;
+  StpikOptions simulation;
+  simulation.dt = 0.02;
+  simulation.screening_dt = 0.05;
+  simulation.cost.task_weights["right_position_norm"] = 0.0;
+  simulation.cost.task_activation_weights["right_position_norm"] = 0.0;
+  simulation.cost.task_preferred_margin_weights["right_position_norm"] = 0.0;
+  PostureOptions ip;
+  ip.budget = 0.0;
+  const auto incumbent = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
+  ASSERT_EQ(incumbent.summary.level, "stpik");
+  ASSERT_GT(incumbent.summary.set_based_active_percent, 0.0);
+  const auto wt = optimize_nominal_trajectory(incumbent, {}, {}, {});
+  ASSERT_FALSE(wt.joints.points.empty()) << wt.kept_reason;
+  EXPECT_LT(wt.planned_activation, wt.incumbent_activation - NominalOptions{}.activation_tie_tolerance);
   EXPECT_DOUBLE_EQ(wt.validation.set_based_active_percent, 0.0);
 }
 
@@ -467,6 +514,7 @@ TEST_F(NominalPlannerTest, ReportsRelaxedHoldKnotsWhenTheToolPathRequiresThem)
   simulation.cost.task_preferred_margin_weights["joint_limits"] = 2.0;
   PostureOptions ip;
   ip.budget = 0.0;
+  ip.duration = 0.5;  // A short, reachable transition for this one-second tool path.
   const auto incumbent = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
   ASSERT_EQ(incumbent.summary.level, "stpik");
   const auto wt = optimize_nominal_trajectory(incumbent, {}, {}, {});
@@ -479,7 +527,22 @@ TEST_F(NominalPlannerTest, ReportsRelaxedHoldKnotsWhenTheToolPathRequiresThem)
     wt.relaxed_knots.end());
   const double final_position = knot_position(wt.knots.back(), "left").x();
   EXPECT_GT(final_position, 0.04);
+  EXPECT_NEAR(final_position, 0.044 - goal.path_tolerance[0], 1e-5);
   EXPECT_LE(final_position, 0.05);
+  sura_manipulation_actions::CartesianPosePath path;
+  std::string reason;
+  ASSERT_TRUE(path.initTimed(goal.trajectory, reason)) << reason;
+  constexpr double release_radius = 0.05 - 0.02 + 0.0001;
+  double minimum_prevention = 0.0;
+  for (const double time : wt.times) {
+    const double slack = std::max(0.0, path.sample(time).translation().x() -
+      goal.path_tolerance[0] - release_radius) / (0.04 - release_radius);
+    minimum_prevention += slack * slack / (wt.times.size() - 1);
+  }
+  EXPECT_NEAR(wt.prevention_after, minimum_prevention, 0.005);
+  EXPECT_LT(wt.prevention_after, wt.prevention_before);
+  // A free joint still has a secondary optimum within the preventive solution.
+  EXPECT_LT(wt.knots.front()(7), state.joint_positions(1));
 }
 
 TEST_F(NominalPlannerTest, AlreadyReachedPostureStartsTheValidatedContinuationImmediately)
@@ -535,6 +598,7 @@ TEST_F(NominalPlannerTest, FreeStartSqpReplaysAnImprovingTransitionInTheSharedSp
   auto goal = request(0.0, 1.0);
   PostureOptions ip;
   ip.budget = 0.0;
+  ip.duration = 0.5;  // A short, reachable transition for this one-second tool path.
   auto measured = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
   ASSERT_EQ(measured.summary.level, "stpik");
   const auto wt = optimize_nominal_trajectory(measured, {}, {}, {});
@@ -552,10 +616,10 @@ TEST_F(NominalPlannerTest, FreeStartSqpReplaysAnImprovingTransitionInTheSharedSp
   ASSERT_EQ(report.outcome, report.SUCCESS) << report.message;
   EXPECT_NEAR(report.cost, wt.cost, 1e-8);
 
-  // The same candidate cannot replace an incumbent with an equal cost.
-  const auto baseline = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
-  auto incumbent = baseline;
-  incumbent.summary.cost = wt.cost;
+  // An incumbent with at least as little activation and lower cost stays selected.
+  auto incumbent = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
+  incumbent.summary.cost = 0.0;
+  incumbent.summary.task_costs.clear();
   const auto kept = optimize_nominal_trajectory(incumbent, {}, {}, {});
   EXPECT_TRUE(kept.joints.points.empty());
   EXPECT_DOUBLE_EQ(kept.cost, incumbent.summary.cost);
@@ -1020,7 +1084,15 @@ TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncrement
 
   const auto wt = optimize_nominal_trajectory(ip, options, {}, {});
   ASSERT_EQ(wt.validation.outcome, wt.validation.SUCCESS) << wt.validation.message;
-  EXPECT_LE(wt.cost, ip.summary.cost);
+  EXPECT_TRUE(StpikTaskAccess::prevention_task(*guard));
+  EXPECT_FALSE(StpikTaskAccess::prevention_task(*roll));
+  EXPECT_EQ(std::find(wt.prevention_task_ids.begin(), wt.prevention_task_ids.end(), roll->id()),
+    wt.prevention_task_ids.end());
+  EXPECT_NE(std::find(wt.prevention_task_ids.begin(), wt.prevention_task_ids.end(), guard->id()),
+    wt.prevention_task_ids.end());
+  if (wt.cost > ip.summary.cost) {
+    EXPECT_LT(wt.planned_activation, wt.incumbent_activation - options.activation_tie_tolerance);
+  }
   if (wt.joints.points.empty()) {
     EXPECT_TRUE(wt.knots.front().tail(ip.target.joint_positions.size()).isApprox(ip.target.joint_positions));
   } else {

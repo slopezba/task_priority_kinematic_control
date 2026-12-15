@@ -6,6 +6,7 @@
 #include "sura_manipulation_actions/facing_tracking.hpp"
 #include "sura_manipulation_actions/facing_timing.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
+#include "sura_manipulation_actions/cartesian_tracking.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
 
 #include <Eigen/Sparse>
@@ -29,14 +30,21 @@ using Triplet = Eigen::Triplet<double>;
 namespace facing = sura_manipulation_actions::facing;
 constexpr double kInfinity = 1e20;
 constexpr double kQpTolerance = 1e-6;
+constexpr double kSlackFreezeTolerance = 1e-5;
+constexpr double kPreventionTolerance = 1e-7;
+constexpr double kFeasibilityTolerance = 1e-3;
+constexpr double kConvergenceStep = 1e-4;
+using sura_manipulation_actions::NominalPreference;
+using sura_manipulation_actions::preferNominal;
+using sura_manipulation_actions::stage1Activation;
 
 // ----------------------------------------------------------------------------
 // Sparse OSQP helper (the dense helper does not scale to all knots at once).
 bool solve_sparse_qp(
   int n, const std::vector<Triplet> & p_entries, const V & q,
-  int m, const std::vector<Triplet> & a_entries, const V & lower, const V & upper, V & solution)
+  int m, const std::vector<Triplet> & a_entries, const V & lower, const V & upper, V & solution, bool require_optimum, double time_left)
 {
-  if (!q.allFinite() || !lower.allFinite() || !upper.allFinite()) {return false;}
+  if (time_left <= 0.0 || !q.allFinite() || !lower.allFinite() || !upper.allFinite()) {return false;}
   Eigen::SparseMatrix<double> full(n, n);
   full.setFromTriplets(p_entries.begin(), p_entries.end());
   Eigen::SparseMatrix<double> p = full.triangularView<Eigen::Upper>();
@@ -72,6 +80,9 @@ bool solve_sparse_qp(
   settings.max_iter = 8000;
   settings.eps_abs = kQpTolerance;
   settings.eps_rel = kQpTolerance;
+#ifdef PROFILING
+  settings.time_limit = time_left;
+#endif
   OSQPWorkspace * workspace = nullptr;
   if (osqp_setup(&workspace, &data, &settings) != 0 || !workspace) {
     if (workspace) {osqp_cleanup(workspace);}
@@ -81,7 +92,7 @@ bool solve_sparse_qp(
   const bool solved = status == 0 && workspace->info && workspace->solution && workspace->solution->x &&
     (workspace->info->status_val == OSQP_SOLVED ||
     workspace->info->status_val == OSQP_SOLVED_INACCURATE ||
-    workspace->info->status_val == OSQP_MAX_ITER_REACHED);
+    (!require_optimum && workspace->info->status_val == OSQP_MAX_ITER_REACHED));
   if (solved) {
     solution.resize(n);
     for (int i = 0; i < n; ++i) {solution(i) = workspace->solution->x[i];}
@@ -141,6 +152,7 @@ struct Row
 {
   Eigen::RowVectorXd j;
   double e = 0.0, lo = 0.0, hi = 0.0;
+  bool physical = false;
   double residual() const {return e - std::clamp(e, lo, hi);}
 };
 
@@ -163,7 +175,13 @@ struct Evaluation
   double violation = std::numeric_limits<double>::infinity();
   bool safe = true;
   double prevention = 0.0;
-  double merit(double mu) const {return cost + mu * (violation + prevention);}
+  bool feasible() const {return safe && violation <= kFeasibilityTolerance;}
+  bool improves(const Evaluation & current) const
+  {
+    if (!current.feasible()) {return feasible() || violation < current.violation;}
+    return feasible() && (prevention < current.prevention - kPreventionTolerance ||
+      (prevention <= current.prevention + kPreventionTolerance && cost < current.cost));
+  }
 };
 
 class Planner
@@ -228,7 +246,10 @@ public:
         std::chrono::duration<double>(options_.budget));
     report("Nominal: STPIK rollout seed");
     size_t reached_knots = 0;
+    const auto seed_started = std::chrono::steady_clock::now();
     best.validation = rollout(posture_.path, best.knots, reached_knots);
+    validation_estimate_ = (std::chrono::steady_clock::now() - seed_started) *
+      std::max(1.0, std::min(simulation_.screening_dt, simulation_.stall_window) / simulation_.dt);
     const bool seed_valid = best.validation.outcome == best.validation.SUCCESS;
     best.cost = incumbent_cost_.value_or(
       seed_valid ? best.validation.cost : std::numeric_limits<double>::infinity());
@@ -242,13 +263,20 @@ public:
       best.kept_reason = "Nominal optimization budget is zero";
       return best;
     }
-    best.kept_reason = std::isfinite(best.cost) ? "SQP found no lower-cost trajectory that passed STPIK" :
+    best.kept_reason = std::isfinite(best.cost) ? "No validated nominal improved stage-1 activation or broke the tie on cost" :
       "No nominal refinement passed STPIK";
     try {
       if (expired()) {throw std::runtime_error("Nominal optimization budget exhausted");}
       classify();
       start_space_.emplace(posture_);
-      refine(best, best.knots, posture_.path);
+      best.prevention_task_ids = prevention_ids_;
+      best.incumbent_activation = best.planned_activation = stage1Activation(
+        posture_.summary.level.empty() ? best.validation.task_costs : posture_.summary.task_costs,
+        prevention_ids_);
+      best.selection_reason = best.kept_reason;
+      incumbent_cost_value_ = best.cost;
+      incumbent_activation_ = best.incumbent_activation;
+      refine(best, best.knots, posture_.path, true);
       if (best.joints.points.empty() && !expired() && !posture_.sampled_path.empty() &&
         (coords(posture_.sampled_path.back()) - coords(posture_.target)).lpNorm<Eigen::Infinity>() >
         simulation_.numerical_tolerance)
@@ -257,7 +285,7 @@ public:
         std::vector<V> seed;
         const auto result = rollout(posture_.sampled_path, seed, reached_knots);
         if (result.outcome == result.SUCCESS || (result.outcome == result.FAIL && reached_knots >= 2)) {
-          refine(best, seed, posture_.sampled_path);
+          refine(best, seed, posture_.sampled_path, false);
         }
       }
     } catch (const std::runtime_error & error) {
@@ -267,6 +295,7 @@ public:
     if (best.joints.points.empty() && expired()) {
       best.kept_reason = "Nominal optimization budget exhausted";
     }
+    if (best.joints.points.empty()) {best.selection_reason = best.kept_reason;}
     return best;
   }
 
@@ -303,6 +332,16 @@ private:
     if (!robot || !robot->enabled()) {throw std::runtime_error("An enabled RobotNominalTask is required");}
     if (std::find(probe.tasks.begin(), probe.tasks.end(), robot) < selected) {
       throw std::runtime_error("robot_nominal must have lower priority than " + goal_.task_id);
+    }
+    prevention_weights_.resize(probe.tasks.size());
+    const auto & excluded_prevention = simulation_.cost.prevention_exclude;
+    for (size_t i = 0; i < probe.tasks.size(); ++i) {
+      const auto & task = *probe.tasks[i];
+      if (!task.enabled() || !StpikTaskAccess::prevention_task(task) ||
+        std::find(excluded_prevention.begin(), excluded_prevention.end(), task.id()) != excluded_prevention.end())
+      {continue;}
+      prevention_ids_.push_back(task.id());
+      prevention_weights_[i] = simulation_.cost.prevention_weight(task.id());
     }
     selected_ = static_cast<int>(selected - probe.tasks.begin());
     std::set<std::string> excluded(robot->sync_tasks().begin(), robot->sync_tasks().end());
@@ -431,7 +470,9 @@ private:
     NominalPlan candidate;
     candidate.start_path = path;
     auto coarse = simulation_;
-    if (options_.budget > 0.0) {coarse.dt = std::min(coarse.screening_dt, coarse.stall_window);}
+    if (options_.budget > 0.0 && !posture_.summary.level.empty()) {
+      coarse.dt = std::min(coarse.screening_dt, coarse.stall_window);
+    }
     const auto replay = [&](const StpikOptions & options) {
         try {
           return validate(candidate, options, stop, observe);
@@ -514,20 +555,21 @@ private:
         residual.weight = weight;
       };
     size_t task_index = 0;
-    double task_excess = 0.0;
     const StpikTaskAccess::MarginVisitor save_bound = [&](double deficit, double hard, const auto & row) {
         if (!std::isfinite(hard) || !std::isfinite(deficit)) {return;}
         rewrite_gradient(row);
         auto & knot = *active_knot;
         // Margins return the derivative of the deficit. Hard rows use e' = e - j * step.
-        add_hard(knot, -gradient, hard, -kInfinity, 0.0, violate);
+        add_hard(knot, -gradient, hard, -kInfinity, 0.0, violate, true);
         if (hard > simulation_.numerical_tolerance) {out.safe = false;}
+        if (!prevention_weights_[task_index]) {return;}
         if (knot.preventive_count == knot.preventive.size()) {knot.preventive.emplace_back();}
         auto & entry = knot.preventive[knot.preventive_count++];
         entry.gradient = gradient;
         entry.excess = deficit - simulation_.cost.preventive_deficit();
         entry.task = task_index;
-        task_excess = std::max(task_excess, entry.excess);
+        const double slack = std::max(0.0, entry.excess);
+        out.prevention += (dt_ / total_) * *prevention_weights_[task_index] * slack * slack;
       };
 
     auto state_at_knot = start_.initial_state;
@@ -556,7 +598,7 @@ private:
       active_knot = &knot;
       const double weight = knot_weight(k);
       out.cost += weight * cost.sample(s, facing_ ? knot.tip_e(4) : 0.0,
-        facing_ ? &roll_gradient : nullptr, save_cost, total_).cost;
+        facing_ ? &roll_gradient : nullptr, save_cost, 0.0, nullptr, true).cost;
       if (k == 0) {
         const double drift = start_space_->update(s);
         if (!std::isfinite(drift) || !start_space_->feasible(s)) {out.safe = false; violate(1.0);}
@@ -585,9 +627,7 @@ private:
           out.safe = false;
           violate(1.0);
         }
-        task_excess = 0.0;
         StpikTaskAccess::visit_margins(task, s, safety_gradient, true, save_bound);
-        out.prevention += task_excess;
       }
       if (k > 0) {
         for (const auto & index : considered_) {
@@ -639,7 +679,7 @@ private:
 
   template<class JacobianRow, class Violate>
   void add_hard(Knot & knot, const JacobianRow & j, double e, double lo, double hi,
-    const Violate & violate) const
+    const Violate & violate, bool physical = false) const
   {
     if (j.isZero(simulation_.numerical_tolerance)) {return;}
     if (knot.hard_count == knot.hard.size()) {knot.hard.emplace_back();}
@@ -648,12 +688,14 @@ private:
     row.e = e;
     row.lo = lo;
     row.hi = hi;
+    row.physical = physical;
     violate(std::max(lo - e, e - hi) / options_.equality_tolerance);
   }
 
   // One SQP step in the increments of all knots, including the start.
   bool step(const std::vector<V> & x, const Evaluation & e, const V & trust,
-    std::vector<V> & candidate, bool relax) const
+    std::vector<V> & candidate, const std::chrono::time_point<std::chrono::steady_clock,
+      std::chrono::duration<double>> & sqp_deadline) const
   {
     const int knots = static_cast<int>(x.size()) - 1;
     const int coordinates = (knots + 1) * n_;
@@ -661,18 +703,16 @@ private:
         return row.excess + row.gradient.cwiseAbs().dot(trust) >= -kQpTolerance;
       };
     int vars = coordinates;
-    if (relax) {
+    // Restore path feasibility before asking the preventive objective to preserve it.
+    if (e.feasible()) {
       for (const auto & knot : e.knots) {
-        size_t previous = start_.tasks.size();
         for (size_t r = 0; r < knot.preventive_count; ++r) {
-          const auto & bound = knot.preventive[r];
-          if (!can_bind(bound)) {continue;}
-          const auto task = bound.task;
-          if (task != previous) {++vars; previous = task;}
+          if (can_bind(knot.preventive[r])) {++vars;}
         }
       }
     }
-    int slack = coordinates - 1;
+    int slack = coordinates;
+    Cost primary_cost(vars);
     const auto var = [&](int k, int c) {return k * n_ + c;};
     Cost cost(vars);
     Constraints rows;
@@ -696,7 +736,8 @@ private:
         if (k == 0 && c < static_cast<int>(start_space_->locked_base_dofs())) {lo = hi = 0.0;}
         if (c >= 6) {lo = std::max(lo, lower_(c - 6) - xk(c)); hi = std::min(hi, upper_(c - 6) - xk(c));}
         if (has_tilt_bounds_ && (c == 3 || c == 4)) {lo = std::max(lo, tilt_lower_(c - 3) - xk(c)); hi = std::min(hi, tilt_upper_(c - 3) - xk(c));}
-        rows.row(terms, std::min(lo, 0.0), std::max(hi, 0.0));
+        if (lo > hi) {return false;}
+        rows.row(terms, lo, hi);
       }
       for (size_t r = 0; r < knot.cost_count; ++r) {
         const auto & residual = knot.costs[r];
@@ -720,27 +761,23 @@ private:
       }
       for (size_t r = 0; r < knot.hard_count; ++r) {
         const auto & row = knot.hard[r];
-        const double lo = std::min(row.lo, row.e), hi = std::max(row.hi, row.e);
+        const double lo = row.physical ? row.lo : std::min(row.lo, row.e);
+        const double hi = row.physical ? row.hi : std::max(row.hi, row.e);
         rows.row(terms_of(row.j, 1.0), row.e - hi, row.e - lo);
         const double target = row.residual();
         if (target != 0.0) {cost.square(terms_of(row.j, 1.0 / options_.equality_tolerance), -target / options_.equality_tolerance, options_.constraint_weight * w);}
       }
-      size_t previous_task = start_.tasks.size();
-      for (size_t r = 0; r < knot.preventive_count; ++r) {
-        const auto & bound = knot.preventive[r];
-        if (!can_bind(bound)) {continue;}
-        if (relax && bound.task != previous_task) {
-          ++slack;
-          terms.assign({{slack, 1.0}});
+      if (e.feasible()) {
+        for (size_t r = 0; r < knot.preventive_count; ++r) {
+          const auto & bound = knot.preventive[r];
+          if (!can_bind(bound)) {continue;}
+          terms_of(bound.gradient, 1.0);
+          terms.emplace_back(slack, -1.0);
+          rows.row(terms, -kInfinity, -bound.excess);
+          terms.assign({{slack++, 1.0}});
           rows.row(terms, 0.0, kInfinity);
-          // Prefer the preventive bound over the rollout objective. PostureCost
-          // supplies the per-task squared excess whenever the slack is used.
-          cost.q(slack) = options_.constraint_weight;
-          previous_task = bound.task;
+          primary_cost.square(terms, 0.0, (dt_ / total_) * *prevention_weights_[bound.task]);
         }
-        terms_of(bound.gradient, 1.0);
-        if (relax) {terms.emplace_back(slack, -1.0);}
-        rows.row(terms, -kInfinity, -bound.excess);
       }
       if (k == 0) {continue;}
       // Velocity limits between consecutive knots.
@@ -752,11 +789,21 @@ private:
         rows.row(terms, lo - difference(c), hi - difference(c));
       }
     }
+    const auto solve = [&](const Cost & objective, V & solution, bool require_optimum) {
+        return solve_sparse_qp(vars, objective.p, objective.q, static_cast<int>(rows.lower.size()), rows.a,
+          Eigen::Map<const V>(rows.lower.data(), rows.lower.size()),
+          Eigen::Map<const V>(rows.upper.data(), rows.upper.size()), solution, require_optimum,
+          std::chrono::duration<double>(sqp_deadline - std::chrono::steady_clock::now()).count());
+      };
     V solution;
-    if (!solve_sparse_qp(vars, cost.p, cost.q, static_cast<int>(rows.lower.size()), rows.a,
-        Eigen::Map<const V>(rows.lower.data(), rows.lower.size()),
-        Eigen::Map<const V>(rows.upper.data(), rows.upper.size()), solution))
-    {return false;}
+    if (vars > coordinates) {
+      if (!solve(primary_cost, solution, true) || expired()) {return false;}
+      for (int i = coordinates; i < vars; ++i) {
+        terms.assign({{i, 1.0}});
+        rows.row(terms, 0.0, std::max(0.0, solution(i)) + kSlackFreezeTolerance);
+      }
+    }
+    if (!solve(cost, solution, false)) {return false;}
     candidate = x;
     for (int k = 0; k <= knots; ++k) {
       auto & knot = candidate[static_cast<size_t>(k)];
@@ -769,7 +816,7 @@ private:
   }
 
   void refine(NominalPlan & best, const std::vector<V> & seed,
-    const std::vector<WholeBodyState> & seed_path)
+    const std::vector<WholeBodyState> & seed_path, bool incumbent_seed)
   {
     V trust(n_);
     trust.head<3>().setConstant(options_.trust_position);
@@ -777,39 +824,40 @@ private:
     trust.tail(joints_).setConstant(options_.trust_joint);
     if (base_locked_) {trust.head<6>().setZero();}
     auto x = seed, candidate = x, trial = x;
-    std::vector<NominalPlan> screened;
-    auto screened_options = simulation_;
-    screened_options.dt = std::min(simulation_.screening_dt, simulation_.stall_window);
-    auto screening_time = std::chrono::steady_clock::duration::zero();
-    const auto time_for_screening = [&] {
-        const auto reserve = !screened.empty() ? screening_time * (1.0 + screened_options.dt / simulation_.dt) :
-          screening_time * 1.0;
-        return deadline_ - std::chrono::steady_clock::now() > reserve;
-      };
-    Evaluation current, evaluation;
+    auto first = x, middle = x;
+    Evaluation current, evaluation, first_evaluation, middle_evaluation;
     evaluate(x, current);
-    for (int iteration = 0; iteration < static_cast<int>(options_.iterations) && !expired() && time_for_screening(); ++iteration) {
+    if (incumbent_seed) {best.prevention_before = best.prevention_after = current.prevention;}
+    const auto sqp_started = std::chrono::steady_clock::now();
+    constexpr double maximum_validation_share = 0.5;
+    const auto reserved = std::min(validation_estimate_,
+      std::chrono::duration<double>(deadline_ - sqp_started) * maximum_validation_share);
+    const auto sqp_deadline = deadline_ - reserved;
+    bool changed = false;
+    const auto iterations = static_cast<int>(options_.iterations);
+    for (int iteration = 0; iteration < iterations && !expired() &&
+      std::chrono::steady_clock::now() < sqp_deadline; ++iteration)
+    {
       bool accepted = false;
-      if (step(x, current, trust, candidate, false) ||
-        (!expired() && step(x, current, trust, candidate, true)))
-      {
-        for (double alpha = 1.0; alpha * trust.maxCoeff() >= options_.minimum_step && !expired(); alpha *= 0.5) {
-          for (size_t k = 0; k < x.size(); ++k) {trial[k] = x[k] + alpha * (candidate[k] - x[k]);}
-          evaluate(trial, evaluation);
-          if (evaluation.merit(options_.constraint_weight) >= current.merit(options_.constraint_weight)) {
-            continue;
+      if (step(x, current, trust, candidate, sqp_deadline)) {
+        for (double alpha = 1.0; !expired() && std::chrono::steady_clock::now() < sqp_deadline; alpha *= 0.5) {
+          double largest = 0.0;
+          for (size_t k = 0; k < x.size(); ++k) {
+            trial[k] = x[k] + alpha * (candidate[k] - x[k]);
+            largest = std::max(largest, (trial[k] - x[k]).lpNorm<Eigen::Infinity>());
           }
+          if (largest < kConvergenceStep) {break;}
+          evaluate(trial, evaluation);
+          if (!evaluation.improves(current)) {continue;}
           x.swap(trial);
           std::swap(current, evaluation);
-          accepted = true;
-          if (current.safe && time_for_screening()) {
-            const auto start = std::chrono::steady_clock::now();
-            auto plan = finish(x, screened_options, seed_path);
-            screening_time = std::max(screening_time, std::chrono::steady_clock::now() - start);
-            if (plan) {
-              record_relaxations(current, *plan);
-              screened.push_back(std::move(*plan));
-            }
+          accepted = changed = true;
+          if (current.feasible() && first_evaluation.knots.empty()) {
+            first = x;
+            first_evaluation = current;
+          } else if (current.feasible() && iteration >= iterations / 2 && middle_evaluation.knots.empty()) {
+            middle = x;
+            middle_evaluation = current;
           }
           break;
         }
@@ -819,17 +867,52 @@ private:
         if (trust.maxCoeff() < options_.minimum_step) {break;}
       }
     }
-    std::sort(screened.begin(), screened.end(), [](const auto & a, const auto & b) {
-      return std::pair(a.relaxed_knots.size(), a.cost) < std::pair(b.relaxed_knots.size(), b.cost);
-    });
-    for (const auto & candidate : screened) {
-      if (expired()) {break;}
-      if (auto plan = finish(candidate.knots, simulation_, seed_path); plan && plan->cost < best.cost) {
-        plan->relaxed_knots = candidate.relaxed_knots;
-        best = std::move(*plan);
-        break;
+
+    std::vector<NominalPlan> validated;
+    const auto check = [&](const std::vector<V> & knots, const Evaluation & score) {
+        if (!score.feasible() || expired()) {return;}
+        const auto started = std::chrono::steady_clock::now();
+        auto plan = finish(knots, simulation_, seed_path);
+        validation_estimate_ = std::chrono::steady_clock::now() - started;
+        if (!plan) {return;}
+        plan->planned_activation = stage1Activation(plan->validation.task_costs, prevention_ids_);
+        if (!std::isfinite(plan->planned_activation)) {return;}
+        plan->prevention_after = score.prevention;
+        record_relaxations(score, *plan);
+        validated.push_back(std::move(*plan));
+      };
+    if (changed) {
+      check(x, current);
+      for (const auto & [knots, score] : {std::pair{&middle, &middle_evaluation}, std::pair{&first, &first_evaluation}}) {
+        if (score->knots.empty() ||
+          std::equal(knots->begin(), knots->end(), x.begin(), [](const auto & a, const auto & b) {return a.isApprox(b);}))
+        {continue;}
+        if (deadline_ - std::chrono::steady_clock::now() <= validation_estimate_) {break;}
+        check(*knots, *score);
       }
     }
+    // Anchor the tie band at the lowest validated activation so successive near
+    // ties cannot move the band away from that minimum.
+    double least_activation = std::isfinite(incumbent_cost_value_) ? incumbent_activation_ :
+      std::numeric_limits<double>::infinity();
+    for (const auto & plan : validated) {least_activation = std::min(least_activation, plan.planned_activation);}
+    NominalPlan * winner = nullptr;
+    for (auto & plan : validated) {
+      if (plan.planned_activation <= least_activation + options_.activation_tie_tolerance &&
+        (!winner || plan.cost < winner->cost)) {winner = &plan;}
+    }
+    if (!winner) {return;}
+    const auto reason = preferNominal(winner->planned_activation, winner->cost, incumbent_activation_,
+      incumbent_cost_value_, options_.activation_tie_tolerance);
+    if (reason == NominalPreference::Keep) {return;}
+    winner->prevention_task_ids = prevention_ids_;
+    winner->incumbent_activation = incumbent_activation_;
+    winner->prevention_before = best.prevention_before;
+    winner->selection_reason = !std::isfinite(incumbent_cost_value_) ? "First validated plan" :
+      reason == NominalPreference::Activation ? "Lower validated stage-1 activation" :
+      "Lower validated cost within the stage-1 activation tie";
+    best = std::move(*winner);
+
   }
 
   bool transition_to(const V & target, const std::vector<WholeBodyState> & seed_path,
@@ -900,7 +983,7 @@ private:
       size_t previous = start_.tasks.size();
       for (size_t r = 0; r < knot.preventive_count; ++r) {
         const auto & bound = knot.preventive[r];
-        if (bound.excess > simulation_.numerical_tolerance && bound.task != previous) {
+        if (bound.excess > kSlackFreezeTolerance + kQpTolerance && bound.task != previous) {
           plan.relaxed_knots.emplace_back(k, start_.tasks[bound.task]->id());
           previous = bound.task;
         }
@@ -919,6 +1002,10 @@ private:
   const WholeBodyState & cost_origin_;
   std::optional<double> incumbent_cost_;
   std::optional<StartPostureSpace> start_space_;
+  std::vector<std::string> prevention_ids_;
+  std::vector<std::optional<double>> prevention_weights_;
+  double incumbent_activation_ = 0.0, incumbent_cost_value_ = 0.0;
+  std::chrono::duration<double> validation_estimate_{};
   std::chrono::steady_clock::time_point deadline_;
   sura_manipulation_actions::CartesianPosePath path_;
   bool facing_ = false;
@@ -951,6 +1038,7 @@ bool NominalOptions::valid(std::string & reason) const
     if (!std::isfinite(positive) || positive <= 0.0) {reason = "Nominal budget, knot step, trust region and velocity fraction must be positive"; return false;}
   }
   if (!std::isfinite(budget) || budget < 0.0 || velocity_fraction > 1.0 ||
+    !std::isfinite(activation_tie_tolerance) || activation_tie_tolerance < 0.0 ||
     !std::isfinite(max_knots) || max_knots < 2 || max_knots >= std::numeric_limits<int>::max() ||
     !std::isfinite(iterations) || iterations < 1 || iterations > std::numeric_limits<int>::max())
   {reason = "Invalid nominal budget, velocity fraction, knot or iteration count"; return false;}

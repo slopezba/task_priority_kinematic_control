@@ -33,6 +33,11 @@ PostureCostOptions::Weights PostureCostOptions::weights(std::string_view task_id
     task_weight(task_preferred_margin_weights, task_id, preferred_margin)};
 }
 
+double PostureCostOptions::prevention_weight(std::string_view task_id) const
+{
+  return task_weight(task_prevention_weights, task_id, 1.0);
+}
+
 double PostureCostOptions::roll_weight(std::string_view task_id) const
 {
   return task_weight(task_weights, task_id, facing_roll);
@@ -72,18 +77,19 @@ bool PostureCost::task_enabled(size_t index) const
 
 PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double roll_error,
   const Eigen::RowVectorXd * roll_gradient, const Residual & linearize, double activation_duration,
-  Sample * task_samples)
+  Sample * task_samples, bool secondary_only)
 {
   Sample sample;
   Sample task_sample;
   const PostureCostOptions::Weights * weights = nullptr;
   const auto score_margin = [&](double deficit, double hard, const auto & row) {
       if (!(deficit > 0.0) || !std::isfinite(deficit)) {return;}
-      const double inside = std::max(0.0, deficit - (std::isfinite(hard) ? preventive_deficit_ : 1.0));
+      const double inside = secondary_only ? 0.0 :
+        std::max(0.0, deficit - (std::isfinite(hard) ? preventive_deficit_ : 1.0));
       // The smoothstep spans one activation-to-release width, centered at activation.
       const double x = std::clamp(deficit - 0.5, 0.0, 1.0);
       const double activation = x * x * (3.0 - 2.0 * x);
-      const double activation_weight = weights->activation_time * activation_duration;
+      const double activation_weight = secondary_only ? 0.0 : weights->activation_time * activation_duration;
       const double risk = weights->margin * inside * inside + weights->preferred_margin * deficit * deficit +
         activation_weight * activation;
       task_sample.activation += activation;
@@ -102,7 +108,9 @@ PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double rol
     const auto & [task, task_weights] = tasks_[i];
     weights = &task_weights;
     task_sample = {};
-    StpikTaskAccess::visit_margins(*task, state, gradient_, bool(linearize), visitor, true);
+    if (!secondary_only || i != roll_index_) {
+      StpikTaskAccess::visit_margins(*task, state, gradient_, bool(linearize), visitor, true);
+    }
     sample.cost += task_sample.cost;
     sample.activation += task_sample.activation;
     sample.activation_cost_rate += task_sample.activation_cost_rate;

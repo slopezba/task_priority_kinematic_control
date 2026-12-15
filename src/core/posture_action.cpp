@@ -38,7 +38,8 @@ PostureAction::PostureAction(
     if (!node_->has_parameter(key)) {node_->declare_parameter(key, static_cast<int64_t>(value));}
   }
   for (const auto & pair:std::vector<std::pair<std::string, double>>{
-      {"knot_dt", 0.25}, {"max_knots", 60}, {"iterations", 8},
+      {"knot_dt", 0.25}, {"max_knots", 60}, {"iterations", NominalOptions{}.iterations},
+      {"activation_tie_tolerance", NominalOptions{}.activation_tie_tolerance},
       {"trust_position", 0.08}, {"trust_angle", 0.15}, {"trust_joint", 0.3},
       {"equality_tolerance", 0.02}, {"velocity_fraction", 0.8},
       {"minimum_step", 0.001}, {"constraint_weight", 100.0}, {"regularization", 1e-4}})
@@ -123,6 +124,7 @@ NominalOptions PostureAction::nominal_settings() const
   NominalOptions options;
   options.knot_dt = value("knot_dt");
   options.max_knots = value("max_knots"); options.iterations = value("iterations");
+  options.activation_tie_tolerance = value("activation_tie_tolerance");
   options.trust_position = value("trust_position"); options.trust_angle = value("trust_angle");
   options.trust_joint = value("trust_joint");
   options.equality_tolerance = value("equality_tolerance");
@@ -232,7 +234,14 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
           options.budget = std::max(0.0, remaining());
           auto nominal = optimize_nominal_trajectory(p, options, canceled,
             [&](const std::string & stage) {feedback(stage);});
-          if (!nominal.joints.points.empty() && nominal.cost < p.summary.cost) {
+          r->proposal.prevention_task_ids = nominal.prevention_task_ids;
+          r->proposal.prevention_before = nominal.prevention_before;
+          r->proposal.prevention_after = nominal.prevention_after;
+          r->proposal.planned_stage1_activation = nominal.planned_activation;
+          r->proposal.incumbent_stage1_activation = nominal.incumbent_activation;
+          r->proposal.activation_tie_tolerance = options.activation_tie_tolerance;
+          r->proposal.nominal_selection_reason = nominal.selection_reason;
+          if (!nominal.joints.points.empty()) {
             PosturePlan transition;
             transition.snapshot = p.snapshot;
             transition.request = p.request;

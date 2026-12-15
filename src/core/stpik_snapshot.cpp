@@ -776,6 +776,23 @@ bool StpikTaskAccess::posture_region(const TaskBase & task, PostureRegion & regi
   return false;
 }
 
+bool StpikTaskAccess::prevention_task(const TaskBase & task)
+{
+  if (const auto * position = dynamic_cast<const FramePositionNormLimitsTask *>(&task)) {
+    return !position->always_active_;
+  }
+  if (const auto * orientation = dynamic_cast<const FrameOrientationNormLimitsTask *>(&task)) {
+    return !orientation->always_active_;
+  }
+  if (const auto * distance = dynamic_cast<const FacingDistanceTask *>(&task)) {
+    return distance->independent_guard();
+  }
+  return dynamic_cast<const JointLimitsTask *>(&task) ||
+         dynamic_cast<const StabilizeLimitsTask *>(&task) ||
+         dynamic_cast<const SelfCollisionAvoidanceTask *>(&task) ||
+         dynamic_cast<const FramePoseLimitsTask *>(&task);
+}
+
 bool StpikTaskAccess::facing_guard(
   const FacingTaskCommon & task, const std::vector<std::string> & guards)
 {
