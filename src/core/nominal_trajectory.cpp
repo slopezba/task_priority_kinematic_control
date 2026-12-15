@@ -28,6 +28,7 @@ using Vector6 = Eigen::Matrix<double, 6, 1>;
 using Triplet = Eigen::Triplet<double>;
 namespace facing = sura_manipulation_actions::facing;
 constexpr double kInfinity = 1e20;
+constexpr double kQpTolerance = 1e-6;
 
 // ----------------------------------------------------------------------------
 // Sparse OSQP helper (the dense helper does not scale to all knots at once).
@@ -69,8 +70,8 @@ bool solve_sparse_qp(
   settings.verbose = 0;
   settings.polish = 1;
   settings.max_iter = 8000;
-  settings.eps_abs = 1e-6;
-  settings.eps_rel = 1e-6;
+  settings.eps_abs = kQpTolerance;
+  settings.eps_rel = kQpTolerance;
   OSQPWorkspace * workspace = nullptr;
   if (osqp_setup(&workspace, &data, &settings) != 0 || !workspace) {
     if (workspace) {osqp_cleanup(workspace);}
@@ -86,7 +87,11 @@ bool solve_sparse_qp(
     for (int i = 0; i < n; ++i) {solution(i) = workspace->solution->x[i];}
   }
   osqp_cleanup(workspace);
-  return solved && solution.allFinite();
+  if (!solved || !solution.allFinite()) {return false;}
+  // In particular, a max-iteration exit can contain an infeasible iterate.
+  const V actual = a * solution;
+  return ((lower - actual).array() <= kQpTolerance * (1.0 + actual.cwiseAbs().array())).all() &&
+         ((actual - upper).array() <= kQpTolerance * (1.0 + actual.cwiseAbs().array())).all();
 }
 
 // Quadratic cost builder: minimizes 1/2 x'Px + q'x.
@@ -144,7 +149,9 @@ struct Knot
   M tip_j;
   Vector6 tip_e = Vector6::Zero();
   std::vector<Row> hard;
-  size_t hard_count = 0, cost_count = 0;
+  struct PreventiveRow {Eigen::RowVectorXd gradient; double excess; size_t task;};
+  std::vector<PreventiveRow> preventive;
+  size_t hard_count = 0, cost_count = 0, preventive_count = 0;
   struct Residual {Eigen::RowVectorXd gradient; double value, weight;};
   std::vector<Residual> costs;
 };
@@ -155,7 +162,8 @@ struct Evaluation
   double cost = std::numeric_limits<double>::infinity();
   double violation = std::numeric_limits<double>::infinity();
   bool safe = true;
-  double merit(double mu) const {return cost + mu * violation;}
+  double prevention = 0.0;
+  double merit(double mu) const {return cost + mu * (violation + prevention);}
 };
 
 class Planner
@@ -476,7 +484,7 @@ private:
   void evaluate(const std::vector<V> & x, Evaluation & out)
   {
     out.knots.resize(x.size());
-    out.cost = 0.0; out.violation = 0.0; out.safe = true;
+    out.cost = 0.0; out.violation = 0.0; out.prevention = 0.0; out.safe = true;
     auto probe = clone();
     if (facing_) {prepare_tasks(probe.tasks, *probe.model, goal_);}
     const auto violate = [&](double amount) {out.violation += std::max(0.0, amount);};
@@ -505,10 +513,21 @@ private:
         residual.value = value;
         residual.weight = weight;
       };
-    const StpikTaskAccess::MarginVisitor save_bound = [&](double, double hard, const auto & row) {
-        if (!std::isfinite(hard)) {return;}
+    size_t task_index = 0;
+    double task_excess = 0.0;
+    const StpikTaskAccess::MarginVisitor save_bound = [&](double deficit, double hard, const auto & row) {
+        if (!std::isfinite(hard) || !std::isfinite(deficit)) {return;}
         rewrite_gradient(row);
-        add_hard(*active_knot, gradient, hard, -kInfinity, 0.0, violate);
+        auto & knot = *active_knot;
+        // Margins return the derivative of the deficit. Hard rows use e' = e - j * step.
+        add_hard(knot, -gradient, hard, -kInfinity, 0.0, violate);
+        if (hard > simulation_.numerical_tolerance) {out.safe = false;}
+        if (knot.preventive_count == knot.preventive.size()) {knot.preventive.emplace_back();}
+        auto & entry = knot.preventive[knot.preventive_count++];
+        entry.gradient = gradient;
+        entry.excess = deficit - simulation_.cost.preventive_deficit();
+        entry.task = task_index;
+        task_excess = std::max(task_excess, entry.excess);
       };
 
     auto state_at_knot = start_.initial_state;
@@ -520,7 +539,7 @@ private:
         return;
       }
       auto & knot = out.knots[k];
-      knot.hard_count = knot.cost_count = 0;
+      knot.hard_count = knot.cost_count = knot.preventive_count = 0;
       const auto & coordinates = x[k];
       set_coordinates(coordinates, state_at_knot);
       const auto & s = state_at_knot;
@@ -559,14 +578,16 @@ private:
       }
 
       StpikAction::Result safety;
-      for (size_t i = 0; i < probe.tasks.size(); ++i) {
-        const auto & task = *probe.tasks[i];
+      for (task_index = 0; task_index < probe.tasks.size(); ++task_index) {
+        const auto & task = *probe.tasks[task_index];
         if (!task.enabled()) {continue;}
         if (!StpikTaskAccess::safety(task, s, simulation_.numerical_tolerance, safety)) {
           out.safe = false;
           violate(1.0);
         }
+        task_excess = 0.0;
         StpikTaskAccess::visit_margins(task, s, safety_gradient, true, save_bound);
+        out.prevention += task_excess;
       }
       if (k > 0) {
         for (const auto & index : considered_) {
@@ -574,19 +595,14 @@ private:
           if (!task.enabled()) {continue;}
           PostureRegion region;
           if (StpikTaskAccess::posture_region(task, region, true)) {
-            region.jacobian = to_coordinates(region.jacobian, coordinates);
-            lock_base(region.jacobian);
-            if (region.radial) {
+            // Set-based regions already contributed both their preventive and physical margins.
+            if (region.always_active) {
+              region.jacobian = to_coordinates(region.jacobian, coordinates);
+              lock_base(region.jacobian);
               const double norm = region.error.norm();
-              const double limit = region.always_active ? options_.equality_tolerance : region.limit(0);
               if (norm > simulation_.numerical_tolerance) {
                 add_hard(knot, region.error.transpose() * region.jacobian / norm,
-                  norm, 0.0, limit, violate);
-              }
-            } else {
-              for (Eigen::Index r = 0; r < region.error.size(); ++r) {
-                add_hard(knot, region.jacobian.row(r), region.error(r), -region.limit(r),
-                  region.limit(r), violate);
+                  norm, 0.0, options_.equality_tolerance, violate);
               }
             }
             continue;
@@ -621,8 +637,8 @@ private:
     }
   }
 
-  template<class Violate>
-  void add_hard(Knot & knot, const Eigen::RowVectorXd & j, double e, double lo, double hi,
+  template<class JacobianRow, class Violate>
+  void add_hard(Knot & knot, const JacobianRow & j, double e, double lo, double hi,
     const Violate & violate) const
   {
     if (j.isZero(simulation_.numerical_tolerance)) {return;}
@@ -636,15 +652,32 @@ private:
   }
 
   // One SQP step in the increments of all knots, including the start.
-  bool step(const std::vector<V> & x, const Evaluation & e, const V & trust, std::vector<V> & candidate) const
+  bool step(const std::vector<V> & x, const Evaluation & e, const V & trust,
+    std::vector<V> & candidate, bool relax) const
   {
     const int knots = static_cast<int>(x.size()) - 1;
-    const int vars = (knots + 1) * n_;
+    const int coordinates = (knots + 1) * n_;
+    const auto can_bind = [&](const Knot::PreventiveRow & row) {
+        return row.excess + row.gradient.cwiseAbs().dot(trust) >= -kQpTolerance;
+      };
+    int vars = coordinates;
+    if (relax) {
+      for (const auto & knot : e.knots) {
+        size_t previous = start_.tasks.size();
+        for (size_t r = 0; r < knot.preventive_count; ++r) {
+          const auto & bound = knot.preventive[r];
+          if (!can_bind(bound)) {continue;}
+          const auto task = bound.task;
+          if (task != previous) {++vars; previous = task;}
+        }
+      }
+    }
+    int slack = coordinates - 1;
     const auto var = [&](int k, int c) {return k * n_ + c;};
     Cost cost(vars);
     Constraints rows;
     std::vector<std::pair<int, double>> terms;
-    terms.reserve(n_);
+    terms.reserve(n_ + 1);
     for (int k = 0; k <= knots; ++k) {
       const double w = knot_weight(k);
       const auto & knot = e.knots[static_cast<size_t>(k)];
@@ -691,6 +724,23 @@ private:
         rows.row(terms_of(row.j, 1.0), row.e - hi, row.e - lo);
         const double target = row.residual();
         if (target != 0.0) {cost.square(terms_of(row.j, 1.0 / options_.equality_tolerance), -target / options_.equality_tolerance, options_.constraint_weight * w);}
+      }
+      size_t previous_task = start_.tasks.size();
+      for (size_t r = 0; r < knot.preventive_count; ++r) {
+        const auto & bound = knot.preventive[r];
+        if (!can_bind(bound)) {continue;}
+        if (relax && bound.task != previous_task) {
+          ++slack;
+          terms.assign({{slack, 1.0}});
+          rows.row(terms, 0.0, kInfinity);
+          // Prefer the preventive bound over the rollout objective. PostureCost
+          // supplies the per-task squared excess whenever the slack is used.
+          cost.q(slack) = options_.constraint_weight;
+          previous_task = bound.task;
+        }
+        terms_of(bound.gradient, 1.0);
+        if (relax) {terms.emplace_back(slack, -1.0);}
+        rows.row(terms, -kInfinity, -bound.excess);
       }
       if (k == 0) {continue;}
       // Velocity limits between consecutive knots.
@@ -740,7 +790,9 @@ private:
     evaluate(x, current);
     for (int iteration = 0; iteration < static_cast<int>(options_.iterations) && !expired() && time_for_screening(); ++iteration) {
       bool accepted = false;
-      if (step(x, current, trust, candidate)) {
+      if (step(x, current, trust, candidate, false) ||
+        (!expired() && step(x, current, trust, candidate, true)))
+      {
         for (double alpha = 1.0; alpha * trust.maxCoeff() >= options_.minimum_step && !expired(); alpha *= 0.5) {
           for (size_t k = 0; k < x.size(); ++k) {trial[k] = x[k] + alpha * (candidate[k] - x[k]);}
           evaluate(trial, evaluation);
@@ -754,7 +806,10 @@ private:
             const auto start = std::chrono::steady_clock::now();
             auto plan = finish(x, screened_options, seed_path);
             screening_time = std::max(screening_time, std::chrono::steady_clock::now() - start);
-            if (plan) {screened.push_back(std::move(*plan));}
+            if (plan) {
+              record_relaxations(current, *plan);
+              screened.push_back(std::move(*plan));
+            }
           }
           break;
         }
@@ -764,10 +819,13 @@ private:
         if (trust.maxCoeff() < options_.minimum_step) {break;}
       }
     }
-    std::sort(screened.begin(), screened.end(), [](const auto & a, const auto & b) {return a.cost < b.cost;});
+    std::sort(screened.begin(), screened.end(), [](const auto & a, const auto & b) {
+      return std::pair(a.relaxed_knots.size(), a.cost) < std::pair(b.relaxed_knots.size(), b.cost);
+    });
     for (const auto & candidate : screened) {
       if (expired()) {break;}
       if (auto plan = finish(candidate.knots, simulation_, seed_path); plan && plan->cost < best.cost) {
+        plan->relaxed_knots = candidate.relaxed_knots;
         best = std::move(*plan);
         break;
       }
@@ -779,7 +837,10 @@ private:
   {
     auto state = start_.initial_state;
     set_coordinates(target, state);
-    if ((current_ - target).lpNorm<Eigen::Infinity>() <= simulation_.numerical_tolerance) {return true;}
+    if ((current_ - target).lpNorm<Eigen::Infinity>() <= simulation_.numerical_tolerance) {
+      return !posture_.move;
+    }
+    if (posture_.move && !facing_ && posture_reached(start_.initial_state, state, posture_.options)) {return false;}
     if (!(start_space_->update(state) <= posture_.options.nullspace_tolerance) ||
       !start_space_->feasible(state)) {return false;}
     path = seed_path;
@@ -830,6 +891,21 @@ private:
     if (plan.validation.outcome != plan.validation.SUCCESS || !std::isfinite(plan.validation.cost)) {return std::nullopt;}
     plan.cost = plan.validation.cost;
     return plan;
+  }
+
+  void record_relaxations(const Evaluation & evaluation, NominalPlan & plan) const
+  {
+    for (size_t k = 0; k < evaluation.knots.size(); ++k) {
+      const auto & knot = evaluation.knots[k];
+      size_t previous = start_.tasks.size();
+      for (size_t r = 0; r < knot.preventive_count; ++r) {
+        const auto & bound = knot.preventive[r];
+        if (bound.excess > simulation_.numerical_tolerance && bound.task != previous) {
+          plan.relaxed_knots.emplace_back(k, start_.tasks[bound.task]->id());
+          previous = bound.task;
+        }
+      }
+    }
   }
 
   const PosturePlan & posture_;

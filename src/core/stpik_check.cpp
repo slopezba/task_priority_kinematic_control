@@ -690,6 +690,10 @@ bool StpikOptions::valid(std::string & reason) const
       }
     }
   }
+  if (!(cost.activation_margin >= 0.0 && cost.activation_margin <= 1.0)) {
+    reason = "posture.nominal.activation_margin must be a fraction in [0, 1]";
+    return false;
+  }
   for (double positive : {dt, screening_dt, stall_window, min_position_progress, min_orientation_progress,
       singular_value_tolerance, wall_timeout})
   {
@@ -722,6 +726,7 @@ std::string StpikOptions::configuration_key() const
       << snapshot_position_tolerance << ':' << snapshot_orientation_tolerance << ':'
       << rejoin_position_tolerance << ':' << rejoin_orientation_tolerance;
   for (const auto & entry : PostureCostOptions::parameters) {out << ':' << cost.*entry.second;}
+  out << ':' << cost.activation_margin;
   for (double limit : velocity_limits) {out << ':' << limit;}
   for (const auto & [name, member] : PostureCostOptions::task_parameters) {
     out << ':' << name;
@@ -737,7 +742,7 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
   const std::function<void(const WholeBodyState &, double)> & observe,
   const std::function<void(const WholeBodyState &, double)> & reference_update,
   const ValidateTasks & validate_tasks, Rollout * rollout, const WholeBodyState * cost_origin,
-  bool observe_continuation)
+  bool observe_continuation, const Completion & complete_cartesian)
 {
   StpikAction::Result out;
   out.outcome = StpikAction::Result::FAIL;
@@ -974,7 +979,8 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
           "Cartesian path tolerance exceeded" + std::string(rank_deficient ? " with deficient projected Jacobian" : ""));
       }
       const bool reached = rollout && rollout->stop_when ? rollout->stop_when(time, {measured}) :
-        time >= path.duration() && within(tracking, goal_tolerance, options.numerical_tolerance);
+        time >= path.duration() && within(tracking, goal_tolerance, options.numerical_tolerance) &&
+        (!complete_cartesian || complete_cartesian(state, time));
       if (reached) {
         out.outcome = StpikAction::Result::SUCCESS; out.code = "SUCCESS";
         out.message = "Offline Task Priority simulation reached the goal within all constraints";
@@ -982,6 +988,9 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
       }
       if (time >= end) {
         out.task_id = goal.task_id;
+        if (complete_cartesian && within(tracking, goal_tolerance, options.numerical_tolerance)) {
+          return fail("TRANSITION_TIMEOUT", "Posture did not settle within the configured allowance");
+        }
         return fail(rank_deficient ? "GOAL_SINGULARITY" : "GOAL_TOLERANCE",
           "Goal not reached within the configured convergence allowance");
       }

@@ -204,8 +204,9 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         }
         auto snapshot = baseline ? std::move(baseline->first) : capture();
         options.budget = std::max(0.0, remaining() * (g.full_trajectory ? g.initial_posture_fraction : 1.0));
-        const auto budget_stop = [&] {return canceled() || remaining() <= 0.0;};
-        plan_ = optimize_posture(std::move(snapshot), g, simulation, options, budget_stop,
+        // The search returns its incumbent when its budget ends. Only a canceled
+        // action should discard that result.
+        plan_ = optimize_posture(std::move(snapshot), g, simulation, options, canceled,
           [&](unsigned n) {feedback("Screening null-space posture", n);}, baseline ? &baseline->second : nullptr);
         plan_->summary.preparation_id =
           static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -256,6 +257,10 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
             r->proposal.incumbent_task_costs = p.summary.task_costs;
             sura_manipulation_actions::copyStpikMetrics(nominal.validation, r->proposal);
             r->proposal.level = "wt";
+            for (const auto & [knot, task] : nominal.relaxed_knots) {
+              r->proposal.relaxed_knot_indices.push_back(knot);
+              r->proposal.relaxed_task_ids.push_back(task);
+            }
             r->proposal.kept_reason.clear();
             fill_nominal(nominal, *r);
             nominal_ = std::move(nominal);
@@ -272,6 +277,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
       if (facing || !g.preparation_id || !matches() || (g.full_trajectory && !nominal_)) {
         throw std::runtime_error("Unknown posture proposal");
       }
+      r->proposal = plan_->summary;
       if (g.operation == g.RECHECK) {
         checked_.reset();
         auto actual = capture();
@@ -302,9 +308,8 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         }
         auto plan = std::move(*checked_);
         checked_.reset();
-        apply(plan, canceled, r->preflight_rejected);
+        apply(plan, canceled, *r);
       }
-      r->proposal = plan_->summary;
     }
     r->success = true; r->message = "Posture preparation complete";
   } catch (const std::exception & e) {
@@ -321,7 +326,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
     RCLCPP_DEBUG(node_->get_logger(), "Posture action result delivery failed: %s", error.what());
   }
 }
-void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled, bool & preflight_rejected)
+void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled, Preparation::Result & result)
 {
   if (p.simulation.configuration_key() != StpikCheckIO::read_options(node_.get()).configuration_key()) {
     throw std::runtime_error("STPIK settings changed after posture planning");
@@ -332,9 +337,26 @@ void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled
     !StpikTaskAccess::compatible(p.snapshot, state_, *model_, backend_.get(), solver_,
       manager_.tasks(), p.simulation, error))
   {throw std::runtime_error("Controller changed after posture preflight: " + error);}
-  if (p.move && !coordinator_.reserve_posture(p.request.task_id)) {throw std::runtime_error("Controller busy");}
-  preflight_rejected = false;
-  if (!p.move) {return;}
+  const bool needs_transition = needs_posture_transition(p);
+  if (p.move && !needs_transition && !posture_reached(state_, p.target, p.options)) {
+    throw std::runtime_error("Posture changed after validation of the continuation");
+  }
+  if (needs_transition && !coordinator_.reserve_posture(p.request.task_id)) {
+    throw std::runtime_error("Controller busy");
+  }
+  result.preflight_rejected = false;
+  if (!needs_transition) {return;}
+  const auto wall_start = std::chrono::steady_clock::now();
+  auto settle_start = wall_start;
+  bool settling = false;
+  const auto measure = [&] {
+      const auto wall_end = std::chrono::steady_clock::now();
+      result.proposal.transition_motion_seconds = std::chrono::duration<double>(
+        (settling ? settle_start : wall_end) - wall_start).count();
+      if (settling) {
+        result.proposal.transition_settle_seconds = std::chrono::duration<double>(wall_end - settle_start).count();
+      }
+    };
   try {
     const auto tasks = manager_.tasks();
     auto validate_tasks = validate_posture_hierarchy(
@@ -382,20 +404,23 @@ void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled
                 "Posture application at t=" + std::to_string(time) + " s: " + error.what());
       }
       posture_path_reference(commands, p, time, workspace);
-      if (time >= p.options.duration + p.options.settle) {
-        if (!posture_reached(state_, p.target, p.options)) {
+      if (time >= p.options.duration) {
+        if (!settling) {settle_start = std::chrono::steady_clock::now(); settling = true;}
+        if (posture_reached(state_, p.target, p.options)) {break;}
+        if (time >= p.options.duration + p.options.settle) {
           throw std::runtime_error("Posture settling timeout");
         }
-        break;
       }
       lock.unlock();
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       lock.lock();
     }
   } catch (...) {
+    measure();
     if (coordinator_.posture_reserved()) {coordinator_.release(state_, *backend_, error);}
     throw;
   }
+  measure();
   coordinator_.release(state_, *backend_, error, true);
 }
 }

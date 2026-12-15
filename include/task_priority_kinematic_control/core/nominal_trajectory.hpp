@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace task_priority_kinematic_control
@@ -42,6 +43,7 @@ struct NominalPlan
   double cost = 0.0;
   std::string kept_reason;
   StpikAction::Result validation;
+  std::vector<std::pair<uint32_t, std::string>> relaxed_knots;
 };
 
 using NominalValidation = std::function<StpikAction::Result(

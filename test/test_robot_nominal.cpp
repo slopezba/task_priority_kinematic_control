@@ -244,6 +244,29 @@ protected:
     out.full_trajectory = true;
     return out;
   }
+  void add_position_hold(const std::string & frame, const std::vector<int64_t> & axes)
+  {
+    auto hold = std::make_shared<FramePositionNormLimitsTask>();
+    hold->configure(frame + "_position_norm", "FramePositionNormLimitsTask", {
+      {"frame_id", rclcpp::Parameter("frame_id", frame)},
+      {"axes", rclcpp::Parameter("axes", axes)},
+      {"threshold", rclcpp::Parameter("threshold", std::vector<double>{0.05})},
+      {"activation_margin", rclcpp::Parameter("activation_margin", std::vector<double>{0.01})},
+      {"release_margin", rclcpp::Parameter("release_margin", std::vector<double>{0.02})},
+      {"gain", rclcpp::Parameter("gain", std::vector<double>{0.0})}}, context);
+    hold->update(state, *backend);
+    tasks.insert(tasks.end() - 1, hold);
+  }
+
+  Eigen::Vector3d knot_position(const Eigen::VectorXd & knot, const std::string & frame)
+  {
+    auto measured = state;
+    measured.base_position = knot.head<3>();
+    measured.base_rpy = knot.segment<3>(3);
+    measured.joint_positions = knot.tail(state.joint_positions.size());
+    return backend->compute_frame_state(measured, frame).pose.translation();
+  }
+
   StpikSnapshot snapshot() {return StpikTaskAccess::capture(state, model, backend, solver, tasks);}
   std::shared_ptr<FramePoseTask> pose;
   std::shared_ptr<RobotNominalTask> robot_nominal;
@@ -368,39 +391,133 @@ TEST_F(NominalPlannerTest, GlobalSamplingEscapesAStationaryLocalPosture)
   cap(model->right_offset()) = 0.06;
   solver.set_velocity_limits(cap);
 
-  auto hold = std::make_shared<FramePositionNormLimitsTask>();
-  hold->configure("right_position_norm", "FramePositionNormLimitsTask", {
-    {"frame_id", rclcpp::Parameter("frame_id", "right")},
-    {"threshold", rclcpp::Parameter("threshold", std::vector<double>{0.05})},
-    {"activation_margin", rclcpp::Parameter("activation_margin", std::vector<double>{0.01})},
-    {"release_margin", rclcpp::Parameter("release_margin", std::vector<double>{0.02})},
-    {"gain", rclcpp::Parameter("gain", std::vector<double>{0.0})}}, context);
-  tasks.insert(tasks.end() - 1, hold);
-  hold->update(state, *backend);
+  add_position_hold("right", {0, 0, 1});
 
   const auto goal = request(0.04, 2.0);
   StpikOptions simulation;
   simulation.dt = 0.02;
   simulation.screening_dt = 0.05;
-  simulation.cost.task_activation_weights[hold->id()] = 1.0;
+  simulation.cost.task_activation_weights["right_position_norm"] = 1.0;
   PostureOptions ip;
   ip.duration = 2.0;
+  ip.joint_tolerance = 0.005;
   ip.radius = 0.025;
   ip.samples = 0;
   const auto local = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
   ASSERT_EQ(local.summary.level, "stpik") << local.summary.kept_reason;
   ASSERT_GT(local.summary.cost, 0.0);
   ip.samples = 24;
+  ip.refine_best = 1;
   const auto global = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
   ASSERT_EQ(global.summary.level, "ip") << global.summary.kept_reason;
   EXPECT_EQ(global.summary.start_posture_source, "ip_sampled");
-  EXPECT_GT(global.summary.samples_evaluated, 0u);
+  EXPECT_GT(global.summary.samples_evaluated, global.summary.ip_candidates_validated);
+  EXPECT_EQ(global.summary.ip_candidates_validated, ip.refine_best);
+  EXPECT_GT(global.summary.ip_sampling_seconds, 0.0);
+  EXPECT_GT(global.summary.ip_refinement_seconds, 0.0);
+  EXPECT_GT(global.summary.ip_validation_seconds, 0.0);
   EXPECT_GT(global.summary.transition_movement_cost, 0.0);
   EXPECT_LT(global.target.joint_positions(1), 0.0);
   EXPECT_LT(global.summary.cost, local.summary.cost);
   const auto report = recheck_posture(global, {});
   ASSERT_EQ(report.outcome, report.SUCCESS) << report.message;
   EXPECT_NEAR(report.cost, global.summary.cost, 1e-8);
+}
+
+TEST_F(NominalPlannerTest, NominalKeepsTheHoldInsideTheActivationRadius)
+{
+  add_position_hold("right", {0, 1, 0});
+  state.joint_positions(1) = 0.039;
+  backend->update(state);
+  StpikOptions simulation;
+  simulation.dt = 0.02;
+  simulation.screening_dt = 0.05;
+  const auto goal = request(0.0, 1.0);
+  PostureOptions ip;
+  ip.budget = 0.0;
+  const auto incumbent = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
+  ASSERT_EQ(incumbent.summary.level, "stpik");
+  const auto wt = optimize_nominal_trajectory(incumbent, {}, {}, {});
+  ASSERT_FALSE(wt.joints.points.empty()) << wt.kept_reason;
+  EXPECT_LT(wt.cost, incumbent.summary.cost);
+  EXPECT_TRUE(wt.relaxed_knots.empty());
+  // The runtime releases at limit minus release_margin plus eps.
+  constexpr double release_radius = 0.05 - 0.02 + 0.0001;
+  for (const auto & knot : wt.knots) {
+    EXPECT_LE(std::abs(knot_position(knot, "right").y()), release_radius + simulation.numerical_tolerance);
+  }
+  EXPECT_DOUBLE_EQ(wt.validation.set_based_active_percent, 0.0);
+}
+
+TEST_F(NominalPlannerTest, ReportsRelaxedHoldKnotsWhenTheToolPathRequiresThem)
+{
+  add_position_hold("left", {1, 0, 0});
+  tasks.front()->configure("joint_limits", "JointLimitsTask", {
+    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-1.0, -1.0})},
+    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{1.0, 1.0})},
+    {"alpha", rclcpp::Parameter("alpha", 0.1)}, {"delta", rclcpp::Parameter("delta", 0.2)}}, context);
+  state.joint_positions(1) = 0.875;
+  backend->update(state);
+  auto goal = request(0.0, 1.0);
+  goal.trajectory.target_pose.position.x += 0.044;
+  goal.path_tolerance[0] = goal.goal_tolerance[0] = 0.002;
+  StpikOptions simulation;
+  simulation.dt = 0.02;
+  simulation.screening_dt = 0.05;
+  simulation.cost.task_preferred_margin_weights["joint_limits"] = 2.0;
+  PostureOptions ip;
+  ip.budget = 0.0;
+  const auto incumbent = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
+  ASSERT_EQ(incumbent.summary.level, "stpik");
+  const auto wt = optimize_nominal_trajectory(incumbent, {}, {}, {});
+  ASSERT_FALSE(wt.joints.points.empty()) << wt.kept_reason;
+  EXPECT_LT(wt.cost, incumbent.summary.cost);
+  EXPECT_EQ(wt.validation.outcome, wt.validation.SUCCESS);
+  ASSERT_FALSE(wt.relaxed_knots.empty());
+  EXPECT_NE(std::find(wt.relaxed_knots.begin(), wt.relaxed_knots.end(),
+    std::make_pair(static_cast<uint32_t>(wt.knots.size() - 1), std::string("left_position_norm"))),
+    wt.relaxed_knots.end());
+  const double final_position = knot_position(wt.knots.back(), "left").x();
+  EXPECT_GT(final_position, 0.04);
+  EXPECT_LE(final_position, 0.05);
+}
+
+TEST_F(NominalPlannerTest, AlreadyReachedPostureStartsTheValidatedContinuationImmediately)
+{
+  StpikOptions simulation;
+  PostureOptions ip;
+  ip.budget = 0.0;
+  auto plan = optimize_posture(snapshot(), request(0.0, 1.0), simulation, ip, {}, {});
+  auto target = state;
+  target.joint_positions(1) += ip.joint_tolerance / 2.0;
+  set_posture_path(plan, {state, target});
+  EXPECT_FALSE(needs_posture_transition(plan));
+  EXPECT_DOUBLE_EQ(transition_movement_cost(plan), 0.0);
+  int64_t first_stamp = 0;
+  const auto report = recheck_posture(plan, {}, nullptr, nullptr,
+    [&](const WholeBodyState & measured, double time) {
+      if (time == 0.0) {first_stamp = measured.ros_time_ns;}
+    });
+  ASSERT_EQ(report.outcome, report.SUCCESS) << report.message;
+  EXPECT_EQ(first_stamp, state.ros_time_ns);
+}
+
+TEST_F(NominalPlannerTest, SettledTransitionDoesNotWaitForItsTimeout)
+{
+  PostureOptions ip;
+  ip.budget = 0.0;
+  auto plan = optimize_posture(snapshot(), request(0.0, 1.0), {}, ip, {}, {});
+  auto target = state;
+  target.joint_positions(1) += 2.0 * ip.joint_tolerance;
+  set_posture_path(plan, {state, target});
+  ASSERT_TRUE(needs_posture_transition(plan));
+  int64_t first_stamp = 0;
+  const auto report = recheck_posture(plan, {}, nullptr, nullptr,
+    [&](const WholeBodyState & measured, double time) {
+      if (time == 0.0) {first_stamp = measured.ros_time_ns;}
+    });
+  ASSERT_EQ(report.outcome, report.SUCCESS) << report.message;
+  EXPECT_NEAR((first_stamp - state.ros_time_ns) * 1e-9, ip.duration, plan.simulation.dt);
 }
 
 TEST_F(NominalPlannerTest, FreeStartSqpReplaysAnImprovingTransitionInTheSharedSpace)
@@ -894,10 +1011,21 @@ TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncrement
   ASSERT_EQ(rollout.outcome, rollout.SUCCESS) << rollout.message;
   EXPECT_GE(observed, nominal.duration() - simulation.dt);
 
+  auto seed_options = options;
+  seed_options.budget = 0.0;
+  const auto seed = optimize_nominal_trajectory(ip, seed_options, {}, {});
+  ASSERT_FALSE(seed.knots.empty());
+  EXPECT_TRUE(seed.knots.front().tail(ip.target.joint_positions.size()).isApprox(ip.target.joint_positions));
+  EXPECT_DOUBLE_EQ(seed.cost, ip.summary.cost);
+
   const auto wt = optimize_nominal_trajectory(ip, options, {}, {});
   ASSERT_EQ(wt.validation.outcome, wt.validation.SUCCESS) << wt.validation.message;
   EXPECT_LE(wt.cost, ip.summary.cost);
-  if (!wt.joints.points.empty()) {
+  if (wt.joints.points.empty()) {
+    EXPECT_TRUE(wt.knots.front().tail(ip.target.joint_positions.size()).isApprox(ip.target.joint_positions));
+  } else {
+    ASSERT_FALSE(wt.start_path.empty());
+    EXPECT_FALSE(wt.start_path.back().joint_positions.isApprox(state.joint_positions));
     StartPostureSpace space(ip);
     for (const auto & waypoint : wt.start_path) {
       EXPECT_LE(space.update(waypoint), settings.nullspace_tolerance);

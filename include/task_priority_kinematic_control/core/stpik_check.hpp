@@ -134,6 +134,7 @@ class StpikCheck
 public:
   using Canceled = std::function<bool()>;
   using Progress = std::function<void(double, double)>;
+  using Completion = std::function<bool(const WholeBodyState &, double)>;
   using Observer = std::function<void(const WholeBodyState &, double)>;
   using ValidateTasks = std::function<void(const std::vector<TaskComputation> &)>;
   struct Rollout
@@ -162,6 +163,7 @@ public:
     const StpikOptions &, const Canceled & canceled = {}, const Progress & progress = {},
     const Observer & observe = {}, const Observer & reference = {},
     const ValidateTasks & validate_tasks = {}, Rollout * rollout = nullptr,
-    const WholeBodyState * cost_origin = nullptr, bool observe_continuation = false);
+    const WholeBodyState * cost_origin = nullptr, bool observe_continuation = false,
+    const Completion & complete_cartesian = {});
 };
 }  // namespace task_priority_kinematic_control

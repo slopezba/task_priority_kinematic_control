@@ -28,7 +28,7 @@ private:
   PostureOptions settings() const;
   NominalOptions nominal_settings() const;
   void fill_nominal(const NominalPlan &, Preparation::Result &) const;
-  void apply(PosturePlan &, const StpikCheck::Canceled &, bool & preflight_rejected);
+  void apply(PosturePlan &, const StpikCheck::Canceled &, Preparation::Result & result);
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::mutex & mutex_;
   WholeBodyState & state_;

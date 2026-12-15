@@ -862,11 +862,11 @@ void StpikTaskAccess::visit_margins(const TaskBase & task, const WholeBodyState 
       const auto & derivative) {
       if (!nearest_per_row || lower <= upper) {
         derivative(1.0);
-        add(lower, activation, release);
+        add(lower, activation, release, 0.0);
       }
       if (!nearest_per_row || upper < lower) {
         derivative(-1.0);
-        add(upper, activation, release);
+        add(upper, activation, release, 0.0);
       }
     };
   if (const auto * arm = dynamic_cast<const ArmManipulabilityTask *>(&task); nearest_per_row && arm) {
@@ -939,7 +939,7 @@ void StpikTaskAccess::visit_margins(const TaskBase & task, const WholeBodyState 
           gradient.noalias() = direction.transpose() * norm.frame_.jacobian.template middleRows<3>(offset);
         }
       }
-      add(-sigma, -norm.activation_radius(), -norm.release_radius());
+      add(-sigma, -norm.activation_radius(), -norm.release_radius(), -norm.limit_);
     };
   if (const auto * norm = dynamic_cast<const FramePositionNormLimitsTask *>(&task)) {norm_margin(*norm, 0);}
   if (const auto * norm = dynamic_cast<const FrameOrientationNormLimitsTask *>(&task)) {norm_margin(*norm, 3);}

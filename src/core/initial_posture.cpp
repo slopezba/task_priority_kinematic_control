@@ -94,6 +94,12 @@ bool posture_reached(
          Eigen::AngleAxisd(rotation_error).angle() < options.orientation_tolerance &&
          (a.joint_positions - b.joint_positions).lpNorm<Eigen::Infinity>() < options.joint_tolerance;
 }
+bool needs_posture_transition(const PosturePlan & plan)
+{
+  return plan.move && (!plan.request.facing_path.points.empty() ||
+    !posture_reached(plan.snapshot.initial_state, plan.target, plan.options));
+}
+
 namespace
 {
 bool legacy_posture_hold(const std::string & id)
@@ -646,9 +652,9 @@ StpikAction::Result settle_pose(const PosturePlan & p, const StpikCheck::Cancele
 {
   auto hold = tracking(p.request);
   hold.trajectory.target_pose = hold.trajectory.start_pose;
-  hold.trajectory.duration = p.options.duration + p.options.settle;
+  hold.trajectory.duration = p.options.duration;
   hold.goal_tolerance = hold.path_tolerance;
-  hold.goal_time_tolerance = 0.0;
+  hold.goal_time_tolerance = p.options.settle;
   auto validate = validate_posture_hierarchy(sim.tasks, posture_boundary(sim.tasks, p.request.task_id),
     p.simulation.numerical_tolerance, p.options.equality_tolerance);
   const auto commands = prepare_tasks(sim.tasks, *sim.model, p.request);
@@ -657,11 +663,11 @@ StpikAction::Result settle_pose(const PosturePlan & p, const StpikCheck::Cancele
   // The snapshot is already isolated. Keep its tasks and their latches for the continuation.
   const auto report = StpikCheck::run(sim, hold, p.simulation, canceled, {},
     [&](const auto & state, double) {sim.initial_state = state;},
-    [&](const auto &, double time) {posture_path_reference(commands, p, time, workspace);}, validate);
+    [&](const auto &, double time) {posture_path_reference(commands, p, time, workspace);}, validate,
+    nullptr, nullptr, false, [&](const WholeBodyState & state, double) {
+      return posture_reached(state, p.target, p.options);
+    });
   require_success(report);
-  if (!posture_reached(sim.initial_state, p.target, p.options)) {
-    throw std::runtime_error("Repositioning failed to settle within the posture tolerance");
-  }
   restore_posture_commands(commands, p.snapshot.tasks);
   sim.captured += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
     std::chrono::duration<double>(report.time_from_start));
@@ -671,7 +677,7 @@ StpikAction::Result settle_pose(const PosturePlan & p, const StpikCheck::Cancele
 
 double transition_movement_cost(const PosturePlan & plan, const WholeBodyState * origin)
 {
-  if (!plan.move) {return 0.0;}
+  if (!needs_posture_transition(plan)) {return 0.0;}
   PostureCost cost(plan.simulation.cost, origin ? *origin : plan.snapshot.initial_state,
     plan.snapshot.tasks, plan.snapshot.model->active_base_dofs());
   return cost.movement(plan.target);
@@ -690,7 +696,7 @@ StpikAction::Result recheck_posture(const PosturePlan & p, const StpikCheck::Can
     const auto transition = facing_posture_check_goal(p);
     goal.transition_joints = transition.transition_joints;
     goal.transition_base = transition.transition_base;
-  } else if (!facing && p.move) {
+  } else if (!facing && needs_posture_transition(p)) {
     transition_report = settle_pose(p, canceled, sim);
   }
   auto report = StpikCheck::run(std::move(sim), goal, p.simulation, canceled, {},
@@ -847,9 +853,10 @@ PosturePlan optimize_posture(
     std::uniform_real_distribution<double> unit(-1.0, 1.0), fraction(0.0, 1.0);
     V direction(dofs), projected(dofs), gradient(dofs);
     WholeBodyState current = measured, trial = measured;
-    const auto now = std::chrono::steady_clock::now();
+    const auto sampling_start = std::chrono::steady_clock::now();
     const double local_screens = (1.0 + options.refine_best) * options.max_candidates;
-    const auto sampling_deadline = now + (deadline - now) * (options.samples / (options.samples + local_screens));
+    const auto sampling_deadline = sampling_start + (deadline - sampling_start) *
+      (options.samples / (options.samples + local_screens));
     const auto sample_stop = [&] {return !time_for_screening() || std::chrono::steady_clock::now() >= sampling_deadline;};
     for (unsigned sample = 0; sample < options.samples && !sample_stop(); ++sample) {
       if (sample % 2 == 0) {
@@ -882,6 +889,9 @@ PosturePlan optimize_posture(
       }
     }
 
+    const auto refinement_start = std::chrono::steady_clock::now();
+    best.summary.ip_sampling_seconds = std::chrono::duration<double>(refinement_start - sampling_start).count();
+    best.summary.samples_evaluated = samples_evaluated;
     const PostureCost::Residual gradient_row = [&](double residual, double weight, const auto & row) {
         gradient.noalias() += (2.0 * weight * residual) * row.transpose();
       };
@@ -921,13 +931,19 @@ PosturePlan optimize_posture(
       refine(global[i].path, "ip_sampled");
     }
 
+    const auto validation_start = std::chrono::steady_clock::now();
+    best.summary.ip_refinement_seconds = std::chrono::duration<double>(validation_start - refinement_start).count();
     candidate.simulation = simulation;
     if (!global.empty()) {best.sampled_path = global.front().path;}
     for (auto & sample : global) {shortlist.push_back(std::move(sample));}
     std::sort(shortlist.begin(), shortlist.end(), order);
-    for (auto & entry : shortlist) {
-      if (stop()) {break;}
+    const auto finalists = std::min<size_t>(options.refine_best, shortlist.size());
+    for (size_t i = 0; i < finalists && !stop(); ++i) {
+      // The unvalidated screens only decide how much more fine validation to spend.
+      if (best.move && best.summary.cost <= shortlist[i].cost) {break;}
+      auto & entry = shortlist[i];
       set_posture_path(candidate, std::move(entry.path));
+      ++best.summary.ip_candidates_validated;
       try {
         const auto report = recheck_posture(candidate, stop);
         if (report.outcome != report.SUCCESS || !std::isfinite(report.cost) ||
@@ -943,7 +959,8 @@ PosturePlan optimize_posture(
         // A coarse pass is only a shortlist entry.
       }
     }
-    best.summary.samples_evaluated = samples_evaluated;
+    best.summary.ip_validation_seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - validation_start).count();
   } catch (const std::runtime_error & error) {
     if (!best.move) {best.summary.kept_reason = error.what();}
   }

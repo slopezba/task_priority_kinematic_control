@@ -61,6 +61,7 @@ private:
 TaskList posture_command_tasks(const TaskList &, const std::string & selected);
 TaskList prepare_tasks(const TaskList &, const WholeBodyModel &, const Preparation::Goal &);
 bool posture_reached(const WholeBodyState &, const WholeBodyState &, const PostureOptions &);
+bool needs_posture_transition(const PosturePlan &);
 bool tip_within(const Eigen::Isometry3d &, const Preparation::Goal &, const TaskBase &, double epsilon);
 struct PostureReferenceWorkspace
 {
