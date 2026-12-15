@@ -939,7 +939,7 @@ void StpikTaskAccess::visit_margins(const TaskBase & task, const WholeBodyState 
           gradient.noalias() = direction.transpose() * norm.frame_.jacobian.template middleRows<3>(offset);
         }
       }
-      add(norm.limit_ - sigma, norm.alpha_, norm.delta_);
+      add(-sigma, -norm.activation_radius(), -norm.release_radius());
     };
   if (const auto * norm = dynamic_cast<const FramePositionNormLimitsTask *>(&task)) {norm_margin(*norm, 0);}
   if (const auto * norm = dynamic_cast<const FrameOrientationNormLimitsTask *>(&task)) {norm_margin(*norm, 3);}

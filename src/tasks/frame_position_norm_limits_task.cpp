@@ -227,8 +227,8 @@ void FramePositionNormLimitsTask::update_into(
   if (always_active_) {
     row_active_ = true;
   } else {
-    if (!row_active_ && sigma >= limit_ - alpha_) {row_active_ = true;}
-    if (row_active_ && sigma <= limit_ - delta_ + eps_) {row_active_ = false;}
+    if (!row_active_ && sigma >= activation_radius()) {row_active_ = true;}
+    if (row_active_ && sigma <= release_radius()) {row_active_ = false;}
     target_sigma = limit_ - hold_margin_;
   }
   if (!row_active_) {

@@ -95,6 +95,8 @@ public:
 
 private:
   void record_status(TaskComputation & out, const char * message);
+  double activation_radius() const {return limit_ - alpha_;}
+  double release_radius() const {return limit_ - delta_ + eps_;}
 
   std::string frame_id_;
   bool is_base_frame_ = false;

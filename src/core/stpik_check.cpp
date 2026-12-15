@@ -37,6 +37,30 @@ bool StpikTaskAccess::facing_equality(const FacingTaskCommon & task)
   return true;  // Legacy combined facing task.
 }
 
+const FacingRollTask * StpikTaskAccess::facing_roll_task(const PostureCost::Tasks & tasks,
+  const std::vector<std::string> & ordered_ids, const std::vector<std::string> & guards)
+{
+  const auto find_roll = [&](const std::string * id) -> const FacingRollTask * {
+      for (const auto & task : tasks) {
+        const auto * roll = dynamic_cast<const FacingRollTask *>(task.get());
+        if (roll && roll->enabled() && (!id || roll->id() == *id) && !facing_guard(*roll, guards)) {
+          return roll;
+        }
+      }
+      return nullptr;
+    };
+  if (ordered_ids.empty()) {return find_roll(nullptr);}
+  for (const auto & id : ordered_ids) {
+    if (const auto * roll = find_roll(&id)) {return roll;}
+  }
+  return nullptr;
+}
+
+std::string StpikTaskAccess::roll_cost_id(const FacingRollTask * roll, const std::string & primary_id)
+{
+  return roll ? roll->id() : primary_id;
+}
+
 namespace
 {
 using Vector6 = Eigen::Matrix<double, 6, 1>;
@@ -114,14 +138,29 @@ class RolloutMetrics
 {
 public:
   RolloutMetrics(const StpikSnapshot & snapshot, const StpikOptions & options,
-    const WholeBodyState * origin, bool score)
-  : tasks_(snapshot.tasks), active_(tasks_.size(), false), indices_(tasks_.size(), tasks_.size()),
-    activation_weight_(options.cost.activation_time)
+    const WholeBodyState * origin, bool score, StpikAction::Result & out,
+    std::string_view roll_task_id = {})
+  : active_(snapshot.tasks.size(), false), indices_(snapshot.tasks.size(), snapshot.tasks.size())
   {
     if (!score) {return;}
-    cost_.emplace(options.cost, origin ? *origin : snapshot.initial_state, tasks_,
-      snapshot.model->active_base_dofs());
-    StpikTaskAccess::joint_bounds(tasks_, lower_, upper_);
+    cost_.emplace(options.cost, origin ? *origin : snapshot.initial_state, snapshot.tasks,
+      snapshot.model->active_base_dofs(), roll_task_id);
+    StpikTaskAccess::joint_bounds(snapshot.tasks, lower_, upper_);
+    out.set_based_tasks.reserve(snapshot.tasks.size());
+    out.set_based_activations.reserve(snapshot.tasks.size());
+    set_based_ids_.reserve(snapshot.tasks.size());
+    for (const auto & task : snapshot.tasks) {
+      set_based_ids_.push_back(task->id());
+    }
+    task_samples_.resize(cost_->task_count());
+    task_metrics_.resize(cost_->task_count());
+    out.task_costs.reserve(cost_->task_count());
+    for (size_t i = 0; i < cost_->task_count(); ++i) {
+      if (cost_->task_enabled(i)) {
+        task_metrics_[i].report_index = out.task_costs.size();
+        out.task_costs.emplace_back().task_id = cost_->task_id(i);
+      }
+    }
   }
 
   void sample(StpikAction::Result & out, const WholeBodyState & state,
@@ -131,12 +170,13 @@ public:
     const double dt = time - previous_time_;
     if (any_active_) {active_time_ += dt;}
     any_active_ = false;
-    for (size_t i = 0; i < tasks_.size(); ++i) {
+    for (size_t i = 0; i < computations.size(); ++i) {
       const auto & c = computations[i];
       if (!c.structural_zero_rows) {continue;}
-      if (indices_[i] == tasks_.size()) {
+      // Some tasks only mark their set-based rows once they have evaluated the frame.
+      if (indices_[i] == computations.size()) {
         indices_[i] = out.set_based_tasks.size();
-        out.set_based_tasks.push_back(tasks_[i]->id());
+        out.set_based_tasks.push_back(std::move(set_based_ids_[i]));
         out.set_based_activations.push_back(0);
       }
       const bool active = c.active;
@@ -144,17 +184,21 @@ public:
       any_active_ |= active;
       active_[i] = active;
     }
-    const auto sample = cost_->sample(state, roll, nullptr, {}, 0.0);
-    out.smooth_activation_seconds += 0.5 * (previous_activation_ + sample.activation) * dt;
-    previous_activation_ = sample.activation;
-    if (score) {
-      if (cost_start_ < 0.0) {cost_start_ = time;}
-      else {integral_ += 0.5 * (previous_cost_ + sample.cost) * dt;}
-      previous_cost_ = sample.cost;
+    const auto sample = cost_->sample(state, roll, nullptr, {}, 0.0, task_samples_.data());
+    if (score && cost_start_ < 0.0) {cost_start_ = time;}
+    const double duration = cost_start_ >= 0.0 ? time - cost_start_ : 0.0;
+    total_.add(sample, dt, duration, score);
+    out.smooth_activation_seconds = total_.activation;
+    out.cost = total_.cost;
+
+    for (size_t i = 0; i < task_samples_.size(); ++i) {
+      auto & task = task_metrics_[i];
+      if (task.report_index == no_report) {continue;}
+      task.integral.add(task_samples_[i], dt, duration, score);
+      auto & report = out.task_costs[task.report_index];
+      report.smooth_activation_seconds = task.integral.activation;
+      report.cost = task.integral.cost;
     }
-    const double mean = cost_start_ >= 0.0 && time > cost_start_ ?
-      integral_ / (time - cost_start_) : previous_cost_;
-    out.cost = mean + activation_weight_ * out.smooth_activation_seconds;
     previous_time_ = time;
     out.set_based_active_percent = time > 0.0 ? 100.0 * active_time_ / time : 0.0;
     out.peak_tilt = std::max(out.peak_tilt, state.base_rpy.head<2>().norm());
@@ -166,14 +210,45 @@ public:
   }
 
 private:
-  const PostureCost::Tasks & tasks_;
+  static constexpr size_t no_report = std::numeric_limits<size_t>::max();
+  struct Integral
+  {
+    PostureCost::Sample previous;
+    double margin_integral = 0.0, activation_cost = 0.0;
+    double activation = 0.0, cost = 0.0;
+
+    void add(const PostureCost::Sample & current, double dt, double duration, bool score)
+    {
+      activation += 0.5 * (previous.activation + current.activation) * dt;
+      activation_cost += 0.5 * (previous.activation_cost_rate + current.activation_cost_rate) * dt;
+      double mean = 0.0;
+      if (score) {
+        if (duration > 0.0) {
+          margin_integral += 0.5 * (previous.cost + current.cost) * dt;
+          mean = margin_integral / duration;
+        } else {
+          mean = current.cost;
+        }
+      }
+      cost = mean + activation_cost;
+      previous = current;
+    }
+  };
+  struct TaskMetrics
+  {
+    size_t report_index = no_report;
+    Integral integral;
+  };
   std::optional<PostureCost> cost_;
+  std::vector<PostureCost::Sample> task_samples_;
+  std::vector<TaskMetrics> task_metrics_;
+  std::vector<std::string> set_based_ids_;
   std::vector<bool> active_;
   std::vector<size_t> indices_;
   Eigen::VectorXd lower_, upper_;
-  double previous_time_ = 0.0, previous_cost_ = 0.0, integral_ = 0.0, active_time_ = 0.0;
-  double cost_start_ = -1.0, previous_activation_ = 0.0;
-  double activation_weight_;
+  Integral total_;
+  double previous_time_ = 0.0, active_time_ = 0.0;
+  double cost_start_ = -1.0;
   bool any_active_ = false;
 };
 
@@ -182,7 +257,7 @@ StpikAction::Result run_facing(
   const StpikCheck::Canceled & canceled, const StpikCheck::Progress & progress,
   const std::function<void(const WholeBodyState &, double)> & observe,
   const StpikCheck::ValidateTasks & validate_tasks, StpikCheck::Rollout * rollout,
-  StpikAction::Result out, RolloutMetrics & metrics, bool observe_continuation)
+  StpikAction::Result out, const WholeBodyState * cost_origin, bool observe_continuation)
 {
   namespace facing = sura_manipulation_actions::facing;
   WholeBodyState state = snapshot.initial_state;
@@ -318,21 +393,13 @@ StpikAction::Result run_facing(
   std::vector<std::shared_ptr<FacingTaskCommon>> followers;
   std::vector<std::string> transition_followers;
   std::vector<size_t> required_active;
-  const FacingRollTask * roll_task = nullptr;
-  auto roll_order = goal.facing_tasks.end();
+  const auto * roll_task = StpikTaskAccess::facing_roll_task(
+    snapshot.tasks, goal.facing_tasks, goal.facing_guard_tasks);
   for (const auto & [index, task] : facing_tasks) {
     if (StpikTaskAccess::facing_guard(*task, goal.facing_guard_tasks)) {continue;}
     followers.push_back(task);
     if (has_transition) {transition_followers.push_back(task->id());}
     const auto * candidate = dynamic_cast<const FacingRollTask *>(task.get());
-    if (candidate) {
-      if (goal.facing_tasks.empty()) {
-        if (!roll_task) {roll_task = candidate;}
-      } else {
-        const auto order = std::find(goal.facing_tasks.begin(), roll_order, task->id());
-        if (order != roll_order) {roll_order = order; roll_task = candidate;}
-      }
-    }
     if (!StpikTaskAccess::facing_equality(*task)) {continue;}
     if ((!geometric || has_transition) && secondary->priority() <= task->priority()) {
       return fail("NOMINAL_TASK_UNAVAILABLE", "RobotNominalTask must have lower priority than '" + task->id() + "'");
@@ -345,6 +412,8 @@ StpikAction::Result run_facing(
   }
   std::vector<TaskComputation> computations(snapshot.tasks.size());
   for (size_t i = 0; i < snapshot.tasks.size(); ++i) {snapshot.tasks[i]->prepare_computation(computations[i]);}
+  RolloutMetrics metrics(snapshot, options, cost_origin, !rollout || !rollout->command,
+    out, StpikTaskAccess::roll_cost_id(roll_task, goal.task_id));
   const auto wall_start = std::chrono::steady_clock::now();
   const int64_t initial_ns = state.ros_time_valid ? state.ros_time_ns : 1000000000LL;
   const double duration = geometric ? timing.duration() : times.back();
@@ -601,6 +670,14 @@ bool StpikOptions::valid(std::string & reason) const
       return false;
     }
   }
+  for (const auto & [name, member] : PostureCostOptions::task_parameters) {
+    for (const auto & [id, weight] : cost.*member) {
+      if (id.empty() || !std::isfinite(weight) || weight < 0.0) {
+        reason = "Invalid posture cost parameter: " + std::string(name) + "." + id;
+        return false;
+      }
+    }
+  }
   for (double positive : {dt, screening_dt, stall_window, min_position_progress, min_orientation_progress,
       singular_value_tolerance, wall_timeout})
   {
@@ -634,6 +711,12 @@ std::string StpikOptions::configuration_key() const
       << rejoin_position_tolerance << ':' << rejoin_orientation_tolerance;
   for (const auto & entry : PostureCostOptions::parameters) {out << ':' << cost.*entry.second;}
   for (double limit : velocity_limits) {out << ':' << limit;}
+  for (const auto & [name, member] : PostureCostOptions::task_parameters) {
+    out << ':' << name;
+    for (const auto & [id, weight] : cost.*member) {
+      out << ':' << id.size() << ':' << id << ':' << weight;
+    }
+  }
   return out.str();
 }
 
@@ -675,11 +758,10 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
   if (goal.trajectory.header.frame_id != snapshot.model->world_frame()) {
     return fail("FRAME_MISMATCH", "Trajectory must use the Task Priority world frame");
   }
-  RolloutMetrics metrics(snapshot, options, cost_origin, !rollout || !rollout->command);
   if (!goal.facing_path.points.empty()) {
     try {
       return run_facing(snapshot, goal, options, canceled, progress, observe, validate_tasks,
-        rollout, out, metrics, observe_continuation);
+        rollout, out, cost_origin, observe_continuation);
     } catch (const std::exception & exception) {
       return fail("SIMULATION_ERROR", exception.what());
     }
@@ -761,6 +843,7 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
   {return fail("POSE_TASK_UNAVAILABLE", reason);}
   std::vector<TaskComputation> computations(snapshot.tasks.size());
   for (size_t i = 0; i < snapshot.tasks.size(); ++i) {snapshot.tasks[i]->prepare_computation(computations[i]);}
+  RolloutMetrics metrics(snapshot, options, cost_origin, !rollout || !rollout->command, out);
   struct Observation {double time; Eigen::Isometry3d measured, desired; Vector6 tracking;};
   std::deque<Observation> history;
   const auto wall_start = std::chrono::steady_clock::now();

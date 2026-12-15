@@ -1,6 +1,7 @@
 #include "task_priority_kinematic_control/tasks/frame_position_norm_limits_task.hpp"
 #include "task_priority_kinematic_control/core/capsule_observer.hpp"
 #include "task_priority_kinematic_control/core/hierarchy_solver.hpp"
+#include "task_priority_kinematic_control/core/posture_cost.hpp"
 
 #include <gtest/gtest.h>
 #include <pluginlib/class_loader.hpp>
@@ -142,6 +143,51 @@ TEST_F(PositionNormTest, HysteresisAvoidsChattering)
   EXPECT_FALSE(at({0.0599, 0, 0}).active);
   EXPECT_FALSE(at({0.075, 0, 0}).active);   // released until the activation bound again
   EXPECT_TRUE(at({0.081, 0, 0}).active);
+}
+
+TEST_F(PositionNormTest, PostureCostUsesTheHoldActivationAndReleaseRadii)
+{
+  auto parameters = norm_parameters();
+  parameters["hold_margin"] = rclcpp::Parameter("hold_margin", std::vector<double>{0.055});
+  configure(task, parameters);
+  const auto hold = std::make_shared<FramePositionNormLimitsTask>(task);
+  const PostureCost::Tasks tasks{hold};
+  PostureCostOptions options;
+  options.task_weights[hold->id()] = 1.0;
+  options.task_activation_weights[hold->id()] = 1.0;
+  state.joint_positions = Eigen::VectorXd::Zero(2);
+  PostureCost cost(options, state, tasks, model->active_base_dofs());
+  PostureCost::Sample task_sample;
+  const auto score = [&](PostureCost & scorer, double x) {
+      backend.frame.pose.translation().x() = x;
+      hold->update(state, backend);
+      return scorer.sample(state, 0.0, nullptr, {}, 1.0, &task_sample);
+    };
+
+  const auto comfortable = score(cost, 0.03);
+  EXPECT_DOUBLE_EQ(comfortable.cost, 0.0);
+  EXPECT_DOUBLE_EQ(comfortable.activation, 0.0);
+
+  const auto active = score(cost, 0.085);
+  EXPECT_TRUE(hold->row_active());
+  EXPECT_GT(active.cost, 0.0);
+  EXPECT_GT(active.activation, 0.5);
+  EXPECT_DOUBLE_EQ(active.cost, task_sample.cost);
+  EXPECT_DOUBLE_EQ(active.activation, task_sample.activation);
+  EXPECT_NEAR(score(cost, 0.08).activation, 0.5, 1e-12);
+  // The actual release includes eps. The hold target radius is 0.045 m.
+  EXPECT_DOUBLE_EQ(score(cost, 0.1 - 0.04 + 0.5e-4).cost, 0.0);
+  EXPECT_FALSE(hold->row_active());
+
+  options.task_weights[hold->id()] = 0.0;
+  options.task_activation_weights[hold->id()] = 0.0;
+  options.task_preferred_margin_weights[hold->id()] = 0.0;
+  PostureCost zero_cost(options, state, tasks, model->active_base_dofs());
+  const auto unweighted = score(zero_cost, 0.085);
+  EXPECT_TRUE(hold->row_active());
+  EXPECT_DOUBLE_EQ(unweighted.cost, 0.0);
+  EXPECT_DOUBLE_EQ(task_sample.cost, 0.0);
+  EXPECT_DOUBLE_EQ(unweighted.activation, active.activation);
 }
 
 TEST_F(PositionNormTest, EmptyHoldMarginUsesReleaseMargin)

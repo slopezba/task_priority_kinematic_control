@@ -36,6 +36,11 @@ task_priority_runtime:
     stpik.screening_dt: 0.2  # candidate screening integration step [s]
     posture.preferred_margin_weight: 0.1  # cost per squared normalized margin deficit
     posture.activation_time_weight: 0.01  # cost per smooth set-based row-second
+    posture.task_weights.joint_limits: 1.0
+    posture.task_weights.self_collision_avoidance: 1.0
+    posture.task_weights.Facing_distance: 1.0
+    posture.task_weights.Facing_max_distance: 1.0
+    posture.task_weights.Facing_roll: 1.0
     posture.screening_stride: 3  # accepted descent steps between screenings
     posture.max_candidates: 5  # maximum screened posture candidates
     # Cartesian path/goal tolerances come exclusively from the action goal.

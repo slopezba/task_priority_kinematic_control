@@ -164,13 +164,16 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         throw std::runtime_error("Cartesian planning budget exhausted");
       }
       checked_.reset();
+      const auto simulation = StpikCheckIO::read_options(node_.get());
       if (facing && g.full_trajectory && g.preparation_id) {
         if (!matches()) {throw std::runtime_error("Unknown facing posture proposal");}
+        if (simulation.configuration_key() != plan_->simulation.configuration_key()) {
+          throw std::runtime_error("Planning parameters changed since the facing posture proposal");
+        }
       } else {
         plan_.reset();
         nominal_.reset();
         auto options = settings();
-        auto simulation = StpikCheckIO::read_options(node_.get());
         if (!std::isfinite(g.initial_posture_fraction) ||
           g.initial_posture_fraction < 0.0 || g.initial_posture_fraction > 1.0)
         {throw std::runtime_error("Invalid initial posture budget fraction");}
@@ -221,6 +224,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
             canceled, [&](const std::string & stage) {feedback(stage);},
             &p.snapshot.initial_state, validate, p.summary.cost);
           if (!nominal.joints.points.empty() && nominal.cost < p.summary.cost) {
+            r->proposal.incumbent_task_costs = p.summary.task_costs;
             sura_manipulation_actions::copyStpikMetrics(nominal.validation, r->proposal);
             r->proposal.level = "wt";
             fill_nominal(nominal, *r);

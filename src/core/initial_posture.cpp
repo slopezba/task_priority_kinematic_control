@@ -492,18 +492,33 @@ StpikAction::Result recheck_posture(const PosturePlan & p, const StpikCheck::Can
   auto sim = facing ? StpikTaskAccess::clone(p.snapshot) : posture_snapshot(p);
   auto goal = continuation ? *continuation :
     (facing ? facing_posture_check_goal(p) : tracking(p.request));
-  double transition_activation = 0.0;
+  std::optional<StpikAction::Result> transition_report;
   if (facing && p.move && continuation) {
     const auto transition = facing_posture_check_goal(p);
     goal.transition_joints = transition.transition_joints;
     goal.transition_base = transition.transition_base;
   } else if (!facing && p.move) {
-    transition_activation = settle_pose(p, canceled, sim.initial_state).smooth_activation_seconds;
+    transition_report = settle_pose(p, canceled, sim.initial_state);
   }
   auto report = StpikCheck::run(std::move(sim), goal, p.simulation, canceled, {},
     observe_continuation, {}, {}, nullptr, origin ? origin : &p.snapshot.initial_state, true);
-  report.smooth_activation_seconds += transition_activation;
-  report.cost += p.simulation.cost.activation_time * transition_activation;
+  if (transition_report) {
+    report.smooth_activation_seconds += transition_report->smooth_activation_seconds;
+    for (const auto & task : transition_report->task_costs) {
+      if (task.smooth_activation_seconds == 0.0) {continue;}
+      const double activation_cost =
+        p.simulation.cost.weights(task.task_id).activation_time * task.smooth_activation_seconds;
+      auto entry = std::find_if(report.task_costs.begin(), report.task_costs.end(),
+        [&](const auto & item) {return item.task_id == task.task_id;});
+      if (entry == report.task_costs.end()) {
+        entry = report.task_costs.insert(entry, task);
+        entry->smooth_activation_seconds = entry->cost = 0.0;
+      }
+      entry->smooth_activation_seconds += task.smooth_activation_seconds;
+      entry->cost += activation_cost;
+      report.cost += activation_cost;
+    }
+  }
   return report;
 }
 
@@ -532,6 +547,7 @@ PosturePlan optimize_posture(
       best.summary.level = "stpik";
       best.summary.baseline_feasible = true;
       best.summary.baseline_cost = best.summary.cost;
+      best.summary.incumbent_task_costs = best.summary.task_costs;
     }
   }
   describe_configuration(best.summary, *best.snapshot.model, best.target);
@@ -595,8 +611,11 @@ PosturePlan optimize_posture(
     HierarchySolver::Prefix prefix;
     prefix.before_task = count;
     prefix.locked_leading_dofs = facing || !options.move_base ? probe.model->base_dofs() : 0;
+    const auto roll_id = facing ? StpikTaskAccess::roll_cost_id(
+      StpikTaskAccess::facing_roll_task(probe.tasks, goal.facing_tasks, goal.facing_guard_tasks),
+      goal.task_id) : "";
     PostureCost cost(simulation.cost, best.snapshot.initial_state, probe.tasks,
-      probe.model->active_base_dofs());
+      probe.model->active_base_dofs(), roll_id);
     Eigen::RowVectorXd roll_gradient(dofs);
     V gradient(dofs), descent(dofs);
     FrameState left, right;

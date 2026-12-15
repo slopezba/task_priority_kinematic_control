@@ -1,4 +1,5 @@
 #include "task_priority_kinematic_control/core/nominal_trajectory.hpp"
+#include "task_priority_kinematic_control/core/stpik_check_io.hpp"
 #include "task_priority_kinematic_control/core/task_manager.hpp"
 #include "task_priority_kinematic_control/kinematics/kdl_kinematics_backend.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
@@ -264,6 +265,60 @@ TEST(NominalOptionsTest, EqualityToleranceDefaultsToTwoCentimetresAndRejectsInva
   }
 }
 
+TEST(PostureCostOptionsTest, LooksUpEachWeightByTaskId)
+{
+  PostureCostOptions options;
+  options.joints = 2.0;
+  options.task_weights["left_position_norm"] = 3.0;
+  options.task_activation_weights["left_position_norm"] = 1.0;
+  options.task_preferred_margin_weights["left_position_norm"] = 0.0;
+  const auto hold = options.weights("left_position_norm");
+  EXPECT_DOUBLE_EQ(hold.margin, 3.0);
+  EXPECT_DOUBLE_EQ(hold.activation_time, 1.0);
+  EXPECT_DOUBLE_EQ(hold.preferred_margin, 0.0);
+  const auto defaults = options.weights("right_position_norm");
+  EXPECT_DOUBLE_EQ(defaults.margin, 1.0);
+  EXPECT_DOUBLE_EQ(defaults.activation_time, 0.01);
+  EXPECT_DOUBLE_EQ(defaults.preferred_margin, 0.1);
+  EXPECT_DOUBLE_EQ(options.weights("joint_limits").margin, 2.0);
+}
+
+TEST(PostureCostOptionsTest, ReadsNamedOverridesAndLiveChanges)
+{
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  rclcpp::Node node("posture_cost_options_test", rclcpp::NodeOptions().context(context)
+    .parameter_overrides({rclcpp::Parameter("posture.task_weights.left_position_norm", 2.0)}));
+  node.declare_parameter("task_ids", std::vector<std::string>{"left_position_norm", "joint_limits"});
+  StpikCheckIO::declare_parameters(&node);
+  const auto initial = StpikCheckIO::read_options(&node);
+  auto hold = initial.cost.weights("left_position_norm");
+  EXPECT_DOUBLE_EQ(hold.margin, 2.0);
+  EXPECT_DOUBLE_EQ(hold.activation_time, 0.01);
+  EXPECT_DOUBLE_EQ(hold.preferred_margin, 0.1);
+  EXPECT_DOUBLE_EQ(initial.cost.weights("unnamed_hold").margin, 1.0);
+
+  ASSERT_TRUE(node.set_parameters_atomically({
+    rclcpp::Parameter("posture.task_activation_weights.left_position_norm", 1.0),
+    rclcpp::Parameter("posture.task_preferred_margin_weights.left_position_norm", 0.25),
+    rclcpp::Parameter("posture.joint_weight", 3.0),
+    rclcpp::Parameter("posture.activation_time_weight", 0.02)}).successful);
+  const auto updated = StpikCheckIO::read_options(&node);
+  hold = updated.cost.weights("left_position_norm");
+  EXPECT_DOUBLE_EQ(hold.margin, 2.0);
+  EXPECT_DOUBLE_EQ(hold.activation_time, 1.0);
+  EXPECT_DOUBLE_EQ(hold.preferred_margin, 0.25);
+  EXPECT_DOUBLE_EQ(updated.cost.weights("joint_limits").margin, 3.0);
+  EXPECT_DOUBLE_EQ(updated.cost.weights("joint_limits").activation_time, 0.02);
+
+  ASSERT_TRUE(node.set_parameter(
+    rclcpp::Parameter("posture.task_activation_weights.left_position_norm", 0.5)).successful);
+  EXPECT_NE(updated.configuration_key(), StpikCheckIO::read_options(&node).configuration_key());
+  ASSERT_TRUE(node.set_parameter(
+    rclcpp::Parameter("posture.task_weights.left_position_norm", -1.0)).successful);
+  EXPECT_THROW(StpikCheckIO::read_options(&node), std::invalid_argument);
+}
+
 TEST_F(NominalPlannerTest, FullRankPostureReturnsTheMeasuredState)
 {
   auto right = std::make_shared<FramePoseTask>();
@@ -361,6 +416,39 @@ TEST_F(NominalPlannerTest, RolloutWithLessSmoothActivationTimeHasLowerCost)
   EXPECT_NEAR(close.cost, options.cost.activation_time * close.smooth_activation_seconds, 1e-9);
 }
 
+TEST_F(NominalPlannerTest, ReportsNamedHoldCostInTheRolloutAndIncumbent)
+{
+  auto hold = std::make_shared<FramePositionNormLimitsTask>();
+  hold->configure("right_position_norm", "FramePositionNormLimitsTask", {
+    {"frame_id", rclcpp::Parameter("frame_id", "right")},
+    {"threshold", rclcpp::Parameter("threshold", std::vector<double>{0.05})},
+    {"gain", rclcpp::Parameter("gain", std::vector<double>{0.0})}}, context);
+  geometry_msgs::msg::PoseStamped target;
+  target.pose.orientation.w = 1.0;
+  target.pose.position.x = backend->get_frame_state("right").pose.translation().x() - 0.045;
+  ASSERT_TRUE(hold->set_pose_goal(target));
+  tasks.insert(tasks.begin() + 2, hold);
+  StpikOptions options;
+  options.cost.task_activation_weights[hold->id()] = 1.0;
+  const auto goal = request(0.0, 1.0);
+  const auto report = StpikCheck::run(snapshot(), posture_tracking_goal(goal), options);
+  ASSERT_EQ(report.outcome, report.SUCCESS) << report.message;
+  const auto item = std::find_if(report.task_costs.begin(), report.task_costs.end(),
+    [&](const auto & entry) {return entry.task_id == hold->id();});
+  ASSERT_NE(item, report.task_costs.end());
+  EXPECT_GT(item->smooth_activation_seconds, 0.5);
+  EXPECT_DOUBLE_EQ(item->smooth_activation_seconds, report.smooth_activation_seconds);
+  EXPECT_GT(item->cost, item->smooth_activation_seconds);
+  EXPECT_DOUBLE_EQ(item->cost, report.cost);
+
+  PostureOptions ip;
+  ip.budget = 0.0;
+  const auto plan = optimize_posture(snapshot(), goal, options, ip, {}, {}, &report);
+  EXPECT_EQ(plan.summary.level, "stpik");
+  EXPECT_EQ(plan.summary.task_costs, report.task_costs);
+  EXPECT_EQ(plan.summary.incumbent_task_costs, report.task_costs);
+}
+
 TEST_F(NominalPlannerTest, AFailedNominalSeedCannotBeReturnedAsAValidatedPlan)
 {
   robot_nominal->set_priority(10);
@@ -452,8 +540,10 @@ TEST_F(NominalPlannerTest, PreventiveNormMarginExistsBeforeActivationAndHasCorre
   EXPECT_FALSE(norm.update(state, *backend).active);
   const auto margins = StpikTaskAccess::preventive_margins(norm, state);
   ASSERT_EQ(margins.size(), 1u);
-  EXPECT_NEAR(margins[0].deficit, 0.5, 1e-9);
-  EXPECT_NEAR(margins[0].gradient(7), 50.0, 1e-9);
+  const double release = 0.1 - 0.04 + 1e-4;
+  const double width = (0.1 - 0.02) - release;
+  EXPECT_NEAR(margins[0].deficit, (0.07 - release) / width, 1e-9);
+  EXPECT_NEAR(margins[0].gradient(7), 1.0 / width, 1e-9);
   state.joint_positions(1) += 1e-5;
   backend->update(state);
   norm.update(state, *backend);
@@ -514,8 +604,10 @@ TEST_F(NominalPlannerTest, OrientationNormPreventionUsesAngularGradient)
   EXPECT_FALSE(norm.update(state, *backend).active);
   const auto margins = StpikTaskAccess::preventive_margins(norm, state);
   ASSERT_EQ(margins.size(), 1u);
-  EXPECT_NEAR(margins[0].deficit, 0.5, 1e-9);
-  EXPECT_NEAR(margins[0].gradient(5), 50.0, 1e-9);
+  const double release = 0.1 - 0.04 + 1e-4;
+  const double width = (0.1 - 0.02) - release;
+  EXPECT_NEAR(margins[0].deficit, (0.07 - release) / width, 1e-9);
+  EXPECT_NEAR(margins[0].gradient(5), 1.0 / width, 1e-9);
 }
 
 // The left prismatic joint changes the distance between the facing tools.
@@ -639,6 +731,28 @@ protected:
   StpikOptions simulation;
   NominalOptions options;
 };
+
+TEST_F(FacingNominalTest, FacingRollErrorUsesTheNamedWeightInTheRollout)
+{
+  to.roll = facing::wrapAngle(from.roll + 0.06);
+  set_path();
+  PostureOptions ip;
+  ip.budget = 0.0;
+  const auto baseline = optimize_posture(snapshot(), goal, simulation, ip, {}, {}).summary;
+  simulation.cost.task_weights[roll->id()] = 0.0;
+  const auto unweighted = optimize_posture(snapshot(), goal, simulation, ip, {}, {}).summary;
+  ASSERT_EQ(baseline.level, "stpik") << baseline.kept_reason;
+  ASSERT_EQ(unweighted.level, "stpik") << unweighted.kept_reason;
+  const auto roll_cost = [&](const PostureSummary & summary) {
+      const auto item = std::find_if(summary.task_costs.begin(), summary.task_costs.end(),
+        [&](const auto & task) {return task.task_id == roll->id();});
+      EXPECT_NE(item, summary.task_costs.end());
+      return item == summary.task_costs.end() ? 0.0 : item->cost;
+    };
+  EXPECT_GT(roll_cost(baseline), 0.0);
+  EXPECT_DOUBLE_EQ(roll_cost(unweighted), 0.0);
+  EXPECT_NEAR(baseline.cost - unweighted.cost, roll_cost(baseline), 1e-12);
+}
 
 TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncremental)
 {

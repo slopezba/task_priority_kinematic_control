@@ -135,7 +135,6 @@ RuntimeNode::RuntimeNode(const rclcpp::NodeOptions & options)
 void RuntimeNode::declare_parameters()
 {
   CartesianExecutionIO::declare_parameters(this);
-  StpikCheckIO::declare_parameters(this);
   declare_if_missing<std::string>(*this, "backend_plugin", "task_priority_kinematic_control/KDLKinematicsBackend");
   declare_if_missing<std::string>(*this, "robot_description", "");
   declare_if_missing<std::string>(*this, "robot_description_source_node", "/robot_state_publisher");
@@ -158,6 +157,7 @@ void RuntimeNode::declare_parameters()
   declare_if_missing<std::string>(*this, "left_arm_command_topic", "/cirtesub/alpha/controller/alpha_left_forward_velocity_controller/commands");
   declare_if_missing<std::string>(*this, "right_arm_command_topic", "/cirtesub/alpha/controller/alpha_right_forward_velocity_controller/commands");
   declare_if_missing<std::vector<std::string>>(*this, "task_ids", {});
+  StpikCheckIO::declare_parameters(this);
   declare_if_missing<double>(*this, "navigator_timeout", 0.5);
   declare_if_missing<double>(*this, "joint_state_timeout", 0.5);
   navigator_timeout_ = get_parameter("navigator_timeout").as_double();

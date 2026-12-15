@@ -35,6 +35,19 @@ public:
     for (const auto & [name, member] : PostureCostOptions::parameters) {
       scalar(std::string("posture.") + name, PostureCostOptions{}.*member);
     }
+    if (node->has_parameter("task_ids")) {
+      rcl_interfaces::msg::ParameterDescriptor optional_weight;
+      optional_weight.dynamic_typing = true;
+      const auto task_ids = node->get_parameter("task_ids").as_string_array();
+      for (const auto & id : task_ids) {
+        for (const auto & entry : PostureCostOptions::task_parameters) {
+          const std::string name = std::string("posture.") + entry.first + "." + id;
+          if (!node->has_parameter(name)) {
+            node->declare_parameter(name, rclcpp::ParameterValue{}, optional_weight);
+          }
+        }
+      }
+    }
     scalar("stpik.dt", 0.05); scalar("stpik.screening_dt", 0.2); scalar("stpik.stall_window", 1.0);
     scalar("stpik.min_position_progress", 0.0001); scalar("stpik.min_orientation_progress", 0.001);
     scalar("stpik.numerical_tolerance", 1e-6); scalar("stpik.singular_value_tolerance", 1e-6);
@@ -53,6 +66,16 @@ public:
     StpikOptions out;
     for (const auto & [name, member] : PostureCostOptions::parameters) {
       out.cost.*member = node->get_parameter(std::string("posture.") + name).as_double();
+    }
+    for (const auto & [name, member] : PostureCostOptions::task_parameters) {
+      std::map<std::string, rclcpp::Parameter> weights;
+      node->get_node_parameters_interface()->get_parameters_by_prefix(
+        std::string("posture.") + name, weights);
+      for (const auto & [id, weight] : weights) {
+        if (weight.get_type() != rclcpp::ParameterType::PARAMETER_NOT_SET) {
+          (out.cost.*member).emplace(id, weight.as_double());
+        }
+      }
     }
     out.dt = node->get_parameter("stpik.dt").as_double();
     out.screening_dt = node->get_parameter("stpik.screening_dt").as_double();

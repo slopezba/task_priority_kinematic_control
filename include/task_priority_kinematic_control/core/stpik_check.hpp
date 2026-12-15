@@ -18,6 +18,7 @@ namespace task_priority_kinematic_control
 {
 using StpikAction = sura_manipulation_actions::action::CheckCartesianTrajectory;
 class FacingTaskCommon;
+class FacingRollTask;
 
 struct StpikOptions
 {
@@ -108,6 +109,9 @@ public:
   static void bind(TaskBase &, const TaskContext &);
   static bool facing_equality(const FacingTaskCommon &);
   static bool facing_guard(const FacingTaskCommon &, const std::vector<std::string> &);
+  static const FacingRollTask * facing_roll_task(const PostureCost::Tasks &,
+    const std::vector<std::string> & ordered_ids, const std::vector<std::string> & guards);
+  static std::string roll_cost_id(const FacingRollTask *, const std::string & primary_id);
   // Called only on cloned tasks after their update; reads the same safety metrics.
   static bool safety(const TaskBase &, const WholeBodyState &, double tolerance,
     StpikAction::Result &);

@@ -427,7 +427,10 @@ private:
     auto probe = clone();
     if (facing_) {prepare_tasks(probe.tasks, *probe.model, goal_);}
     const auto violate = [&](double amount) {out.violation += std::max(0.0, amount);};
-    PostureCost cost(simulation_.cost, cost_origin_, probe.tasks, probe.model->active_base_dofs());
+    const auto roll_id = facing_ ? StpikTaskAccess::roll_cost_id(
+      StpikTaskAccess::facing_roll_task(probe.tasks, goal_.facing_tasks, goal_.facing_guard_tasks),
+      goal_.task_id) : "";
+    PostureCost cost(simulation_.cost, cost_origin_, probe.tasks, probe.model->active_base_dofs(), roll_id);
     std::vector<TaskComputation> computations(probe.tasks.size());
     for (size_t i = 0; i < computations.size(); ++i) {
       probe.tasks[i]->prepare_computation(computations[i]);

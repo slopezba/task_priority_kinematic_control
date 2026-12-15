@@ -1,18 +1,48 @@
 #include "task_priority_kinematic_control/core/posture_cost.hpp"
 
 #include "task_priority_kinematic_control/core/stpik_check.hpp"
-#include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
-#include "task_priority_kinematic_control/tasks/joint_limits_task.hpp"
-#include "task_priority_kinematic_control/tasks/self_collision_avoidance_task.hpp"
-#include "task_priority_kinematic_control/tasks/stabilize_limits_task.hpp"
 #include <algorithm>
 #include <cmath>
 
 namespace task_priority_kinematic_control
 {
+namespace
+{
+double task_weight(const PostureCostOptions::TaskWeights & weights,
+  std::string_view task_id, double fallback)
+{
+  const auto it = weights.find(task_id);
+  return it == weights.end() ? fallback : it->second;
+}
+}
+
+PostureCostOptions::Weights PostureCostOptions::weights(std::string_view task_id) const
+{
+  static constexpr std::pair<std::string_view, double PostureCostOptions::*> defaults[] = {
+    {"joint_limits", &PostureCostOptions::joints},
+    {"stabilize_limits", &PostureCostOptions::stabilize},
+    {"self_collision_avoidance", &PostureCostOptions::collision},
+    {"Facing_distance", &PostureCostOptions::facing_distance},
+    {"Facing_max_distance", &PostureCostOptions::facing_distance},
+    {"Facing_roll", &PostureCostOptions::facing_roll}};
+  const auto fallback = std::find_if(std::begin(defaults), std::end(defaults),
+    [task_id](const auto & entry) {return entry.first == task_id;});
+  return {
+    task_weight(task_weights, task_id, fallback == std::end(defaults) ? 1.0 : this->*fallback->second),
+    task_weight(task_activation_weights, task_id, activation_time),
+    task_weight(task_preferred_margin_weights, task_id, preferred_margin)};
+}
+
+double PostureCostOptions::roll_weight(std::string_view task_id) const
+{
+  return task_weight(task_weights, task_id, facing_roll);
+}
+
 PostureCost::PostureCost(const PostureCostOptions & options, const WholeBodyState & origin,
-  const Tasks & tasks, const std::vector<int> & base_axes)
-: options_(options), origin_(origin), base_axes_(base_axes),
+  const Tasks & tasks, const std::vector<int> & base_axes, std::string_view roll_task_id)
+: movement_(options.movement), tilt_(options.tilt), translation_scale_(options.translation_scale),
+  roll_weight_(options.roll_weight(roll_task_id)), origin_(origin), base_axes_(base_axes),
+  roll_index_(tasks.size()),
   joint_scale_(Eigen::VectorXd::Ones(origin.joint_positions.size())),
   gradient_(Eigen::RowVectorXd::Zero(base_axes.size() + origin.joint_positions.size())),
   risk_gradient_(gradient_.size())
@@ -21,40 +51,50 @@ PostureCost::PostureCost(const PostureCostOptions & options, const WholeBodyStat
   if (StpikTaskAccess::joint_bounds(tasks, lower, upper) && lower.size() == joint_scale_.size()) {
     joint_scale_ = (upper - lower).cwiseInverse();
   }
+  tasks_.reserve(tasks.size());
   for (const auto & task : tasks) {
-    double weight = 1.0;
-    if (dynamic_cast<JointLimitsTask *>(task.get())) {weight = options_.joints;}
-    else if (dynamic_cast<StabilizeLimitsTask *>(task.get())) {weight = options_.stabilize;}
-    else if (dynamic_cast<SelfCollisionAvoidanceTask *>(task.get())) {weight = options_.collision;}
-    else if (dynamic_cast<FacingDistanceTask *>(task.get())) {weight = options_.facing_distance;}
-    else if (dynamic_cast<FacingRollTask *>(task.get())) {weight = options_.facing_roll;}
-    tasks_.push_back({task.get(), weight});
+    const auto id = task->id();
+    if (id == roll_task_id) {roll_index_ = tasks_.size();}
+    tasks_.push_back({task.get(), options.weights(id)});
   }
 }
 
+std::string PostureCost::task_id(size_t index) const
+{
+  return tasks_[index].task->id();
+}
+
+bool PostureCost::task_enabled(size_t index) const
+{
+  return tasks_[index].task->enabled();
+}
+
 PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double roll_error,
-  const Eigen::RowVectorXd * roll_gradient, const Residual & linearize, double activation_duration)
+  const Eigen::RowVectorXd * roll_gradient, const Residual & linearize, double activation_duration,
+  Sample * task_samples)
 {
   Sample sample;
   const auto add = [&](double value, double weight, const auto & gradient) {
       sample.cost += weight * value * value;
       if (linearize && weight > 0.0) {linearize(value, weight, gradient);}
     };
-  const double activation_weight = options_.activation_time * activation_duration;
-  double deficit_weight = 0.0;
+  Sample task_sample;
+  const PostureCostOptions::Weights * weights = nullptr;
   const auto score_margin = [&](double deficit, const auto & row) {
       if (!(deficit > 0.0) || !std::isfinite(deficit)) {return;}
       const double inside = std::max(0.0, deficit - 1.0);
       // The smoothstep spans one activation-to-release width, centered at activation.
       const double x = std::clamp(deficit - 0.5, 0.0, 1.0);
       const double activation = x * x * (3.0 - 2.0 * x);
-      const double risk = deficit_weight * inside * inside + options_.preferred_margin * deficit * deficit +
+      const double activation_weight = weights->activation_time * activation_duration;
+      const double risk = weights->margin * inside * inside + weights->preferred_margin * deficit * deficit +
         activation_weight * activation;
-      sample.activation += activation;
-      sample.cost += risk;
+      task_sample.activation += activation;
+      task_sample.activation_cost_rate += weights->activation_time * activation;
+      task_sample.cost += risk;
       if (risk > 0.0 && linearize) {
         const double residual = std::sqrt(risk);
-        const double slope = 2.0 * (deficit_weight * inside + options_.preferred_margin * deficit) +
+        const double slope = 2.0 * (weights->margin * inside + weights->preferred_margin * deficit) +
           6.0 * activation_weight * x * (1.0 - x);
         risk_gradient_.noalias() = (slope / (2.0 * residual)) * row;
         linearize(residual, 1.0, risk_gradient_);
@@ -63,9 +103,15 @@ PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double rol
   const StpikTaskAccess::MarginVisitor visitor = [&score_margin](double deficit, double, const auto & row) {
       score_margin(deficit, row);
     };
-  for (const auto & [task, weight] : tasks_) {
-    deficit_weight = weight;
+  for (size_t i = 0; i < tasks_.size(); ++i) {
+    const auto & [task, task_weights] = tasks_[i];
+    weights = &task_weights;
+    task_sample = {};
     StpikTaskAccess::visit_margins(*task, state, gradient_, bool(linearize), visitor, true);
+    sample.cost += task_sample.cost;
+    sample.activation += task_sample.activation;
+    sample.activation_cost_rate += task_sample.activation_cost_rate;
+    if (task_samples) {task_samples[i] = task_sample;}
   }
 
   const double pitch = state.base_rpy.y(), yaw = state.base_rpy.z();
@@ -78,17 +124,17 @@ PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double rol
     gradient_.setZero();
     for (size_t c = 0; c < base_axes_.size(); ++c) {
       const int dof = base_axes_[c];
-      if (axis < 3) {gradient_(c) = dof == axis ? 1.0 / options_.translation_scale : 0.0;}
+      if (axis < 3) {gradient_(c) = dof == axis ? 1.0 / translation_scale_ : 0.0;}
       else if (dof >= 3) {gradient_(c) = euler_rates(axis - 3, dof - 3);}
     }
     if (axis < 3) {
-      add((state.base_position(axis) - origin_.base_position(axis)) / options_.translation_scale,
-        options_.movement, gradient_);
+      add((state.base_position(axis) - origin_.base_position(axis)) / translation_scale_,
+        movement_, gradient_);
     } else {
       const double delta = std::remainder(state.base_rpy(axis - 3) - origin_.base_rpy(axis - 3),
         2.0 * std::acos(-1.0));
-      add(delta, options_.movement, gradient_);
-      if (axis < 5) {add(state.base_rpy(axis - 3), options_.tilt, gradient_);}
+      add(delta, movement_, gradient_);
+      if (axis < 5) {add(state.base_rpy(axis - 3), tilt_, gradient_);}
     }
   }
   gradient_.setZero();
@@ -96,11 +142,15 @@ PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double rol
     const auto c = base_axes_.size() + j;
     gradient_(c) = joint_scale_(j);
     add((state.joint_positions(j) - origin_.joint_positions(j)) * joint_scale_(j),
-      options_.movement, gradient_);
+      movement_, gradient_);
     gradient_(c) = 0.0;
   }
-  if (roll_gradient) {add(roll_error, options_.facing_roll, *roll_gradient);}
-  else {sample.cost += options_.facing_roll * roll_error * roll_error;}
+  const double roll_cost = roll_weight_ * roll_error * roll_error;
+  sample.cost += roll_cost;
+  if (roll_gradient && linearize && roll_weight_ > 0.0) {
+    linearize(roll_error, roll_weight_, *roll_gradient);
+  }
+  if (task_samples && roll_index_ < tasks_.size()) {task_samples[roll_index_].cost += roll_cost;}
   return sample;
 }
 }  // namespace task_priority_kinematic_control

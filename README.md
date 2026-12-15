@@ -1220,11 +1220,29 @@ inclinación, roll en facing y proximidad a los límites. Cada margen aporta una
 penalización cuadrática al superar su umbral de activación. En autocolisión se usa
 `activation_distance` para el coste suave y `safe_distance` para la validación dura.
 La referencia de desplazamiento es la configuración medida y
-`posture.translation_scale` normaliza la traslación de la base. Los pesos se
-configuran bajo `posture.*_weight`; un peso cero desactiva ese término.
+`posture.translation_scale` normaliza la traslación de la base. El controlador lee
+los pesos por ID de tarea en cada solicitud de planificación.
+
+- `posture.task_weights.<id>` pondera el déficit a partir de la activación y el error
+  geométrico de roll en facing. El valor general es 1.0. Para los IDs habituales
+  `joint_limits`, `stabilize_limits`, `self_collision_avoidance`, `Facing_roll`,
+  `Facing_distance` y `Facing_max_distance` siguen disponibles los pesos globales
+  correspondientes como valores por defecto.
+- `posture.task_activation_weights.<id>` pondera los fila-segundos de activación
+  suave. Por defecto usa `posture.activation_time_weight` (0.01).
+- `posture.task_preferred_margin_weights.<id>` pondera el déficit desde el umbral
+  de liberación. Por defecto usa `posture.preferred_margin_weight` (0.1).
+
+Un peso cero elimina el término correspondiente del coste y mantiene la medición
+de activación. En las tareas radiales de posición y orientación el déficit se
+normaliza entre los umbrales de liberación y activación del controlador, incluida
+la tolerancia `eps` de liberación.
 
 El resultado indica el nivel usado, la razón del fallback cuando corresponde, el
 coste, la separación mínima entre cápsulas o planos y las activaciones por tarea.
+`task_costs` recoge el coste y los fila-segundos de cada tarea habilitada. La
+propuesta incluye también `incumbent_task_costs` para el plan de referencia usado
+en la comparación de la última mejora aceptada.
 Cada activación cuenta una entrada en el estado activo, incluida una tarea activa
 en la primera muestra.
 
