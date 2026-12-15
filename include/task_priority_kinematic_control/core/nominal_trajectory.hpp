@@ -10,7 +10,7 @@
 
 namespace task_priority_kinematic_control
 {
-// Fixed-start SQP from a STPIK rollout, with validation of every admitted result. Knots are ordered as
+// SQP from a STPIK rollout, with validation of every admitted result. Knots are ordered as
 // [world xyz, ZYX roll/pitch/yaw, controller joints].
 struct NominalOptions
 {
@@ -34,6 +34,7 @@ struct NominalPlan
 {
   std::vector<double> times, progress;
   std::vector<Eigen::VectorXd> knots;
+  std::vector<WholeBodyState> start_path;
   trajectory_msgs::msg::JointTrajectory joints;
   trajectory_msgs::msg::MultiDOFJointTrajectory base;
   sura_manipulation_actions::msg::FacingPath facing_path;
@@ -53,6 +54,9 @@ NominalPlan optimize_nominal_trajectory(
   const NominalOptions & options, const StpikCheck::Canceled & canceled,
   const NominalFeedback & feedback, const WholeBodyState * cost_origin = nullptr,
   const NominalValidation & validate = {}, std::optional<double> incumbent_cost = std::nullopt);
+NominalPlan optimize_nominal_trajectory(
+  const PosturePlan &, const NominalOptions &, const StpikCheck::Canceled &,
+  const NominalFeedback &);
 
 // Tracking request of `goal` carrying the nominal for robot_nominal.
 StpikAction::Goal nominal_tracking_goal(const Preparation::Goal & goal, const NominalPlan & plan);

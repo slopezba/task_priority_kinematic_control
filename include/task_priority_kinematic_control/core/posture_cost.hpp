@@ -65,8 +65,10 @@ public:
   Sample sample(const WholeBodyState &, double roll_error = 0.0,
     const Eigen::RowVectorXd * roll_gradient = nullptr, const Residual & linearize = {},
     double activation_duration = 1.0, Sample * task_samples = nullptr);
+  double movement(const WholeBodyState &, const Residual & linearize = {});
 
 private:
+  double displacement(const WholeBodyState &, const Residual &, bool include_tilt);
   struct WeightedTask {const TaskBase * task; PostureCostOptions::Weights weights;};
   double movement_, tilt_, translation_scale_, roll_weight_;
   const WholeBodyState & origin_;

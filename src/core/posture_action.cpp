@@ -31,6 +31,12 @@ PostureAction::PostureAction(
     const auto key = std::string("posture.") + name;
     if (!node_->has_parameter(key)) {node_->declare_parameter(key, value);}
   }
+  for (const auto & [name, value] : {std::pair{"samples", PostureOptions{}.samples},
+      {"refine_best", PostureOptions{}.refine_best}})
+  {
+    const auto key = std::string("posture.ip.") + name;
+    if (!node_->has_parameter(key)) {node_->declare_parameter(key, static_cast<int64_t>(value));}
+  }
   for (const auto & pair:std::vector<std::pair<std::string, double>>{
       {"knot_dt", 0.25}, {"max_knots", 60}, {"iterations", 8},
       {"trust_position", 0.08}, {"trust_angle", 0.15}, {"trust_joint", 0.3},
@@ -97,6 +103,16 @@ PostureOptions PostureAction::settings() const
   {throw std::runtime_error("Invalid posture screening counts");}
   options.screening_stride = static_cast<unsigned>(stride);
   options.max_candidates = static_cast<unsigned>(candidates);
+  const auto count = [&](const char * name) {
+      const auto key = std::string("posture.ip.") + name;
+      const auto n = node_->get_parameter(key).as_int();
+      if (n < 0 || n > std::numeric_limits<unsigned>::max()) {
+        throw std::runtime_error("Invalid " + key);
+      }
+      return static_cast<unsigned>(n);
+    };
+  options.samples = count("samples");
+  options.refine_best = count("refine_best");
   return options;
 }
 NominalOptions PostureAction::nominal_settings() const
@@ -213,20 +229,34 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         try {
           auto options = nominal_settings();
           options.budget = std::max(0.0, remaining());
-          const auto validate = [&](const NominalPlan & candidate, const StpikOptions & simulation,
-              const StpikCheck::Canceled & stop, const StpikCheck::Observer & observe) {
-              PosturePlan trial = p;
-              trial.simulation = simulation;
-              const auto continuation = nominal_tracking_goal(g, candidate);
-              return recheck_posture(trial, stop, nullptr, &continuation, observe);
-            };
-          auto nominal = optimize_nominal_trajectory(posture_snapshot(p), g, p.simulation, options,
-            canceled, [&](const std::string & stage) {feedback(stage);},
-            &p.snapshot.initial_state, validate, p.summary.cost);
+          auto nominal = optimize_nominal_trajectory(p, options, canceled,
+            [&](const std::string & stage) {feedback(stage);});
           if (!nominal.joints.points.empty() && nominal.cost < p.summary.cost) {
+            PosturePlan transition;
+            transition.snapshot = p.snapshot;
+            transition.request = p.request;
+            transition.options = p.options;
+            transition.simulation = p.simulation;
+            set_posture_path(transition, nominal.start_path);
+            describe_posture(transition);
+            r->proposal.configuration = transition.summary.configuration;
+            r->proposal.transition_movement_cost = transition_movement_cost(transition);
+            auto same_start = p.options;
+            same_start.position_tolerance = same_start.orientation_tolerance =
+              same_start.joint_tolerance = p.simulation.numerical_tolerance;
+            if (!posture_reached(transition.target, p.target, same_start))
+            {
+              r->proposal.start_posture_source = transition.move ? "wt_free_start" : "measured";
+            }
+            if (facing) {
+              const auto check = facing_posture_check_goal(transition);
+              r->transition_joints = check.transition_joints;
+              r->transition_base = check.transition_base;
+            }
             r->proposal.incumbent_task_costs = p.summary.task_costs;
             sura_manipulation_actions::copyStpikMetrics(nominal.validation, r->proposal);
             r->proposal.level = "wt";
+            r->proposal.kept_reason.clear();
             fill_nominal(nominal, *r);
             nominal_ = std::move(nominal);
           } else {
@@ -255,7 +285,8 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         }
         const auto origin = plan.snapshot.initial_state;
         plan.snapshot = std::move(actual);
-        if (!plan.move) {plan.target = plan.snapshot.initial_state;}
+        set_posture_path(plan, g.full_trajectory ? nominal_->start_path : std::move(plan.path));
+        if (plan.move) {plan.path.front() = plan.snapshot.initial_state;}
         const auto goal = g.full_trajectory ? nominal_tracking_goal(plan.request, *nominal_) :
           posture_tracking_goal(plan.request);
         const auto report = recheck_posture(plan, [&] {return canceled() || remaining() <= 0.0;}, &origin, &goal);
@@ -307,9 +338,16 @@ void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled
   try {
     const auto tasks = manager_.tasks();
     auto validate_tasks = validate_posture_hierarchy(
-      tasks, p.request.task_id, p.simulation.numerical_tolerance, p.options.equality_tolerance);
-    validate_tasks(manager_.computations());
+      tasks, posture_boundary(tasks, p.request.task_id),
+      p.simulation.numerical_tolerance, p.options.equality_tolerance);
     const auto commands = prepare_tasks(tasks, *model_, p.request);
+    PostureReferenceWorkspace workspace(state_.joint_positions.size());
+    posture_path_reference(commands, p, 0.0, workspace);
+    std::vector<TaskComputation> initial(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i) {tasks[i]->prepare_computation(initial[i]);}
+    backend_->update(state_);
+    TaskManager::update_tasks_into(tasks, initial, state_, *backend_);
+    validate_tasks(initial);
     TaskBase * pose_task = nullptr;
     for (const auto & task : tasks) {if (task->id() == p.request.task_id) {pose_task = task.get(); break;}}
     if (!pose_task) {throw std::runtime_error("Pose task unavailable during posture application");}
@@ -338,12 +376,12 @@ void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled
         }
       }
       try {
-        validate_tasks(manager_.computations());
+        if (time > 0.0) {validate_tasks(manager_.computations());}
       } catch (const std::runtime_error & error) {
         throw std::runtime_error(
                 "Posture application at t=" + std::to_string(time) + " s: " + error.what());
       }
-      posture_path_reference(commands, p, time);
+      posture_path_reference(commands, p, time, workspace);
       if (time >= p.options.duration + p.options.settle) {
         if (!posture_reached(state_, p.target, p.options)) {
           throw std::runtime_error("Posture settling timeout");

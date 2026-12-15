@@ -419,6 +419,13 @@ StpikAction::Result run_facing(
   const double duration = geometric ? timing.duration() : times.back();
   double path_start = 0.0;
   bool transitioning = has_transition;
+  std::optional<PostureCost> transition_cost;
+  if (has_transition) {
+    transition_cost.emplace(options.cost, cost_origin ? *cost_origin : snapshot.initial_state,
+      snapshot.tasks, snapshot.model->active_base_dofs());
+  }
+  auto transition_target = state;
+  double movement_cost = 0.0;
   const auto ramp = facing::rampFromMessage(goal.facing_path);
   facing::FacingTracking checker(tracking_parameters, ramp, path_tolerance, goal_tolerance,
     duration + goal.goal_time_tolerance, roll_band, options.numerical_tolerance);
@@ -476,6 +483,10 @@ StpikAction::Result run_facing(
           std::abs(sample.joints(transition_columns[j]) - state.joint_positions(j)));
       }
       if (time >= transition.duration() && deviation <= goal.transition_joint_tolerance) {
+        for (Eigen::Index j = 0; j < joint_target.size(); ++j) {
+          transition_target.joint_positions(j) = sample.joints(transition_columns[j]);
+        }
+        movement_cost = transition_cost->movement(transition_target);
         transitioning = false;
         if (geometric) {secondary->clear_reference();}
         path_start = time;
@@ -591,6 +602,7 @@ StpikAction::Result run_facing(
     const auto rows = facing::evaluate(left.pose, right.pose, {}, {},
       left_goal, right_goal, transitioning ? held : path.sample(s), primary->min_distance());
     metrics.sample(out, state, computations, time, rows.roll_valid ? rows.error(4) : 0.0, !transitioning);
+    out.cost += movement_cost;
     if (predictive) {
       if (rollout->observe_pose) {rollout->observe_pose(time, measured);}
       if (!rows.valid || !rows.error.allFinite()) {

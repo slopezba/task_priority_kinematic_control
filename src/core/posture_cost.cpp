@@ -74,10 +74,6 @@ PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double rol
   Sample * task_samples)
 {
   Sample sample;
-  const auto add = [&](double value, double weight, const auto & gradient) {
-      sample.cost += weight * value * value;
-      if (linearize && weight > 0.0) {linearize(value, weight, gradient);}
-    };
   Sample task_sample;
   const PostureCostOptions::Weights * weights = nullptr;
   const auto score_margin = [&](double deficit, const auto & row) {
@@ -114,6 +110,28 @@ PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double rol
     if (task_samples) {task_samples[i] = task_sample;}
   }
 
+  sample.cost += displacement(state, linearize, true);
+  const double roll_cost = roll_weight_ * roll_error * roll_error;
+  sample.cost += roll_cost;
+  if (roll_gradient && linearize && roll_weight_ > 0.0) {
+    linearize(roll_error, roll_weight_, *roll_gradient);
+  }
+  if (task_samples && roll_index_ < tasks_.size()) {task_samples[roll_index_].cost += roll_cost;}
+  return sample;
+}
+double PostureCost::movement(const WholeBodyState & state, const Residual & linearize)
+{
+  return displacement(state, linearize, false);
+}
+
+double PostureCost::displacement(const WholeBodyState & state, const Residual & linearize,
+  bool include_tilt)
+{
+  double cost = 0.0;
+  const auto add = [&](double value, double weight, const auto & gradient) {
+      cost += weight * value * value;
+      if (linearize && weight > 0.0) {linearize(value, weight, gradient);}
+    };
   const double pitch = state.base_rpy.y(), yaw = state.base_rpy.z();
   Eigen::Matrix3d euler_rates;
   const double cp = std::cos(pitch);
@@ -134,7 +152,7 @@ PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double rol
       const double delta = std::remainder(state.base_rpy(axis - 3) - origin_.base_rpy(axis - 3),
         2.0 * std::acos(-1.0));
       add(delta, movement_, gradient_);
-      if (axis < 5) {add(state.base_rpy(axis - 3), tilt_, gradient_);}
+      if (include_tilt && axis < 5) {add(state.base_rpy(axis - 3), tilt_, gradient_);}
     }
   }
   gradient_.setZero();
@@ -145,12 +163,6 @@ PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double rol
       movement_, gradient_);
     gradient_(c) = 0.0;
   }
-  const double roll_cost = roll_weight_ * roll_error * roll_error;
-  sample.cost += roll_cost;
-  if (roll_gradient && linearize && roll_weight_ > 0.0) {
-    linearize(roll_error, roll_weight_, *roll_gradient);
-  }
-  if (task_samples && roll_index_ < tasks_.size()) {task_samples[roll_index_].cost += roll_cost;}
-  return sample;
+  return cost;
 }
 }  // namespace task_priority_kinematic_control

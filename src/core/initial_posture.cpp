@@ -1,18 +1,22 @@
 #include "task_priority_kinematic_control/core/initial_posture.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
+#include "task_priority_kinematic_control/tasks/joint_limits_task.hpp"
 #include "task_priority_kinematic_control/tasks/joint_nominal_task.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 #include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
+#include "task_priority_kinematic_control/tasks/self_collision_avoidance_task.hpp"
+#include "task_priority_kinematic_control/tasks/stabilize_limits_task.hpp"
 #include "sura_manipulation_actions/cartesian_tracking.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
 #include "sura_manipulation_actions/facing_tracking.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
 #include "sura_manipulation_actions/facing_timing.hpp"
+#include <Eigen/SVD>
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <random>
 #include <sstream>
 
 namespace task_priority_kinematic_control
@@ -54,20 +58,6 @@ std::shared_ptr<TaskBase> find(const TaskList & tasks, const std::string & id)
     }
   }
   throw std::runtime_error("Missing posture task: " + id);
-}
-V coords(const WholeBodyState & s)
-{
-  V v(6 + s.joint_positions.size());
-  v << s.base_position, s.base_rpy, s.joint_positions;
-  return v;
-}
-WholeBodyState with_coordinates(WholeBodyState s, const V & x)
-{
-  s.base_position = x.head<3>();
-  s.base_rpy = x.segment<3>(3);
-  s.joint_positions = x.tail(s.joint_positions.size());
-  s.joint_velocities.setZero();
-  return s;
 }
 StpikAction::Goal tracking(const Preparation::Goal & g)
 {
@@ -130,11 +120,20 @@ TaskList posture_command_tasks(const TaskList & tasks, const std::string & selec
   }
   if (!nominal) {return legacy;}
   TaskList commands{nominal};
+  bool before_nominal = true;
   for (const auto & task : below) {
+    if (task == nominal) {before_nominal = false; continue;}
+    if (before_nominal && task->enabled()) {continue;}
     const auto & sync = nominal->sync_tasks();
     if (std::find(sync.begin(), sync.end(), task->id()) != sync.end()) {commands.push_back(task);}
   }
   return commands;
+}
+
+std::string posture_boundary(const TaskList & tasks, const std::string & selected)
+{
+  const auto nominal = find_robot_nominal_task(tasks);
+  return nominal ? nominal->id() : selected;
 }
 
 TaskList prepare_tasks(const TaskList & tasks, const WholeBodyModel & m, const Preparation::Goal & g)
@@ -164,28 +163,17 @@ TaskList prepare_tasks(const TaskList & tasks, const WholeBodyModel & m, const P
     throw std::runtime_error("Unknown tool frame");
   }
   const auto active = std::dynamic_pointer_cast<PoseTaskCommon>(find(tasks, g.task_id));
-  if (!active || !active->enabled() || !find(tasks, "stabilize")->enabled()) {
-    throw std::runtime_error("Required pose/level tasks unavailable");
-  }
-  for (const auto & id : {"joint_limits", "self_collision_avoidance", "stabilize_limits"}) {
-    if (!find(tasks, id)->enabled()) {
-      throw std::runtime_error(std::string("Required safety task disabled: ") + id);
-    }
+  if (!active || !active->enabled()) {throw std::runtime_error("Required pose task unavailable");}
+  for (const auto & task : tasks) {
+    if (!task->enabled() && (dynamic_cast<JointLimitsTask *>(task.get()) ||
+      dynamic_cast<SelfCollisionAvoidanceTask *>(task.get()) ||
+      dynamic_cast<StabilizeLimitsTask *>(task.get())))
+    {throw std::runtime_error("Required safety task disabled: " + task->id());}
   }
   const auto commands = posture_command_tasks(tasks, g.task_id);
   const auto hold = transform(g.trajectory.start_pose);
   if (!commands.empty()) {
     if (const auto nominal = std::dynamic_pointer_cast<RobotNominalTask>(commands.front())) {
-      // Enabled holds that robot_nominal does not retarget would fight the posture.
-      bool below_selected = false;
-      for (const auto & task : tasks) {
-        if (task->id() == g.task_id) {below_selected = true; continue;}
-        if (!below_selected || !task->enabled() || !legacy_posture_hold(task->id())) {continue;}
-        if (std::find(commands.begin(), commands.end(), task) == commands.end()) {
-          throw std::runtime_error("Posture over robot_nominal: enabled hold " + task->id() +
-            " must be listed in tasks.robot_nominal.sync_tasks");
-        }
-      }
       // Drive the whole body: base x, y, z, yaw and every joint (roll/pitch stay with stabilize).
       std::vector<bool> activation(nominal->rows(), true);
       activation[3] = activation[4] = false;
@@ -226,42 +214,41 @@ TaskList prepare_tasks(const TaskList & tasks, const WholeBodyModel & m, const P
   return commands;
 }
 
+namespace
+{
 void posture_reference(
   const TaskList & commands, const WholeBodyModel & m, const WholeBodyState & start,
-  const WholeBodyState & target, double f, double duration)
+  const WholeBodyState & target, double f, double duration, PostureReferenceWorkspace & workspace)
 {
-  f = std::clamp(f, 0., 1.);
-  // Quintic profile s(f) and its time derivative ds/dt = s'(f) / duration.
-  const double rate = duration > 0. ? 30. * f * f * (1. - f) * (1. - f) / duration : 0.;
-  const V delta = coords(target) - coords(start);
-  f = f * f * f * (10. + f * (-15. + 6. * f));
-  const auto ref = with_coordinates(start, coords(start) + f * delta);
+  const double rate = 30.0 * f * f * (1.0 - f) * (1.0 - f) / duration;
+  f = f * f * f * (10.0 + f * (-15.0 + 6.0 * f));
+  sura_manipulation_actions::BaseCoordinates base_delta, base;
+  base_delta << target.base_position - start.base_position, target.base_rpy - start.base_rpy;
+  base << start.base_position, start.base_rpy;
+  base += f * base_delta;
+  workspace.joints.noalias() = start.joint_positions + f * (target.joint_positions - start.joint_positions);
   if (!commands.empty()) {
     if (const auto nominal = std::dynamic_pointer_cast<RobotNominalTask>(commands.front())) {
-      const V x = coords(ref), velocity = rate * delta;
-      const auto joints = static_cast<Eigen::Index>(ref.joint_positions.size());
-      std::string error;
-      // The commands list holds the sync_tasks, which are retargeted with the reference.
-      if (!apply_robot_nominal_reference(commands, *nominal, x.head<6>(), velocity.head<6>(),
-          x.tail(joints), velocity.tail(joints), error))
-      {
-        throw std::runtime_error("robot_nominal rejected the posture reference: " + error);
-      }
+      workspace.joint_rates.noalias() = rate * (target.joint_positions - start.joint_positions);
+      if (!apply_robot_nominal_reference(commands, *nominal, base, rate * base_delta,
+          workspace.joints, workspace.joint_rates, workspace.error))
+      {throw std::runtime_error("robot_nominal rejected the posture reference: " + workspace.error);}
       return;
     }
   }
   for (const auto & task : commands) {
-    if (auto base = std::dynamic_pointer_cast<FramePoseTask>(task)) {
-      base->capture_measured_target(pose_math::base_pose_from_state(ref));
+    if (auto hold = std::dynamic_pointer_cast<FramePoseTask>(task)) {
+      hold->capture_measured_target(sura_manipulation_actions::basePose(base));
     } else {
       const auto & names =
         task->id() == "left_arm_nominal" ? m.left_arm_joints() : m.right_arm_joints();
-      std::vector<double> values;
-      std::string error;
+      workspace.legacy_target.clear();
       for (const auto & name : names) {
-        values.push_back(ref.joint_positions(m.joint_index(name)));
+        workspace.legacy_target.push_back(workspace.joints(m.joint_index(name)));
       }
-      if (!task->set_joint_target(values, error)) {throw std::runtime_error(error);}
+      if (!task->set_joint_target(workspace.legacy_target, workspace.error)) {
+        throw std::runtime_error(workspace.error);
+      }
     }
   }
 }
@@ -282,8 +269,6 @@ void restore_posture_commands(const TaskList & commands, const TaskList & origin
   }
 }
 
-namespace
-{
 void check_region(
   const TaskBase & task, const PostureRegion & region, double numerical_tolerance)
 {
@@ -298,6 +283,67 @@ void check_region(
     }
   }
 }
+// Region rows use the full masked error even when their set-based controller row releases.
+class FrozenRows
+{
+public:
+  FrozenRows(const TaskList & tasks, size_t count)
+  : tasks_(tasks.begin(), tasks.begin() + count), rows_(count), initial_(count), regions_(count),
+    frozen_(count, false), has_region_(count, false) {}
+
+  double update(const std::vector<TaskComputation> & computations, bool linearize)
+  {
+    double drift = 0.0;
+    for (size_t i = 0; i < tasks_.size(); ++i) {
+      const auto & input = computations[i];
+      auto & row = rows_[i];
+      auto & region = regions_[i];
+      if (!initialized_ && tasks_[i]->enabled()) {
+        has_region_[i] = StpikTaskAccess::posture_region(*tasks_[i], region, true);
+        frozen_[i] = has_region_[i] ? (region.always_active || input.active) :
+          (input.active && !input.structural_zero_rows);
+        if (frozen_[i]) {initial_[i] = has_region_[i] ? region.error : input.error;}
+      } else if (has_region_[i]) {
+        StpikTaskAccess::posture_region(*tasks_[i], region, true);
+      }
+      if (!frozen_[i]) {continue;}
+      const auto & error = has_region_[i] ? region.error : input.error;
+      if ((!has_region_[i] && !input.active) || error.size() != initial_[i].size() || !error.allFinite()) {
+        return std::numeric_limits<double>::infinity();
+      }
+      row.desired_velocity = error - initial_[i];
+      row.active = true;
+      if (linearize) {row.jacobian = has_region_[i] ? region.jacobian : input.jacobian;}
+      drift = std::max(drift, row.desired_velocity.lpNorm<Eigen::Infinity>());
+    }
+    initialized_ = true;
+    return drift;
+  }
+
+  void check(const std::vector<TaskComputation> & computations, double tolerance, double numerical_tolerance)
+  {
+    const double drift = update(computations, false);
+    for (size_t i = 0; i < tasks_.size(); ++i) {
+      if (has_region_[i] && !regions_[i].always_active) {
+        check_region(*tasks_[i], regions_[i], numerical_tolerance);
+      }
+      if (rows_[i].active && rows_[i].desired_velocity.lpNorm<Eigen::Infinity>() > tolerance) {
+        throw std::runtime_error("Transition tracking tolerance exceeded for " + tasks_[i]->id());
+      }
+    }
+    if (!std::isfinite(drift)) {throw std::runtime_error("A frozen transition task became unavailable");}
+  }
+
+  const std::vector<TaskComputation> & rows() const {return rows_;}
+
+private:
+  TaskList tasks_;
+  std::vector<TaskComputation> rows_;
+  std::vector<V> initial_;
+  std::vector<PostureRegion> regions_;
+  std::vector<bool> frozen_, has_region_;
+  bool initialized_ = false;
+};
 }
 
 StpikCheck::ValidateTasks validate_posture_hierarchy(
@@ -306,40 +352,9 @@ StpikCheck::ValidateTasks validate_posture_hierarchy(
   const auto end = std::find_if(tasks.begin(), tasks.end(), [&](const auto & task) {
     return task->id() == selected;
   });
-  TaskList higher(tasks.begin(), end);
-  return [higher = std::move(higher), numerical_tolerance, equality_tolerance, initial = std::vector<V>{}](
+  return [rows = FrozenRows(tasks, end - tasks.begin()), numerical_tolerance, equality_tolerance](
       const std::vector<TaskComputation> & computations) mutable {
-      const bool first = initial.empty();
-      if (first) {initial.resize(higher.size());}
-      for (size_t i = 0; i < higher.size(); ++i) {
-        const auto & task = *higher[i];
-        if (!task.enabled()) {continue;}
-        PostureRegion region;
-        if (StpikTaskAccess::posture_region(task, region)) {
-          if (region.always_active) {
-            if (first) {initial[i] = region.error;}
-            region.limit(0) = std::max(equality_tolerance, initial[i].norm());
-          }
-          check_region(task, region, numerical_tolerance);
-          continue;
-        }
-        const auto & computation = computations.at(i);
-        if (!computation.active || computation.structural_zero_rows) {continue;}
-        const V error = computation.error.cwiseAbs();
-        if (first) {initial[i] = error;}
-        for (Eigen::Index row = 0; row < error.size(); ++row) {
-          // Allow the existing tracking error to settle without requiring a perfect
-          // starting measurement or allowing the nominal motion to worsen it.
-          const double start_error = row < initial[i].size() ? initial[i](row) : 0.0;
-          const double limit = std::max(equality_tolerance, start_error) + numerical_tolerance;
-          if (!std::isfinite(error(row)) || error(row) > limit) {
-            std::ostringstream detail;
-            detail << "Higher-priority task " << task.id() << " exceeded tracking tolerance"
-                   << " on row " << row << "; measured=" << error(row) << "; limit=" << limit;
-            throw std::runtime_error(detail.str());
-          }
-        }
-      }
+      rows.check(computations, equality_tolerance + numerical_tolerance, numerical_tolerance);
     };
 }
 
@@ -386,12 +401,10 @@ struct FacingGeometry
       !task->side_state(backend, Side::Right, b, error))
     {throw std::runtime_error(error);}
   }
-
-
 };
 
 // Apply a spatial increment in the controller's active coordinates.
-void increment(const WholeBodyModel & model, const V & delta, double step, WholeBodyState & state)
+void increment_state(const WholeBodyModel & model, const V & delta, double step, WholeBodyState & state)
 {
   Eigen::Matrix<double, 6, 1> base = Eigen::Matrix<double, 6, 1>::Zero();
   const auto & axes = model.active_base_dofs();
@@ -407,13 +420,194 @@ void increment(const WholeBodyModel & model, const V & delta, double step, Whole
 }
 }  // namespace
 
-void posture_path_reference(const TaskList & commands, const PosturePlan & plan, double time)
+struct StartPostureSpace::Impl
+{
+  explicit Impl(const PosturePlan & plan)
+  : probe(StpikTaskAccess::clone(plan.snapshot)), options(plan.options), simulation(plan.simulation),
+    rows(probe.tasks, count(probe.tasks, plan.request.task_id)), computations(probe.tasks.size())
+  {
+    if (!probe.unavailable_reason.empty()) {throw std::runtime_error(probe.unavailable_reason);}
+    const auto time = probe.captured;
+    const TaskContext context{probe.model, probe.backend, {}, [time] {return time;}};
+    for (const auto & task : probe.tasks) {StpikTaskAccess::bind(*task, context);}
+    const auto & goal = plan.request;
+    const bool facing = !goal.facing_path.points.empty();
+    const auto commands = prepare_tasks(probe.tasks, *probe.model, goal);
+    if (facing) {
+      const auto nominal = find_robot_nominal_task(probe.tasks);
+      if (!nominal) {throw std::runtime_error("Facing posture requires RobotNominalTask");}
+      nominal->set_enabled(true);
+      const FacingGeometry geometry(probe.tasks, goal);
+      const auto reference = facing::referenceMessage(geometry.left, geometry.right, geometry.path, 0.0, 0.0);
+      std::vector<std::string> followers;
+      followers.reserve(commands.size());
+      for (const auto & task : commands) {followers.push_back(task->id());}
+      const auto & state = probe.initial_state;
+      RobotNominalTask::Coordinates base;
+      base << state.base_position, state.base_rpy;
+      std::vector<bool> mask(nominal->rows(), true);
+      std::fill_n(mask.begin(), base.size(), false);
+      std::string reason;
+      if (!nominal->set_reference(base, RobotNominalTask::Coordinates::Zero(), state.joint_positions,
+          V::Zero(state.joint_positions.size()), reason, mask) ||
+        !nominal->set_facing_transition(probe.tasks, followers, reference, reason))
+      {throw std::runtime_error(reason);}
+    }
+    if (!StpikTaskAccess::joint_bounds(probe.tasks, lower, upper) ||
+      lower.size() != probe.initial_state.joint_positions.size())
+    {throw std::runtime_error("Start posture optimization requires finite joint limits");}
+    for (size_t i = 0; i < computations.size(); ++i) {
+      probe.tasks[i]->prepare_computation(computations[i]);
+    }
+    regions.resize(probe.tasks.size());
+    locked = facing || !options.move_base || simulation.fixed_base ? probe.model->base_dofs() : 0;
+  }
+
+  static size_t count(const TaskList & tasks, const std::string & selected)
+  {
+    const auto task = std::find_if(tasks.begin(), tasks.end(), [&](const auto & t) {return t->id() == selected;});
+    const auto nominal = find_robot_nominal_task(tasks);
+    const auto end = nominal ? std::find(tasks.begin(), tasks.end(), nominal) : tasks.end();
+    if (task >= end) {throw std::runtime_error("Posture command must follow " + selected);}
+    return nominal ? end - tasks.begin() : task - tasks.begin() + 1;
+  }
+
+  void linearize()
+  {
+    Eigen::Index i = 0;
+    for (const auto & row : rows.rows()) {
+      if (!row.active) {continue;}
+      jacobian.middleRows(i, row.jacobian.rows()) = row.jacobian;
+      residual.segment(i, row.jacobian.rows()) = row.desired_velocity;
+      i += row.jacobian.rows();
+    }
+    jacobian.leftCols(locked).setZero();
+    if (jacobian.rows()) {
+      svd.compute(jacobian, Eigen::ComputeThinU | Eigen::ComputeThinV);
+      svd.setThreshold(simulation.singular_value_tolerance);
+    }
+  }
+
+  StpikSnapshot probe;
+  PostureOptions options;
+  StpikOptions simulation;
+  FrozenRows rows;
+  std::vector<TaskComputation> computations;
+  std::vector<PostureRegion> regions;
+  V lower, upper;
+  StpikAction::Result safety;
+  Eigen::MatrixXd jacobian, projector;
+  Eigen::JacobiSVD<Eigen::MatrixXd> svd;
+  V residual, coefficients, correction;
+  size_t locked = 0;
+};
+
+StartPostureSpace::StartPostureSpace(const PosturePlan & plan) : impl_(std::make_unique<Impl>(plan))
+{
+  if (!std::isfinite(update(plan.snapshot.initial_state))) {
+    throw std::runtime_error("Cannot evaluate frozen start posture");
+  }
+  auto & s = *impl_;
+  Eigen::Index rows = 0;
+  for (const auto & task : equalities()) {
+    if (task.active) {rows += task.jacobian.rows();}
+  }
+  const Eigen::Index dofs = s.probe.model->total_dofs();
+  s.jacobian.resize(rows, dofs);
+  s.residual.resize(rows);
+  s.projector.resize(dofs, dofs);
+  s.correction.resize(dofs);
+  s.coefficients.resize(std::min(rows, dofs));
+}
+StartPostureSpace::~StartPostureSpace() = default;
+const TaskList & StartPostureSpace::tasks() const {return impl_->probe.tasks;}
+const std::vector<TaskComputation> & StartPostureSpace::equalities() const {return impl_->rows.rows();}
+const KinematicsBackend & StartPostureSpace::backend() const {return *impl_->probe.backend;}
+size_t StartPostureSpace::locked_base_dofs() const {return impl_->locked;}
+
+double StartPostureSpace::update(const WholeBodyState & state)
+{
+  auto & s = *impl_;
+  s.probe.backend->update(state);
+  TaskManager::update_tasks_into(s.probe.tasks, s.computations, state, *s.probe.backend);
+  return s.rows.update(s.computations, true);
+}
+
+const Eigen::MatrixXd & StartPostureSpace::projector()
+{
+  auto & s = *impl_;
+  s.linearize();
+  s.projector.setIdentity();
+  if (s.jacobian.rows()) {
+    const auto normal = s.svd.matrixV().leftCols(s.svd.rank());
+    s.projector.noalias() -= normal * normal.transpose();
+  }
+  s.projector.leftCols(s.locked).setZero();
+  s.projector.topRows(s.locked).setZero();
+  return s.projector;
+}
+
+bool StartPostureSpace::feasible(const WholeBodyState & state)
+{
+  auto & s = *impl_;
+  if ((state.joint_positions.array() < s.lower.array()).any() ||
+    (state.joint_positions.array() > s.upper.array()).any()) {return false;}
+  for (size_t i = 0; i < s.probe.tasks.size(); ++i) {
+    const auto & task = *s.probe.tasks[i];
+    if (!StpikTaskAccess::safety(task, state, s.simulation.numerical_tolerance, s.safety)) {return false;}
+    auto & region = s.regions[i];
+    if (task.enabled() && StpikTaskAccess::posture_region(task, region) && !region.always_active) {
+      try {check_region(task, region, s.simulation.numerical_tolerance);}
+      catch (const std::runtime_error &) {return false;}
+    }
+  }
+  return true;
+}
+
+bool StartPostureSpace::project(WholeBodyState & state)
+{
+  auto & s = *impl_;
+  const double drift = std::min(s.options.nullspace_tolerance, s.simulation.singular_value_tolerance);
+  double error = update(state);
+  for (int i = 0; i < s.options.correction_iterations && std::isfinite(error) && error > drift; ++i) {
+    s.linearize();
+    const auto rank = s.svd.rank();
+    auto coefficients = s.coefficients.head(rank);
+    coefficients.noalias() = s.svd.matrixU().leftCols(rank).transpose() * s.residual;
+    coefficients.array() /= s.svd.singularValues().head(rank).array();
+    s.correction.noalias() = s.svd.matrixV().leftCols(rank) * coefficients;
+    s.correction.head(s.locked).setZero();
+    increment(state, s.correction, 1.0);
+    error = update(state);
+  }
+  return error <= drift && feasible(state);
+}
+
+void StartPostureSpace::increment(WholeBodyState & state, const V & delta, double step) const
+{
+  increment_state(*impl_->probe.model, delta, step, state);
+}
+
+void describe_posture(PosturePlan & plan)
+{
+  describe_configuration(plan.summary, *plan.snapshot.model, plan.target);
+}
+
+void set_posture_path(PosturePlan & plan, std::vector<WholeBodyState> path)
+{
+  plan.path = std::move(path);
+  plan.move = plan.path.size() >= 2;
+  plan.target = plan.move ? plan.path.back() : plan.snapshot.initial_state;
+}
+
+void posture_path_reference(const TaskList & commands, const PosturePlan & plan, double time,
+  PostureReferenceWorkspace & workspace)
 {
   const auto count = plan.path.size() - 1;
   const double segment = std::clamp(time / plan.options.duration, 0.0, 1.0) * count;
   const auto index = std::min(static_cast<size_t>(segment), count - 1);
   posture_reference(commands, *plan.snapshot.model, plan.path[index], plan.path[index + 1],
-    segment - index, plan.options.duration / count);
+    segment - index, plan.options.duration / count, workspace);
 }
 
 StpikAction::Goal facing_posture_check_goal(const PosturePlan & plan)
@@ -445,51 +639,50 @@ StpikAction::Goal facing_posture_check_goal(const PosturePlan & plan)
 
 StpikAction::Goal posture_tracking_goal(const Preparation::Goal & g) {return tracking(g);}
 
-StpikSnapshot posture_snapshot(const PosturePlan & p)
-{
-  auto sim = StpikTaskAccess::clone(p.snapshot);
-  if (p.move && p.request.facing_path.points.empty()) {
-    const auto commands = prepare_tasks(sim.tasks, *sim.model, p.request);
-    posture_path_reference(commands, p, p.options.duration);
-    restore_posture_commands(commands, p.snapshot.tasks);
-  }
-  sim.initial_state = p.target;
-  sim.initial_state.joint_velocities.setZero();
-  return sim;
-}
-
 namespace
 {
 StpikAction::Result settle_pose(const PosturePlan & p, const StpikCheck::Canceled & canceled,
-  WholeBodyState & reached)
+  StpikSnapshot & sim)
 {
-  auto sim = StpikTaskAccess::clone(p.snapshot);
   auto hold = tracking(p.request);
   hold.trajectory.target_pose = hold.trajectory.start_pose;
   hold.trajectory.duration = p.options.duration + p.options.settle;
   hold.goal_tolerance = hold.path_tolerance;
   hold.goal_time_tolerance = 0.0;
-  auto validate = validate_posture_hierarchy(sim.tasks, p.request.task_id,
+  auto validate = validate_posture_hierarchy(sim.tasks, posture_boundary(sim.tasks, p.request.task_id),
     p.simulation.numerical_tolerance, p.options.equality_tolerance);
   const auto commands = prepare_tasks(sim.tasks, *sim.model, p.request);
   if (commands.empty()) {throw std::runtime_error("No posture command task below " + p.request.task_id);}
-  const auto report = StpikCheck::run(std::move(sim), hold, p.simulation, canceled, {},
-    [&](const auto & state, double) {reached = state;},
-    [&](const auto &, double time) {posture_path_reference(commands, p, time);}, validate);
+  PostureReferenceWorkspace workspace(p.target.joint_positions.size());
+  // The snapshot is already isolated. Keep its tasks and their latches for the continuation.
+  const auto report = StpikCheck::run(sim, hold, p.simulation, canceled, {},
+    [&](const auto & state, double) {sim.initial_state = state;},
+    [&](const auto &, double time) {posture_path_reference(commands, p, time, workspace);}, validate);
   require_success(report);
-  if (!posture_reached(reached, p.target, p.options)) {
+  if (!posture_reached(sim.initial_state, p.target, p.options)) {
     throw std::runtime_error("Repositioning failed to settle within the posture tolerance");
   }
+  restore_posture_commands(commands, p.snapshot.tasks);
+  sim.captured += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+    std::chrono::duration<double>(report.time_from_start));
   return report;
 }
 }  // namespace
+
+double transition_movement_cost(const PosturePlan & plan, const WholeBodyState * origin)
+{
+  if (!plan.move) {return 0.0;}
+  PostureCost cost(plan.simulation.cost, origin ? *origin : plan.snapshot.initial_state,
+    plan.snapshot.tasks, plan.snapshot.model->active_base_dofs());
+  return cost.movement(plan.target);
+}
 
 StpikAction::Result recheck_posture(const PosturePlan & p, const StpikCheck::Canceled & canceled,
   const WholeBodyState * origin, const StpikAction::Goal * continuation,
   const StpikCheck::Observer & observe_continuation)
 {
   const bool facing = !p.request.facing_path.points.empty();
-  auto sim = facing ? StpikTaskAccess::clone(p.snapshot) : posture_snapshot(p);
+  auto sim = StpikTaskAccess::clone(p.snapshot);
   auto goal = continuation ? *continuation :
     (facing ? facing_posture_check_goal(p) : tracking(p.request));
   std::optional<StpikAction::Result> transition_report;
@@ -498,11 +691,15 @@ StpikAction::Result recheck_posture(const PosturePlan & p, const StpikCheck::Can
     goal.transition_joints = transition.transition_joints;
     goal.transition_base = transition.transition_base;
   } else if (!facing && p.move) {
-    transition_report = settle_pose(p, canceled, sim.initial_state);
+    transition_report = settle_pose(p, canceled, sim);
   }
   auto report = StpikCheck::run(std::move(sim), goal, p.simulation, canceled, {},
     observe_continuation, {}, {}, nullptr, origin ? origin : &p.snapshot.initial_state, true);
   if (transition_report) {
+    report.cost += transition_movement_cost(p, origin);
+    report.minimum_clearance = std::min(report.minimum_clearance, transition_report->minimum_clearance);
+    report.minimum_joint_margin = std::min(report.minimum_joint_margin, transition_report->minimum_joint_margin);
+    report.peak_tilt = std::max(report.peak_tilt, transition_report->peak_tilt);
     report.smooth_activation_seconds += transition_report->smooth_activation_seconds;
     for (const auto & task : transition_report->task_costs) {
       if (task.smooth_activation_seconds == 0.0) {continue;}
@@ -528,6 +725,7 @@ PosturePlan optimize_posture(
   const StpikCheck::Canceled & canceled, const std::function<void(unsigned)> & feedback,
   const StpikAction::Result * baseline)
 {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(options.budget);
   PosturePlan best;
   best.snapshot = std::move(snapshot);
   if (!best.snapshot.model || !best.snapshot.backend || !best.snapshot.unavailable_reason.empty()) {
@@ -541,7 +739,13 @@ PosturePlan optimize_posture(
   // A direct preparation request can still check its baseline, even at zero search budget.
   if (!goal.baseline_failed) {
     std::optional<StpikAction::Result> measured;
-    if (!baseline) {measured = recheck_posture(best, canceled); baseline = &*measured;}
+    if (!baseline) {
+      measured = recheck_posture(best, [&] {
+          return (canceled && canceled()) ||
+            (options.budget > 0.0 && std::chrono::steady_clock::now() >= deadline);
+        });
+      baseline = &*measured;
+    }
     if (baseline->outcome == baseline->SUCCESS && std::isfinite(baseline->cost)) {
       sura_manipulation_actions::copyStpikMetrics(*baseline, best.summary);
       best.summary.level = "stpik";
@@ -550,153 +754,77 @@ PosturePlan optimize_posture(
       best.summary.incumbent_task_costs = best.summary.task_costs;
     }
   }
-  describe_configuration(best.summary, *best.snapshot.model, best.target);
+  describe_posture(best);
   if (options.budget <= 0.0) {
     best.summary.kept_reason = "Initial posture budget is zero";
     return best;
   }
 
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(options.budget);
   const auto stop = [&] {return (canceled && canceled()) || std::chrono::steady_clock::now() >= deadline;};
   best.summary.kept_reason = best.summary.baseline_feasible ?
     "No feasible null-space step lowered the rollout cost" : "No initial posture passed validation";
   try {
-    auto probe = StpikTaskAccess::clone(best.snapshot);
-    const bool facing = !goal.facing_path.points.empty();
+    StartPostureSpace space(best);
+    if (space.projector().norm() <= simulation.singular_value_tolerance) {
+      best.summary.kept_reason = "Primary tasks have no null space";
+      return best;
+    }
+    const auto & measured = best.snapshot.initial_state;
+    const auto & axes = best.snapshot.model->active_base_dofs();
+    const auto dofs = static_cast<Eigen::Index>(best.snapshot.model->total_dofs());
     std::optional<FacingGeometry> geometry;
-    if (facing) {
-      const auto followers = prepare_tasks(probe.tasks, *probe.model, goal);
-      geometry.emplace(probe.tasks, goal);
-      const auto reference = facing::referenceMessage(geometry->left, geometry->right, geometry->path, 0.0, 0.0);
-      for (const auto & task : followers) {
-        std::string error;
-        if (!static_cast<FacingTaskCommon &>(*task).set_facing_reference(reference, error)) {
-          throw std::runtime_error(error);
-        }
-      }
-    }
-    V lower, upper;
-    if (!StpikTaskAccess::joint_bounds(probe.tasks, lower, upper) ||
-      lower.size() != best.target.joint_positions.size())
-    {throw std::runtime_error("Initial posture optimization requires finite joint limits");}
-
-    const auto dofs = probe.model->total_dofs();
-    auto solver = probe.solver;
-    solver.set_method(SolverMethod::kPinv);
-    std::vector<TaskComputation> tasks(probe.tasks.size());
-    std::vector<V> initial(tasks.size());
-    size_t selected = tasks.size();
-    for (size_t i = 0; i < tasks.size(); ++i) {
-      probe.tasks[i]->prepare_computation(tasks[i]);
-      if (probe.tasks[i]->id() == goal.task_id) {selected = i;}
-    }
-    if (selected == tasks.size()) {throw std::runtime_error("Missing primary posture task");}
-    if (!facing) {
-      auto pose = std::dynamic_pointer_cast<PoseTaskCommon>(probe.tasks[selected]);
-      if (!pose) {throw std::runtime_error("Expected a pose task");}
-      pose->capture_measured_target(transform(goal.trajectory.start_pose));
-    }
-    // Only the primary and higher equalities define the search manifold.
-    const auto count = selected + 1;
-    std::vector<TaskComputation> equalities(count);
-    tasks[selected].desired_velocity.setZero();
-    for (size_t i = 0; i < count; ++i) {equalities[i] = tasks[i];}
-    if (facing) {
-      auto & primary = equalities[selected];
-      primary.jacobian.resize(5, dofs);
-      primary.desired_velocity.resize(5);
-      primary.error.resize(5);
-      primary.active = true;
-    }
-    HierarchySolver::Prefix prefix;
-    prefix.before_task = count;
-    prefix.locked_leading_dofs = facing || !options.move_base ? probe.model->base_dofs() : 0;
-    const auto roll_id = facing ? StpikTaskAccess::roll_cost_id(
-      StpikTaskAccess::facing_roll_task(probe.tasks, goal.facing_tasks, goal.facing_guard_tasks),
+    if (!goal.facing_path.points.empty()) {geometry.emplace(space.tasks(), goal);}
+    const auto roll_id = geometry ? StpikTaskAccess::roll_cost_id(
+      StpikTaskAccess::facing_roll_task(space.tasks(), goal.facing_tasks, goal.facing_guard_tasks),
       goal.task_id) : "";
-    PostureCost cost(simulation.cost, best.snapshot.initial_state, probe.tasks,
-      probe.model->active_base_dofs(), roll_id);
+    PostureCost cost(simulation.cost, measured, space.tasks(), axes, roll_id);
     Eigen::RowVectorXd roll_gradient(dofs);
-    V gradient(dofs), descent(dofs);
     FrameState left, right;
-    StpikAction::Result safety;
-    double roll = 0.0;
-    const auto update = [&](const WholeBodyState & state, bool first) {
-        probe.backend->update(state);
-        TaskManager::update_tasks_into(probe.tasks, tasks, state, *probe.backend);
-        double error = 0.0;
-        for (size_t i = 0; i < count; ++i) {
-          if (geometry && i == selected) {
-            geometry->frames(*probe.backend, left, right);
-            const auto rows = facing::evaluate(left.pose, right.pose, left.jacobian, right.jacobian,
-              geometry->left, geometry->right, geometry->path.knots().front().reference,
-              geometry->task->min_distance());
-            if (!rows.valid) {return std::numeric_limits<double>::infinity();}
-            auto & primary = equalities[i];
-            primary.error.head<4>() = rows.error.head<4>();
-            primary.error(4) = rows.error(5);
-            primary.jacobian.topRows<4>() = rows.jacobian.topRows<4>();
-            primary.jacobian.row(4) = rows.jacobian.row(5);
-            roll = rows.roll_valid ? facing::wrapAngle(rows.error(4) +
-              geometry->path.knots().back().reference.roll -
-              geometry->path.knots().front().reference.roll) : 0.0;
-            roll_gradient = -rows.jacobian.row(4);
-          } else {
-            auto & equality = equalities[i];
-            equality.active = tasks[i].active && !tasks[i].structural_zero_rows &&
-              !dynamic_cast<FacingTaskCommon *>(probe.tasks[i].get());
-            if (!equality.active) {continue;}
-            equality.jacobian = tasks[i].jacobian;
-            equality.error = tasks[i].error;
-          }
-          if (first) {initial[i] = equalities[i].error;}
-          if (initial[i].size() != equalities[i].error.size()) {
-            return std::numeric_limits<double>::infinity();
-          }
-          equalities[i].desired_velocity = equalities[i].error - initial[i];
-          if (equalities[i].desired_velocity.size()) {
-            error = std::max(error, equalities[i].desired_velocity.lpNorm<Eigen::Infinity>());
-          }
+    const auto local_cost = [&](const WholeBodyState & state, const PostureCost::Residual & residual = {}) {
+        double roll = 0.0;
+        if (geometry) {
+          geometry->frames(space.backend(), left, right);
+          const auto rows = facing::evaluate(left.pose, right.pose, left.jacobian, right.jacobian,
+            geometry->left, geometry->right, geometry->path.knots().back().reference,
+            geometry->task->min_distance());
+          if (rows.roll_valid) {roll = rows.error(4); roll_gradient = -rows.jacobian.row(4);}
+          else {roll_gradient.setZero();}
         }
-        return error;
+        return cost.sample(state, roll, geometry ? &roll_gradient : nullptr, residual).cost;
       };
-    const auto feasible = [&](const WholeBodyState & state) {
-        if ((state.joint_positions.array() < lower.array()).any() ||
-          (state.joint_positions.array() > upper.array()).any()) {return false;}
-        for (const auto & task : probe.tasks) {
-          if (!StpikTaskAccess::safety(*task, state, simulation.numerical_tolerance, safety)) {return false;}
-          PostureRegion region;
-          if (task->enabled() && StpikTaskAccess::posture_region(*task, region) && !region.always_active) {
-            try {check_region(*task, region, simulation.numerical_tolerance);}
-            catch (const std::runtime_error &) {return false;}
-          }
-        }
-        return true;
-      };
+
+    struct Candidate
+    {
+      double cost;
+      std::vector<WholeBodyState> path;
+      const char * source;
+    };
+    const auto order = [](const Candidate & a, const Candidate & b) {return a.cost < b.cost;};
+    std::vector<Candidate> global, shortlist;
+    const auto retained_samples = std::max(1u, options.refine_best);
     PosturePlan candidate = best;
-    candidate.path.push_back(best.target);
-    auto current = best.target, trial = current;
-    update(current, true);
-    double step = options.radius;
-    unsigned evaluations = 0;
-    size_t screened_size = 0;
-    std::vector<std::pair<double, size_t>> shortlist;
-    shortlist.reserve(options.max_candidates);
     candidate.simulation.dt = std::min(simulation.screening_dt, simulation.stall_window);
+    const double fine_ratio = std::max(1.0, candidate.simulation.dt / simulation.dt);
     double screening_seconds = 0.0;
+    unsigned evaluations = 0, samples_evaluated = 0;
     const auto time_for_screening = [&] {
-        const double validation_seconds = shortlist.empty() ? 0.0 :
-          screening_seconds * candidate.simulation.dt / simulation.dt;
-        return std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count() >
-          screening_seconds + validation_seconds;
+        const double reserve = global.empty() && shortlist.empty() ? 0.0 : screening_seconds * fine_ratio;
+        return !stop() && std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count() >
+          screening_seconds + reserve;
       };
-    const auto screen = [&] {
+    const auto screen = [&](const char * source, std::vector<Candidate> & results, size_t limit) {
         const auto start = std::chrono::steady_clock::now();
-        screened_size = candidate.path.size();
+        candidate.target = candidate.path.back();
+        candidate.move = true;
         try {
           const auto report = recheck_posture(candidate, stop);
           if (report.outcome == report.SUCCESS && std::isfinite(report.cost)) {
-            shortlist.emplace_back(report.cost, screened_size);
+            const auto where = std::lower_bound(results.begin(), results.end(), report.cost,
+              [](const auto & item, double value) {return item.cost < value;});
+            if (where != results.end() || results.size() < limit) {
+              results.insert(where, {report.cost, candidate.path, source});
+              if (results.size() > limit) {results.pop_back();}
+            }
           }
         } catch (const std::runtime_error &) {
           // A rejected screen never changes the incumbent.
@@ -706,74 +834,118 @@ PosturePlan optimize_posture(
         ++evaluations;
         if (feedback) {feedback(evaluations);}
       };
-    while (step >= options.minimum_step && !stop() && time_for_screening()) {
-      if (!std::isfinite(update(current, false))) {break;}
-      solver.solve(equalities, nullptr, simulation.singular_value_tolerance, &prefix);
-      if (prefix.projector.norm() <= simulation.singular_value_tolerance) {
-        if (!best.move) {best.summary.kept_reason = "Primary tasks have no null space";}
-        break;
-      }
-      gradient.setZero();
-      const auto * roll_row = geometry ? &roll_gradient : nullptr;
-      const double local_cost = cost.sample(current, roll, roll_row,
-        [&](double residual, double weight, const auto & row) {
-          gradient.noalias() += (2.0 * weight * residual) * row.transpose();
-        }).cost;
-      descent.noalias() = -prefix.projector * gradient;
-      const double direction = descent.lpNorm<Eigen::Infinity>();
-      if (direction <= simulation.numerical_tolerance) {break;}
-      descent /= direction;
-      trial = current;
-      increment(*probe.model, descent, step, trial);
-      const double drift = std::min(options.nullspace_tolerance, simulation.singular_value_tolerance);
-      double error = update(trial, false);
-      for (int i = 0; i < options.correction_iterations && std::isfinite(error) && error > drift; ++i) {
-        const auto correction = solver.solve(equalities, nullptr, simulation.singular_value_tolerance, &prefix);
-        increment(*probe.model, correction.generalized_velocity, 1.0, trial);
-        error = update(trial, false);
-      }
-      if (!(error <= drift) || !feasible(trial) || !(cost.sample(trial, roll).cost < local_cost)) {
-        step *= 0.5;
-        continue;
-      }
 
-      candidate.target = trial;
-      candidate.path.push_back(trial);
-      candidate.move = true;
-      current = trial;
-      if ((candidate.path.size() - 1) % options.screening_stride == 0) {
-        screen();
-        if (evaluations == options.max_candidates) {break;}
+    // As in the layered search, spread deterministic samples over the reachable self-motion
+    // manifold. Take short projected steps so the sampled endpoint has a transition path.
+    V velocity = best.snapshot.solver.velocity_limits();
+    if (!simulation.velocity_limits.empty()) {
+      velocity = velocity.cwiseMin(Eigen::Map<const V>(simulation.velocity_limits.data(), dofs));
+    }
+    constexpr double quintic_peak_rate = 1.875;
+    const double search_time = options.duration / quintic_peak_rate;
+    std::mt19937 random(std::mt19937::default_seed);
+    std::uniform_real_distribution<double> unit(-1.0, 1.0), fraction(0.0, 1.0);
+    V direction(dofs), projected(dofs), gradient(dofs);
+    WholeBodyState current = measured, trial = measured;
+    const auto now = std::chrono::steady_clock::now();
+    const double local_screens = (1.0 + options.refine_best) * options.max_candidates;
+    const auto sampling_deadline = now + (deadline - now) * (options.samples / (options.samples + local_screens));
+    const auto sample_stop = [&] {return !time_for_screening() || std::chrono::steady_clock::now() >= sampling_deadline;};
+    for (unsigned sample = 0; sample < options.samples && !sample_stop(); ++sample) {
+      if (sample % 2 == 0) {
+        for (Eigen::Index i = 0; i < dofs; ++i) {direction(i) = velocity(i) * unit(random);}
+      } else {
+        direction = -direction;
+      }
+      const double scale = fraction(random);
+      double travel = search_time * scale * scale;
+      current = measured;
+      candidate.path.assign(1, measured);
+      while (travel > 0.0 && !sample_stop()) {
+        if (!std::isfinite(space.update(current))) {break;}
+        projected.noalias() = space.projector() * direction;
+        const double speed = projected.lpNorm<Eigen::Infinity>();
+        if (speed <= simulation.numerical_tolerance) {break;}
+        const double velocity_ratio = projected.cwiseQuotient(velocity).lpNorm<Eigen::Infinity>();
+        if (velocity_ratio > 1.0) {projected /= velocity_ratio;}
+        const double step = std::min(travel, options.radius / projected.lpNorm<Eigen::Infinity>());
+        trial = current;
+        space.increment(trial, projected, step);
+        if (!space.project(trial)) {break;}
+        candidate.path.push_back(trial);
+        current = trial;
+        travel -= step;
+      }
+      if (candidate.path.size() >= 2 && time_for_screening()) {
+        ++samples_evaluated;
+        screen("ip_sampled", global, retained_samples);
       }
     }
-    if (!stop() && time_for_screening() && candidate.move && screened_size != candidate.path.size() &&
-      evaluations < options.max_candidates)
-    {screen();}
 
-    std::sort(shortlist.begin(), shortlist.end());
+    const PostureCost::Residual gradient_row = [&](double residual, double weight, const auto & row) {
+        gradient.noalias() += (2.0 * weight * residual) * row.transpose();
+      };
+    const auto refine = [&](const std::vector<WholeBodyState> & seed, const char * source) {
+        candidate.path = seed;
+        current = candidate.path.back();
+        auto screened_size = candidate.path.size();
+        const auto start_evaluations = evaluations;
+        double step = options.radius;
+        while (step >= options.minimum_step && time_for_screening()) {
+          if (!std::isfinite(space.update(current))) {break;}
+          gradient.setZero();
+          const double value = local_cost(current, gradient_row);
+          projected.noalias() = -space.projector() * gradient;
+          const double speed = projected.lpNorm<Eigen::Infinity>();
+          if (speed <= simulation.numerical_tolerance) {break;}
+          trial = current;
+          space.increment(trial, projected, step / speed);
+          if (!space.project(trial) || !(local_cost(trial) < value)) {
+            step *= 0.5;
+            continue;
+          }
+          candidate.path.push_back(trial);
+          current = trial;
+          if ((candidate.path.size() - seed.size()) % options.screening_stride == 0) {
+            screen(source, shortlist, options.max_candidates);
+            screened_size = candidate.path.size();
+            if (evaluations - start_evaluations == options.max_candidates) {return;}
+          }
+        }
+        if (candidate.path.size() != screened_size && time_for_screening()) {
+          screen(source, shortlist, options.max_candidates);
+        }
+      };
+    refine({measured}, "ip_local");
+    for (size_t i = 0; i < std::min<size_t>(options.refine_best, global.size()) && time_for_screening(); ++i) {
+      refine(global[i].path, "ip_sampled");
+    }
+
     candidate.simulation = simulation;
-    for (const auto & [cost, size] : shortlist) {
+    if (!global.empty()) {best.sampled_path = global.front().path;}
+    for (auto & sample : global) {shortlist.push_back(std::move(sample));}
+    std::sort(shortlist.begin(), shortlist.end(), order);
+    for (auto & entry : shortlist) {
       if (stop()) {break;}
-      // Each endpoint is a prefix of the same descending path.
-      candidate.target = candidate.path[size - 1];
+      set_posture_path(candidate, std::move(entry.path));
       try {
-        PosturePlan finalist = candidate;
-        finalist.path.resize(size);
-        const auto report = recheck_posture(finalist, stop);
+        const auto report = recheck_posture(candidate, stop);
         if (report.outcome != report.SUCCESS || !std::isfinite(report.cost) ||
           !(report.cost < best.summary.cost)) {continue;}
-        sura_manipulation_actions::copyStpikMetrics(report, finalist.summary);
-        finalist.summary.level = "ip";
-        finalist.summary.kept_reason.clear();
-        describe_configuration(finalist.summary, *finalist.snapshot.model, finalist.target);
-        best = std::move(finalist);
-        break;
+        sura_manipulation_actions::copyStpikMetrics(report, best.summary);
+        best.summary.level = "ip";
+        best.summary.start_posture_source = entry.source;
+        best.summary.transition_movement_cost = transition_movement_cost(candidate);
+        best.summary.kept_reason.clear();
+        set_posture_path(best, std::move(candidate.path));
+        describe_posture(best);
       } catch (const std::runtime_error &) {
         // A coarse pass is only a shortlist entry.
       }
     }
-  } catch (const std::runtime_error &) {
-    best.summary.kept_reason = "Initial posture refinement unavailable";
+    best.summary.samples_evaluated = samples_evaluated;
+  } catch (const std::runtime_error & error) {
+    if (!best.move) {best.summary.kept_reason = error.what();}
   }
   if (canceled && canceled()) {throw std::runtime_error("Posture search canceled");}
   if (!best.move && stop()) {best.summary.kept_reason = "Planning budget exhausted during posture search";}

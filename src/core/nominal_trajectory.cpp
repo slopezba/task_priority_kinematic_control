@@ -151,7 +151,7 @@ struct Knot
 
 struct Evaluation
 {
-  std::vector<Knot> knots;  // index 0 is the fixed start
+  std::vector<Knot> knots;
   double cost = std::numeric_limits<double>::infinity();
   double violation = std::numeric_limits<double>::infinity();
   bool safe = true;
@@ -161,42 +161,43 @@ struct Evaluation
 class Planner
 {
 public:
-  Planner(const StpikSnapshot & start, const Preparation::Goal & goal, const StpikOptions & simulation,
+  Planner(const PosturePlan & posture,
     const NominalOptions & options, const StpikCheck::Canceled & canceled,
     const NominalFeedback & feedback, const WholeBodyState * cost_origin, const NominalValidation & validate,
     std::optional<double> incumbent_cost)
-  : start_(start), goal_(goal), simulation_(simulation), options_(options),
+  : posture_(posture), start_(posture.snapshot), goal_(posture.request), simulation_(posture.simulation),
+    options_(options),
     canceled_(canceled), feedback_(feedback), validate_(validate),
-    cost_origin_(cost_origin ? *cost_origin : start.initial_state), incumbent_cost_(incumbent_cost)
+    cost_origin_(cost_origin ? *cost_origin : start_.initial_state), incumbent_cost_(incumbent_cost)
   {
-    if (!start.unavailable_reason.empty() || !start.model || !start.backend) {
-      throw std::runtime_error("Nominal planning snapshot unavailable: " + start.unavailable_reason);
+    if (!start_.unavailable_reason.empty() || !start_.model || !start_.backend) {
+      throw std::runtime_error("Nominal planning snapshot unavailable: " + start_.unavailable_reason);
     }
-    const auto & model = *start.model;
+    const auto & model = *start_.model;
     joints_ = static_cast<int>(model.all_joint_names().size());
     n_ = 6 + joints_;
     std::string reason;
-    facing_ = !goal.facing_path.points.empty();
+    facing_ = !goal_.facing_path.points.empty();
     double duration = 0.0;
     if (facing_) {
-      if (!facing::fromMessage(goal.facing_path, left_goal_, right_goal_, facing_path_, reason)) {
+      if (!facing::fromMessage(goal_.facing_path, left_goal_, right_goal_, facing_path_, reason)) {
         throw std::runtime_error("Invalid facing path: " + reason);
       }
-      if (!facing_timing_.init(goal.facing_timing, reason)) {throw std::runtime_error(reason);}
+      if (!facing_timing_.init(goal_.facing_timing, reason)) {throw std::runtime_error(reason);}
       base_locked_ = true;
       for (int i = 0; i < 6; ++i) {
-        if (!std::isfinite(goal.path_tolerance[i]) || goal.path_tolerance[i] < 0.0) {
+        if (!std::isfinite(goal_.path_tolerance[i]) || goal_.path_tolerance[i] < 0.0) {
           throw std::runtime_error("Facing path tolerances must be finite and nonnegative");
         }
-        band_(i) = goal.path_tolerance[i];
+        band_(i) = goal_.path_tolerance[i];
       }
-      ramp_ = facing::rampFromMessage(goal.facing_path);
+      ramp_ = facing::rampFromMessage(goal_.facing_path);
       duration = facing_timing_.duration();
     } else {
-      if (goal.trajectory.header.frame_id != model.world_frame() || !path_.initTimed(goal.trajectory, reason)) {
+      if (goal_.trajectory.header.frame_id != model.world_frame() || !path_.initTimed(goal_.trajectory, reason)) {
         throw std::runtime_error("Invalid nominal tool path: " + (reason.empty() ? "frame mismatch" : reason));
       }
-      band_ = Eigen::Map<const Vector6>(goal.path_tolerance.data());
+      band_ = Eigen::Map<const Vector6>(goal_.path_tolerance.data());
       duration = path_.duration();
     }
     if (duration == 0.0) {duration = options.knot_dt;}
@@ -204,7 +205,8 @@ public:
     for (int k = 0; k <= count; ++k) {times_.push_back(duration * k / count);}
     dt_ = duration / count;
     total_ = duration;
-    current_ = coords(start.initial_state);
+    current_ = coords(start_.initial_state);
+    base_locked_ |= simulation_.fixed_base;
   }
 
   NominalPlan plan()
@@ -218,7 +220,7 @@ public:
         std::chrono::duration<double>(options_.budget));
     report("Nominal: STPIK rollout seed");
     size_t reached_knots = 0;
-    best.validation = rollout(best.knots, reached_knots);
+    best.validation = rollout(posture_.path, best.knots, reached_knots);
     const bool seed_valid = best.validation.outcome == best.validation.SUCCESS;
     best.cost = incumbent_cost_.value_or(
       seed_valid ? best.validation.cost : std::numeric_limits<double>::infinity());
@@ -235,8 +237,21 @@ public:
     best.kept_reason = std::isfinite(best.cost) ? "SQP found no lower-cost trajectory that passed STPIK" :
       "No nominal refinement passed STPIK";
     try {
+      if (expired()) {throw std::runtime_error("Nominal optimization budget exhausted");}
       classify();
-      refine(best);
+      start_space_.emplace(posture_);
+      refine(best, best.knots, posture_.path);
+      if (best.joints.points.empty() && !expired() && !posture_.sampled_path.empty() &&
+        (coords(posture_.sampled_path.back()) - coords(posture_.target)).lpNorm<Eigen::Infinity>() >
+        simulation_.numerical_tolerance)
+      {
+        report("Nominal: SQP from the best sampled posture");
+        std::vector<V> seed;
+        const auto result = rollout(posture_.sampled_path, seed, reached_knots);
+        if (result.outcome == result.SUCCESS || (result.outcome == result.FAIL && reached_knots >= 2)) {
+          refine(best, seed, posture_.sampled_path);
+        }
+      }
     } catch (const std::runtime_error & error) {
       if (best.joints.points.empty()) {best.kept_reason = error.what();}
     }
@@ -392,10 +407,10 @@ private:
 
   // --------------------------------------------------------------------------
   // Seeds
-  StpikAction::Result rollout(std::vector<V> & seed, size_t & reached_knots)
+  StpikAction::Result rollout(const std::vector<WholeBodyState> & path, std::vector<V> & seed, size_t & reached_knots)
   {
     seed.assign(times_.size(), V(n_));
-    seed[0] = coords(start_.initial_state);
+    seed[0] = path.empty() ? current_ : coords(path.back());
     size_t next = 1;
     const auto stop = [&] {return options_.budget > 0.0 ? expired() : canceled_ && canceled_();};
     const auto observe = [&](const WholeBodyState & state, double time) {
@@ -405,18 +420,56 @@ private:
           if (base_locked_) {knot.head<6>() = current_.head<6>();}
         }
       };
-    StpikAction::Result result;
-    if (validate_) {
-      auto coarse = simulation_;
-      coarse.dt = std::min(coarse.screening_dt, coarse.stall_window);
-      result = validate_(NominalPlan(), coarse, stop, observe);
-    } else {
-      const auto check = nominal_tracking_goal(goal_, NominalPlan());
-      result = StpikCheck::run(clone(), check, simulation_, stop, {}, observe, {}, {}, nullptr, &cost_origin_);
+    NominalPlan candidate;
+    candidate.start_path = path;
+    auto coarse = simulation_;
+    if (options_.budget > 0.0) {coarse.dt = std::min(coarse.screening_dt, coarse.stall_window);}
+    const auto replay = [&](const StpikOptions & options) {
+        try {
+          return validate(candidate, options, stop, observe);
+        } catch (const std::runtime_error & error) {
+          StpikAction::Result rejected;
+          rejected.outcome = rejected.FAIL;
+          rejected.code = "TRANSITION_TRACKING";
+          rejected.message = error.what();
+          return rejected;
+        }
+      };
+    auto result = replay(coarse);
+    if (result.outcome != result.SUCCESS && coarse.dt != simulation_.dt && !stop()) {
+      next = 1;
+      result = replay(simulation_);
     }
     reached_knots = next;
     for (; next < times_.size(); ++next) {seed[next] = seed[reached_knots - 1];}
     return result;
+  }
+
+  StpikAction::Result validate(const NominalPlan & candidate, const StpikOptions & simulation,
+    const StpikCheck::Canceled & stop, const StpikCheck::Observer & observe)
+  {
+    if (validate_) {return validate_(candidate, simulation, stop, observe);}
+    PosturePlan trial;
+    trial.snapshot = start_;
+    trial.request = goal_;
+    trial.options = posture_.options;
+    trial.simulation = simulation;
+    set_posture_path(trial, candidate.start_path);
+    const auto continuation = nominal_tracking_goal(goal_, candidate);
+    return recheck_posture(trial, stop, &cost_origin_, &continuation, observe);
+  }
+
+  void set_coordinates(const V & x, WholeBodyState & state) const
+  {
+    state.base_position = x.head<3>();
+    state.base_rpy = x.segment<3>(3);
+    state.joint_positions = x.tail(joints_);
+    state.joint_velocities.setZero();
+  }
+
+  double knot_weight(size_t k) const
+  {
+    return (k == 0 || k + 1 == times_.size() ? 0.5 : 1.0) * dt_ / total_;
   }
 
   // Evaluation and linearization at every knot.
@@ -457,16 +510,19 @@ private:
         rewrite_gradient(row);
         add_hard(*active_knot, gradient, hard, -kInfinity, 0.0, violate);
       };
-    const PostureCost::Residual fixed_knot_cost;
+
     auto state_at_knot = start_.initial_state;
     state_at_knot.joint_velocities.setZero();
     for (size_t k = 0; k < x.size(); ++k) {
+      if (expired()) {
+        out.safe = false;
+        out.violation = std::numeric_limits<double>::infinity();
+        return;
+      }
       auto & knot = out.knots[k];
       knot.hard_count = knot.cost_count = 0;
       const auto & coordinates = x[k];
-      state_at_knot.base_position = coordinates.head<3>();
-      state_at_knot.base_rpy = coordinates.segment<3>(3);
-      state_at_knot.joint_positions = coordinates.tail(joints_);
+      set_coordinates(coordinates, state_at_knot);
       const auto & s = state_at_knot;
       probe.backend->update(s);
       if (facing_) {set_facing_references(probe, times_[k]);}
@@ -479,10 +535,23 @@ private:
       }
       angular = spatial(coordinates.segment<3>(3));
       active_knot = &knot;
-      const double weight = (k == 0 || k + 1 == x.size()) ? 0.5 * dt_ / total_ : dt_ / total_;
+      const double weight = knot_weight(k);
       out.cost += weight * cost.sample(s, facing_ ? knot.tip_e(4) : 0.0,
-        facing_ ? &roll_gradient : nullptr, k == 0 ? fixed_knot_cost : save_cost, total_).cost;
-      if (k == 0) {continue;}
+        facing_ ? &roll_gradient : nullptr, save_cost, total_).cost;
+      if (k == 0) {
+        const double drift = start_space_->update(s);
+        if (!std::isfinite(drift) || !start_space_->feasible(s)) {out.safe = false; violate(1.0);}
+        for (const auto & task : start_space_->equalities()) {
+          if (!task.active) {continue;}
+          for (Eigen::Index row = 0; row < task.jacobian.rows(); ++row) {
+            rewrite_gradient(task.jacobian.row(row));
+            add_hard(knot, gradient, task.desired_velocity(row), 0.0, 0.0, violate);
+          }
+        }
+        out.cost += cost.movement(s, [&](double value, double w, const auto & row) {
+          save_cost(value, w / weight, row);
+        });
+      }
       const Vector6 accepted = band(times_[k]);
       for (int i = 0; i < 6; ++i) {
         if (facing_ && i == 4) {continue;}
@@ -499,35 +568,37 @@ private:
         }
         StpikTaskAccess::visit_margins(task, s, safety_gradient, true, save_bound);
       }
-      for (const auto & index : considered_) {
-        const auto & task = *probe.tasks[index];
-        if (!task.enabled()) {continue;}
-        PostureRegion region;
-        if (StpikTaskAccess::posture_region(task, region, true)) {
-          region.jacobian = to_coordinates(region.jacobian, coordinates);
-          lock_base(region.jacobian);
-          if (region.radial) {
-            const double norm = region.error.norm();
-            const double limit = region.always_active ? options_.equality_tolerance : region.limit(0);
-            if (norm > simulation_.numerical_tolerance) {
-              add_hard(knot, region.error.transpose() * region.jacobian / norm,
-                norm, 0.0, limit, violate);
+      if (k > 0) {
+        for (const auto & index : considered_) {
+          const auto & task = *probe.tasks[index];
+          if (!task.enabled()) {continue;}
+          PostureRegion region;
+          if (StpikTaskAccess::posture_region(task, region, true)) {
+            region.jacobian = to_coordinates(region.jacobian, coordinates);
+            lock_base(region.jacobian);
+            if (region.radial) {
+              const double norm = region.error.norm();
+              const double limit = region.always_active ? options_.equality_tolerance : region.limit(0);
+              if (norm > simulation_.numerical_tolerance) {
+                add_hard(knot, region.error.transpose() * region.jacobian / norm,
+                  norm, 0.0, limit, violate);
+              }
+            } else {
+              for (Eigen::Index r = 0; r < region.error.size(); ++r) {
+                add_hard(knot, region.jacobian.row(r), region.error(r), -region.limit(r),
+                  region.limit(r), violate);
+              }
             }
-          } else {
-            for (Eigen::Index r = 0; r < region.error.size(); ++r) {
-              add_hard(knot, region.jacobian.row(r), region.error(r), -region.limit(r),
-                region.limit(r), violate);
-            }
+            continue;
           }
-          continue;
-        }
-        const auto & computation = computations[index];
-        if (!computation.active || computation.structural_zero_rows) {continue;}
-        M j = to_coordinates(computation.jacobian, coordinates);
-        lock_base(j);
-        for (Eigen::Index r = 0; r < j.rows(); ++r) {
-          add_hard(knot, j.row(r), computation.error(r), -options_.equality_tolerance,
-            options_.equality_tolerance, violate);
+          const auto & computation = computations[index];
+          if (!computation.active || computation.structural_zero_rows) {continue;}
+          M j = to_coordinates(computation.jacobian, coordinates);
+          lock_base(j);
+          for (Eigen::Index r = 0; r < j.rows(); ++r) {
+            add_hard(knot, j.row(r), computation.error(r), -options_.equality_tolerance,
+              options_.equality_tolerance, violate);
+          }
         }
       }
       for (int j = 0; j < joints_; ++j) {
@@ -542,6 +613,7 @@ private:
           violate((angle - tilt_upper_(i)) / options_.equality_tolerance);
         }
       }
+      if (k == 0) {continue;}
       for (int c = 0; c < n_; ++c) {
         const double limit = velocity_(c) * dt_;
         violate((std::abs(coordinates(c) - x[k - 1](c)) - limit) / limit);
@@ -563,31 +635,35 @@ private:
     violate(std::max(lo - e, e - hi) / options_.equality_tolerance);
   }
 
-  // One SQP step: QP in the increments of knots 1..N.
+  // One SQP step in the increments of all knots, including the start.
   bool step(const std::vector<V> & x, const Evaluation & e, const V & trust, std::vector<V> & candidate) const
   {
     const int knots = static_cast<int>(x.size()) - 1;
-    constexpr int first = 1;
-    const int vars = (knots + 1 - first) * n_;
-    const auto var = [&](int k, int c) {return (k - first) * n_ + c;};
+    const int vars = (knots + 1) * n_;
+    const auto var = [&](int k, int c) {return k * n_ + c;};
     Cost cost(vars);
     Constraints rows;
-    for (int k = first; k <= knots; ++k) {
-      const double w = (k == knots ? 0.5 : 1.0) * dt_ / total_;
+    std::vector<std::pair<int, double>> terms;
+    terms.reserve(n_);
+    for (int k = 0; k <= knots; ++k) {
+      const double w = knot_weight(k);
       const auto & knot = e.knots[static_cast<size_t>(k)];
       const V & xk = x[static_cast<size_t>(k)];
-      const auto terms_of = [&](const Eigen::RowVectorXd & j, double factor) {
-          std::vector<std::pair<int, double>> terms;
+      const auto terms_of = [&](const auto & j, double factor)
+        -> const std::vector<std::pair<int, double>> & {
+          terms.clear();
           for (int c = 0; c < n_; ++c) {if (j(c) != 0.0) {terms.push_back({var(k, c), j(c) * factor});}}
           return terms;
         };
       // Proximity regularization and variable bounds (trust region, joints, tilt).
       for (int c = 0; c < n_; ++c) {
-        cost.square({{var(k, c), 1.0}}, 0.0, options_.regularization);
+        terms.assign({{var(k, c), 1.0}});
+        cost.square(terms, 0.0, options_.regularization);
         double lo = -trust(c), hi = trust(c);
+        if (k == 0 && c < static_cast<int>(start_space_->locked_base_dofs())) {lo = hi = 0.0;}
         if (c >= 6) {lo = std::max(lo, lower_(c - 6) - xk(c)); hi = std::min(hi, upper_(c - 6) - xk(c));}
         if (has_tilt_bounds_ && (c == 3 || c == 4)) {lo = std::max(lo, tilt_lower_(c - 3) - xk(c)); hi = std::min(hi, tilt_upper_(c - 3) - xk(c));}
-        rows.row({{var(k, c), 1.0}}, std::min(lo, 0.0), std::max(hi, 0.0));
+        rows.row(terms, std::min(lo, 0.0), std::max(hi, 0.0));
       }
       for (size_t r = 0; r < knot.cost_count; ++r) {
         const auto & residual = knot.costs[r];
@@ -598,7 +674,7 @@ private:
         const Vector6 accepted = band(times_[static_cast<size_t>(k)]);
         for (int i = 0; i < 6; ++i) {
           if (facing_ && i == 4) {continue;}
-          const Eigen::RowVectorXd j = knot.tip_j.row(i);
+          const auto j = knot.tip_j.row(i);
           if (j.isZero(simulation_.numerical_tolerance)) {continue;}
           const double err = knot.tip_e(i), lo = std::min(-accepted(i), err), hi = std::max(accepted(i), err);
           rows.row(terms_of(j, 1.0), err - hi, err - lo);
@@ -616,13 +692,13 @@ private:
         const double target = row.residual();
         if (target != 0.0) {cost.square(terms_of(row.j, 1.0 / options_.equality_tolerance), -target / options_.equality_tolerance, options_.constraint_weight * w);}
       }
+      if (k == 0) {continue;}
       // Velocity limits between consecutive knots.
       const V difference = xk - x[static_cast<size_t>(k - 1)];
       for (int c = 0; c < n_; ++c) {
         const double limit = velocity_(c) * dt_;
         const double lo = std::min(-limit, difference(c)), hi = std::max(limit, difference(c));
-        std::vector<std::pair<int, double>> terms{{var(k, c), 1.0}};
-        if (k - 1 >= first) {terms.push_back({var(k - 1, c), -1.0});}
+        terms.assign({{var(k, c), 1.0}, {var(k - 1, c), -1.0}});
         rows.row(terms, lo - difference(c), hi - difference(c));
       }
     }
@@ -632,28 +708,31 @@ private:
         Eigen::Map<const V>(rows.upper.data(), rows.upper.size()), solution))
     {return false;}
     candidate = x;
-    for (int k = first; k <= knots; ++k) {
+    for (int k = 0; k <= knots; ++k) {
       auto & knot = candidate[static_cast<size_t>(k)];
       knot += solution.segment(var(k, 0), n_);
       if (base_locked_) {knot.head<6>() = current_.head<6>();}
     }
+    const auto locked = start_space_->locked_base_dofs();
+    candidate.front().head(locked) = current_.head(locked);
     return true;
   }
 
-  void refine(NominalPlan & best)
+  void refine(NominalPlan & best, const std::vector<V> & seed,
+    const std::vector<WholeBodyState> & seed_path)
   {
     V trust(n_);
     trust.head<3>().setConstant(options_.trust_position);
     trust.segment<3>(3).setConstant(options_.trust_angle);
     trust.tail(joints_).setConstant(options_.trust_joint);
     if (base_locked_) {trust.head<6>().setZero();}
-    auto x = best.knots, candidate = x, trial = x;
-    std::optional<NominalPlan> screened;
+    auto x = seed, candidate = x, trial = x;
+    std::vector<NominalPlan> screened;
     auto screened_options = simulation_;
     screened_options.dt = std::min(simulation_.screening_dt, simulation_.stall_window);
     auto screening_time = std::chrono::steady_clock::duration::zero();
     const auto time_for_screening = [&] {
-        const auto reserve = screened ? screening_time * (1.0 + screened_options.dt / simulation_.dt) :
+        const auto reserve = !screened.empty() ? screening_time * (1.0 + screened_options.dt / simulation_.dt) :
           screening_time * 1.0;
         return deadline_ - std::chrono::steady_clock::now() > reserve;
       };
@@ -663,7 +742,7 @@ private:
       bool accepted = false;
       if (step(x, current, trust, candidate)) {
         for (double alpha = 1.0; alpha * trust.maxCoeff() >= options_.minimum_step && !expired(); alpha *= 0.5) {
-          for (size_t k = 1; k < x.size(); ++k) {trial[k] = x[k] + alpha * (candidate[k] - x[k]);}
+          for (size_t k = 0; k < x.size(); ++k) {trial[k] = x[k] + alpha * (candidate[k] - x[k]);}
           evaluate(trial, evaluation);
           if (evaluation.merit(options_.constraint_weight) >= current.merit(options_.constraint_weight)) {
             continue;
@@ -673,9 +752,9 @@ private:
           accepted = true;
           if (current.safe && time_for_screening()) {
             const auto start = std::chrono::steady_clock::now();
-            auto plan = finish(x, screened_options);
+            auto plan = finish(x, screened_options, seed_path);
             screening_time = std::max(screening_time, std::chrono::steady_clock::now() - start);
-            if (plan && (!screened || plan->cost < screened->cost)) {screened = std::move(plan);}
+            if (plan) {screened.push_back(std::move(*plan));}
           }
           break;
         }
@@ -685,20 +764,54 @@ private:
         if (trust.maxCoeff() < options_.minimum_step) {break;}
       }
     }
-    if (screened && !expired()) {
-      if (auto plan = finish(screened->knots, simulation_); plan && plan->cost < best.cost) {
+    std::sort(screened.begin(), screened.end(), [](const auto & a, const auto & b) {return a.cost < b.cost;});
+    for (const auto & candidate : screened) {
+      if (expired()) {break;}
+      if (auto plan = finish(candidate.knots, simulation_, seed_path); plan && plan->cost < best.cost) {
         best = std::move(*plan);
+        break;
       }
     }
   }
 
-  std::optional<NominalPlan> finish(const std::vector<V> & x, const StpikOptions & simulation)
+  bool transition_to(const V & target, const std::vector<WholeBodyState> & seed_path,
+    std::vector<WholeBodyState> & path)
+  {
+    auto state = start_.initial_state;
+    set_coordinates(target, state);
+    if ((current_ - target).lpNorm<Eigen::Infinity>() <= simulation_.numerical_tolerance) {return true;}
+    if (!(start_space_->update(state) <= posture_.options.nullspace_tolerance) ||
+      !start_space_->feasible(state)) {return false;}
+    path = seed_path;
+    if (path.empty()) {path.push_back(start_.initial_state);}
+    const V from = coords(path.back()), delta = target - from;
+    if (delta.lpNorm<Eigen::Infinity>() <= simulation_.numerical_tolerance && path.size() >= 2) {
+      path.back() = state;
+      return true;
+    }
+    const double segments = std::max(1.0, std::ceil(delta.lpNorm<Eigen::Infinity>() / posture_.options.radius));
+    V intermediate(n_);
+    for (double i = 1.0; i < segments; ++i) {
+      if (expired()) {return false;}
+      intermediate = from + (i / segments) * delta;
+      set_coordinates(intermediate, state);
+      if (!start_space_->project(state)) {return false;}
+      path.push_back(state);
+    }
+    set_coordinates(target, state);
+    path.push_back(state);
+    return true;
+  }
+
+  std::optional<NominalPlan> finish(const std::vector<V> & x, const StpikOptions & simulation,
+    const std::vector<WholeBodyState> & seed_path)
   {
     if (expired()) {return std::nullopt;}
     NominalPlan plan;
     plan.times = times_;
     for (double time : times_) {plan.progress.push_back(progress_at(time));}
     plan.knots = x;
+    if (!transition_to(x.front(), seed_path, plan.start_path)) {return std::nullopt;}
     plan.method = "stpik_rollout+sqp";
     std::vector<sura_manipulation_actions::BaseCoordinates> base;
     std::vector<V> joints;
@@ -710,9 +823,7 @@ private:
     if (facing_) {plan.facing_path = goal_.facing_path;}
     const StpikCheck::Canceled stop = [this] {return expired();};
     try {
-      plan.validation = validate_ ? validate_(plan, simulation, stop, {}) :
-        StpikCheck::run(clone(), nominal_tracking_goal(goal_, plan), simulation,
-          stop, {}, {}, {}, {}, nullptr, &cost_origin_);
+      plan.validation = validate(plan, simulation, stop, {});
     } catch (const std::runtime_error &) {
       return std::nullopt;
     }
@@ -721,6 +832,7 @@ private:
     return plan;
   }
 
+  const PosturePlan & posture_;
   const StpikSnapshot & start_;
   const Preparation::Goal & goal_;
   const StpikOptions & simulation_;
@@ -730,6 +842,7 @@ private:
   const NominalValidation & validate_;
   const WholeBodyState & cost_origin_;
   std::optional<double> incumbent_cost_;
+  std::optional<StartPostureSpace> start_space_;
   std::chrono::steady_clock::time_point deadline_;
   sura_manipulation_actions::CartesianPosePath path_;
   bool facing_ = false;
@@ -799,7 +912,20 @@ NominalPlan optimize_nominal_trajectory(
 {
   std::string reason;
   if (!options.valid(reason)) {throw std::runtime_error(reason);}
-  Planner planner(start, goal, simulation, options, canceled, feedback, cost_origin, validate, incumbent_cost);
-  return planner.plan();
+  PosturePlan posture;
+  posture.snapshot = start;
+  posture.request = goal;
+  posture.simulation = simulation;
+  posture.target = start.initial_state;
+  return Planner(posture, options, canceled, feedback, cost_origin, validate, incumbent_cost).plan();
+}
+
+NominalPlan optimize_nominal_trajectory(
+  const PosturePlan & posture, const NominalOptions & options, const StpikCheck::Canceled & canceled,
+  const NominalFeedback & feedback)
+{
+  std::string reason;
+  if (!options.valid(reason)) {throw std::runtime_error(reason);}
+  return Planner(posture, options, canceled, feedback, nullptr, {}, posture.summary.cost).plan();
 }
 }  // namespace task_priority_kinematic_control
