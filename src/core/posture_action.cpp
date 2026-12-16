@@ -256,7 +256,10 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
           auto options = nominal_settings();
           options.budget = std::max(0.0, remaining());
           auto nominal = optimize_nominal_trajectory(p, options, canceled,
-            [&](const std::string & stage) {feedback(stage);});
+            [&](const std::string & stage) {
+              RCLCPP_INFO(node_->get_logger(), "WT %s", stage.c_str());
+              feedback(stage);
+            });
           r->proposal.prevention_task_ids = nominal.prevention_task_ids;
           r->proposal.prevention_before = nominal.prevention_before;
           r->proposal.prevention_after = nominal.prevention_after;

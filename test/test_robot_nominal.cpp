@@ -501,6 +501,63 @@ TEST_F(NominalPlannerTest, PreventsActivationDuringTheCartesianRollout)
   EXPECT_DOUBLE_EQ(wt.validation.set_based_active_percent, 0.0);
 }
 
+TEST_F(NominalPlannerTest, RecoversLongSeedWithStartDriftAndAnActivatingHold)
+{
+  std::string vertical_robot = robot;
+  const std::string lateral_axis = "<axis xyz=\"0 1 0\"/>";
+  const auto right_axis = vertical_robot.find(lateral_axis);
+  ASSERT_NE(right_axis, std::string::npos);
+  vertical_robot.replace(right_axis, lateral_axis.size(), "<axis xyz=\"0 0 1\"/>");
+  backend->configure(*model, vertical_robot, rclcpp::get_logger("long_nominal_test"));
+  StpikOptions simulation;
+  simulation.dt = 0.05;
+  // The measured pitch is inside the tilt limits. The perturbed seed
+  // crosses the upper bound by a milliradian with its start base locked.
+  auto tilt = std::make_shared<StabilizeLimitsTask>();
+  tilt->configure("stabilize_limits", "StabilizeLimitsTask", {
+    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-0.3, -0.3})},
+    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{0.3, 0.003})},
+    {"alpha", rclcpp::Parameter("alpha", 0.0005)},
+    {"delta", rclcpp::Parameter("delta", 0.001)}}, context);
+  tasks.insert(tasks.begin() + 1, tilt);
+  backend->update(state);
+  add_position_hold("right", {0, 0, 1});
+  constexpr double duration = 15.0;
+  auto goal = request(0.044, duration);
+  goal.trajectory.target_pose.position.x = goal.trajectory.start_pose.position.x;
+  goal.path_tolerance[2] = goal.goal_tolerance[2] = 0.002;
+  PostureOptions ip;
+  ip.budget = 0.0;
+  auto incumbent = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
+  ASSERT_EQ(incumbent.summary.level, "stpik") << incumbent.summary.kept_reason;
+  ASSERT_GT(incumbent.summary.set_based_active_percent, 0.0);
+
+  // Perturb the sampled start as an imperfectly settled IP rollout could do.
+  // Keep the 15 s continuation from the validated measured-start check.
+  incumbent.target.base_rpy.y() += 0.004;
+  incumbent.target.joint_positions(0) -= 0.002;
+  incumbent.target.joint_positions(1) += 0.029;
+  NominalOptions options;
+  options.budget = 30.0;
+  options.global_fallback = false;
+  std::vector<std::string> phases;
+  const auto wt = optimize_nominal_trajectory(incumbent, options, {},
+    [&](const std::string & phase) {phases.push_back(phase);});
+  ASSERT_FALSE(wt.joints.points.empty()) << wt.kept_reason;
+  EXPECT_EQ(wt.knots.size(), 61u);
+  EXPECT_EQ(wt.relaxation_step, 0);
+  EXPECT_NEAR(wt.knots.front()(6), state.joint_positions(0), 10.0 * simulation.numerical_tolerance);
+  for (const auto & knot : wt.knots) {
+    EXPECT_LE(std::abs(knot_position(knot, "right").z()), options.hold_band + 3e-5);
+  }
+  EXPECT_EQ(wt.validation.outcome, wt.validation.SUCCESS) << wt.validation.message;
+  EXPECT_DOUBLE_EQ(wt.validation.set_based_active_percent, 0.0);
+  ASSERT_FALSE(phases.empty());
+  EXPECT_NE(phases.front().find("locked start correction 0.004"), std::string::npos);
+  EXPECT_NE(phases.front().find("safe true"), std::string::npos);
+  EXPECT_NE(wt.selection_reason.find("incumbent step0"), std::string::npos);
+}
+
 TEST_F(NominalPlannerTest, RelaxesTheWholePathToTheFirstFeasibleBand)
 {
   add_position_hold("left", {1, 0, 0});
@@ -548,12 +605,13 @@ TEST_F(NominalPlannerTest, LayeredSeedRecoversWhenTheIncumbentCannotReachTheHold
   NominalOptions options;
   options.trust_joint = 0.015;
   options.iterations = 1;
-  options.band_ladder = {0.25};
-  options.hold_band_ladder = {0.01};
   options.global_fallback = false;
   const auto infeasible = optimize_nominal_trajectory(incumbent, options, {}, {});
   EXPECT_TRUE(infeasible.joints.points.empty());
   EXPECT_NE(infeasible.kept_reason.find("No feasible"), std::string::npos);
+  EXPECT_NE(infeasible.kept_reason.find("iteration limit"), std::string::npos);
+  EXPECT_NE(infeasible.kept_reason.find("hold(right_position_norm)"), std::string::npos);
+  EXPECT_EQ(infeasible.kept_reason.find("step1"), std::string::npos);
 
   options.global_fallback = true;
   const auto recovered = optimize_nominal_trajectory(incumbent, options, {}, {});
@@ -581,8 +639,10 @@ TEST_F(NominalPlannerTest, ZeroActivationStopsBeforeOtherSeeds)
   EXPECT_EQ(wt.seed, "incumbent");
   EXPECT_NEAR(wt.prevention_after, 0.0, 1e-7);
   EXPECT_DOUBLE_EQ(wt.validation.set_based_active_percent, 0.0);
-  EXPECT_EQ(phases, (std::vector<std::string>{
-    "Direct transcription SQP from incumbent", "Validating direct transcription candidate in STPIK"}));
+  ASSERT_EQ(phases.size(), 2u);
+  EXPECT_EQ(phases.front().find("incumbent step0"), 0u);
+  EXPECT_NE(phases.front().find("safe true"), std::string::npos);
+  EXPECT_EQ(phases.back(), "Validating direct transcription candidate in STPIK");
 }
 
 TEST_F(NominalPlannerTest, SmoothnessReducesKnotAcceleration)
