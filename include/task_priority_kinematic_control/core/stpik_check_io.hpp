@@ -48,7 +48,6 @@ public:
         }
       }
     }
-    scalar("posture.nominal.activation_margin", PostureCostOptions{}.activation_margin);
     if (!node->has_parameter("posture.prevention_exclude")) {
       node->template declare_parameter<std::vector<std::string>>(
         "posture.prevention_exclude", PostureCostOptions{}.prevention_exclude);
@@ -83,7 +82,6 @@ public:
       }
     }
     out.cost.prevention_exclude = node->get_parameter("posture.prevention_exclude").as_string_array();
-    out.cost.activation_margin = node->get_parameter("posture.nominal.activation_margin").as_double();
     out.dt = node->get_parameter("stpik.dt").as_double();
     out.screening_dt = node->get_parameter("stpik.screening_dt").as_double();
     out.stall_window = node->get_parameter("stpik.stall_window").as_double();
@@ -129,7 +127,7 @@ public:
     timer_ = node->create_wall_timer(std::chrono::milliseconds(20), [this]() {poll();});
   }
 
-  std::optional<std::pair<StpikSnapshot, StpikAction::Result>> planning_seed(
+  std::optional<StpikPlanningSeed> planning_seed(
     const StpikAction::Goal &, const StpikOptions &);
 
   // May be called at lifecycle shutdown before the host destroys state/backend.
@@ -220,6 +218,7 @@ private:
   {
     StpikAction::Result decision;
     PredictionVisualization visualize;
+    StpikTrace trace;
   };
   using Visualization = sura_manipulation_actions::msg::LocalPredictionVisualization;
   std::future<Work> worker_;
@@ -230,6 +229,7 @@ private:
   std::optional<StpikSnapshot> snapshot_, validated_snapshot_;
   StpikAction::Goal request_, validated_request_;
   StpikAction::Result planning_report_;
+  StpikTrace planning_trace_;
   StpikOptions settings_, validated_settings_;
   uint64_t next_id_ = 0, validated_id_ = 0;
   rclcpp_action::Server<StpikAction>::SharedPtr server_;

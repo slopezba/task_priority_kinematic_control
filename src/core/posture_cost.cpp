@@ -46,7 +46,7 @@ double PostureCostOptions::roll_weight(std::string_view task_id) const
 PostureCost::PostureCost(const PostureCostOptions & options, const WholeBodyState & origin,
   const Tasks & tasks, const std::vector<int> & base_axes, std::string_view roll_task_id)
 : movement_(options.movement), tilt_(options.tilt), translation_scale_(options.translation_scale),
-  roll_weight_(options.roll_weight(roll_task_id)), preventive_deficit_(options.preventive_deficit()),
+  roll_weight_(options.roll_weight(roll_task_id)),
   origin_(origin), base_axes_(base_axes),
   roll_index_(tasks.size()),
   joint_scale_(Eigen::VectorXd::Ones(origin.joint_positions.size())),
@@ -84,8 +84,7 @@ PostureCost::Sample PostureCost::sample(const WholeBodyState & state, double rol
   const PostureCostOptions::Weights * weights = nullptr;
   const auto score_margin = [&](double deficit, double hard, const auto & row) {
       if (!(deficit > 0.0) || !std::isfinite(deficit)) {return;}
-      const double inside = secondary_only ? 0.0 :
-        std::max(0.0, deficit - (std::isfinite(hard) ? preventive_deficit_ : 1.0));
+      const double inside = std::max(0.0, deficit - (std::isfinite(hard) ? 0.0 : 1.0));
       // The smoothstep spans one activation-to-release width, centered at activation.
       const double x = std::clamp(deficit - 0.5, 0.0, 1.0);
       const double activation = x * x * (3.0 - 2.0 * x);

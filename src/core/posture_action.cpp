@@ -42,11 +42,21 @@ PostureAction::PostureAction(
       {"activation_tie_tolerance", NominalOptions{}.activation_tie_tolerance},
       {"trust_position", 0.08}, {"trust_angle", 0.15}, {"trust_joint", 0.3},
       {"equality_tolerance", 0.02}, {"velocity_fraction", 0.8},
-      {"minimum_step", 0.001}, {"constraint_weight", 100.0}, {"regularization", 1e-4}})
+      {"minimum_step", 0.001}, {"constraint_weight", 100.0}, {"regularization", 1e-4},
+      {"smooth_weight", NominalOptions{}.smooth_weight}, {"soft_task_weight", NominalOptions{}.soft_task_weight},
+      {"path_band_fraction", NominalOptions{}.path_band_fraction}, {"hold_band", NominalOptions{}.hold_band}})
   {
     auto name = "posture.nominal." + pair.first;
     if (!node_->has_parameter(name)) {node_->declare_parameter(name, pair.second);}
   }
+  const auto declare_nominal = [this](const std::string & suffix, const auto & value) {
+      const auto name = "posture.nominal." + suffix;
+      if (!node_->has_parameter(name)) {node_->declare_parameter(name, value);}
+    };
+  declare_nominal("band_ladder", NominalOptions{}.band_ladder);
+  declare_nominal("hold_band_ladder", NominalOptions{}.hold_band_ladder);
+  declare_nominal("global_fallback", NominalOptions{}.global_fallback);
+  declare_nominal("ip_seeds", static_cast<int64_t>(PostureOptions{}.nominal_seeds));
   server_ = rclcpp_action::create_server<Preparation>(
     node_, "task_priority/prepare_cartesian_posture",
     [this](const auto &, std::shared_ptr<const Preparation::Goal> g) {
@@ -114,6 +124,11 @@ PostureOptions PostureAction::settings() const
     };
   options.samples = count("samples");
   options.refine_best = count("refine_best");
+  const auto seeds = node_->get_parameter("posture.nominal.ip_seeds").as_int();
+  if (seeds < 0 || seeds > std::numeric_limits<unsigned>::max()) {
+    throw std::runtime_error("Invalid posture.nominal.ip_seeds");
+  }
+  options.nominal_seeds = static_cast<unsigned>(seeds);
   return options;
 }
 NominalOptions PostureAction::nominal_settings() const
@@ -132,6 +147,13 @@ NominalOptions PostureAction::nominal_settings() const
   options.minimum_step = value("minimum_step");
   options.constraint_weight = value("constraint_weight");
   options.regularization = value("regularization");
+  options.smooth_weight = value("smooth_weight");
+  options.soft_task_weight = value("soft_task_weight");
+  options.path_band_fraction = value("path_band_fraction");
+  options.hold_band = value("hold_band");
+  options.band_ladder = node_->get_parameter("posture.nominal.band_ladder").as_double_array();
+  options.hold_band_ladder = node_->get_parameter("posture.nominal.hold_band_ladder").as_double_array();
+  options.global_fallback = node_->get_parameter("posture.nominal.global_fallback").as_bool();
   std::string reason;
   if (!options.valid(reason)) {throw std::runtime_error("Invalid posture.nominal parameters: " + reason);}
   return options;
@@ -204,12 +226,13 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         if (g.baseline_validation_id && !baseline) {
           throw std::runtime_error("Planning snapshot for the geometric path is unavailable");
         }
-        auto snapshot = baseline ? std::move(baseline->first) : capture();
+        auto snapshot = baseline ? std::move(baseline->snapshot) : capture();
         options.budget = std::max(0.0, remaining() * (g.full_trajectory ? g.initial_posture_fraction : 1.0));
         // The search returns its incumbent when its budget ends. Only a canceled
         // action should discard that result.
         plan_ = optimize_posture(std::move(snapshot), g, simulation, options, canceled,
-          [&](unsigned n) {feedback("Screening null-space posture", n);}, baseline ? &baseline->second : nullptr);
+          [&](unsigned n) {feedback("Screening null-space posture", n);}, baseline ? &baseline->report : nullptr,
+          baseline ? std::move(baseline->trace) : StpikTrace{});
         plan_->summary.preparation_id =
           static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
       }
@@ -241,6 +264,13 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
           r->proposal.incumbent_stage1_activation = nominal.incumbent_activation;
           r->proposal.activation_tie_tolerance = options.activation_tie_tolerance;
           r->proposal.nominal_selection_reason = nominal.selection_reason;
+          r->proposal.nominal_seed = nominal.seed;
+          r->proposal.nominal_relaxation_step = nominal.relaxation_step;
+          r->proposal.nominal_path_band_fraction = nominal.path_band_fraction;
+          r->proposal.nominal_hold_band = nominal.hold_band;
+          r->proposal.nominal_seed_seconds = nominal.seed_seconds;
+          r->proposal.nominal_sqp_seconds = nominal.sqp_seconds;
+          r->proposal.nominal_validation_seconds = nominal.validation_seconds;
           if (!nominal.joints.points.empty()) {
             PosturePlan transition;
             transition.snapshot = p.snapshot;
@@ -266,10 +296,6 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
             r->proposal.incumbent_task_costs = p.summary.task_costs;
             sura_manipulation_actions::copyStpikMetrics(nominal.validation, r->proposal);
             r->proposal.level = "wt";
-            for (const auto & [knot, task] : nominal.relaxed_knots) {
-              r->proposal.relaxed_knot_indices.push_back(knot);
-              r->proposal.relaxed_task_ids.push_back(task);
-            }
             r->proposal.kept_reason.clear();
             fill_nominal(nominal, *r);
             nominal_ = std::move(nominal);

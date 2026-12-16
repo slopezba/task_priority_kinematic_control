@@ -130,6 +130,21 @@ private:
     const std::vector<std::shared_ptr<TaskBase>> &, const std::string & streamed_pose, const std::vector<std::string> & streamed_facing);
 };
 
+// Continuation states from a completed check, in whole-body knot coordinates.
+struct StpikTrace
+{
+  std::vector<double> times;
+  std::vector<Eigen::VectorXd> coordinates;
+  void append(const WholeBodyState &, double time);
+};
+
+struct StpikPlanningSeed
+{
+  StpikSnapshot snapshot;
+  StpikAction::Result report;
+  StpikTrace trace;
+};
+
 class StpikCheck
 {
 public:

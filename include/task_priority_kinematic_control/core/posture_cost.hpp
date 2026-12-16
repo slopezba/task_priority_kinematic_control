@@ -21,9 +21,6 @@ struct PostureCostOptions
   double collision = 1.0, facing_distance = 1.0, facing_roll = 1.0;
   double preferred_margin = 0.1, activation_time = 0.01;
   double translation_scale = 0.15;
-  // Fraction of the activation-to-release width to leave beyond activation.
-  double activation_margin = 1.0;
-  double preventive_deficit() const {return 1.0 - activation_margin;}
   TaskWeights task_weights, task_activation_weights, task_preferred_margin_weights, task_prevention_weights;
   std::vector<std::string> prevention_exclude{"Facing_roll"};
   double prevention_weight(std::string_view task_id) const;
@@ -76,7 +73,7 @@ public:
 private:
   double displacement(const WholeBodyState &, const Residual &, bool include_tilt);
   struct WeightedTask {const TaskBase * task; PostureCostOptions::Weights weights;};
-  double movement_, tilt_, translation_scale_, roll_weight_, preventive_deficit_;
+  double movement_, tilt_, translation_scale_, roll_weight_;
   const WholeBodyState & origin_;
   const std::vector<int> & base_axes_;
   std::vector<WeightedTask> tasks_;

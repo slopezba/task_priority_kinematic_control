@@ -674,6 +674,21 @@ StpikAction::Result run_facing(
 }
 }
 
+void StpikTrace::append(const WholeBodyState & state, double time)
+{
+  times.push_back(time);
+  auto & sample = coordinates.emplace_back(6 + state.joint_positions.size());
+  sample << state.base_position, state.base_rpy, state.joint_positions;
+  if (coordinates.size() > 1) {
+    // The integrator reports principal Euler angles. Interpolate through the wrap.
+    const double turn = 2.0 * std::acos(-1.0);
+    const auto & previous = coordinates[coordinates.size() - 2];
+    for (int axis : {3, 5}) {
+      sample(axis) = previous(axis) + std::remainder(sample(axis) - previous(axis), turn);
+    }
+  }
+}
+
 bool StpikOptions::valid(std::string & reason) const
 {
   for (const auto & [name, member] : PostureCostOptions::parameters) {
@@ -689,10 +704,6 @@ bool StpikOptions::valid(std::string & reason) const
         return false;
       }
     }
-  }
-  if (!(cost.activation_margin >= 0.0 && cost.activation_margin <= 1.0)) {
-    reason = "posture.nominal.activation_margin must be a fraction in [0, 1]";
-    return false;
   }
   for (double positive : {dt, screening_dt, stall_window, min_position_progress, min_orientation_progress,
       singular_value_tolerance, wall_timeout})
@@ -726,7 +737,6 @@ std::string StpikOptions::configuration_key() const
       << snapshot_position_tolerance << ':' << snapshot_orientation_tolerance << ':'
       << rejoin_position_tolerance << ':' << rejoin_orientation_tolerance;
   for (const auto & entry : PostureCostOptions::parameters) {out << ':' << cost.*entry.second;}
-  out << ':' << cost.activation_margin;
   for (const auto & id : cost.prevention_exclude) {out << ':' << id.size() << ':' << id;}
   for (double limit : velocity_limits) {out << ':' << limit;}
   for (const auto & [name, member] : PostureCostOptions::task_parameters) {

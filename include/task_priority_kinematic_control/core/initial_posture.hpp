@@ -16,7 +16,7 @@ struct PostureOptions
   double minimum_step = 0.001;
   int correction_iterations = 4;
   unsigned screening_stride = 3, max_candidates = 5;
-  unsigned samples = 24, refine_best = 3;
+  unsigned samples = 24, refine_best = 3, nominal_seeds = 3;
   bool move_base = false;
 };
 struct PosturePlan
@@ -25,8 +25,14 @@ struct PosturePlan
   Preparation::Goal request;
   WholeBodyState target;
   std::vector<WholeBodyState> path;
-  // Best coarse global sample, available to wt even if ip kept the incumbent.
-  std::vector<WholeBodyState> sampled_path;
+  struct Seed
+  {
+    std::vector<WholeBodyState> path;
+    StpikTrace trace;
+  };
+  std::optional<StpikAction::Result> validation;
+  StpikTrace trace;
+  std::vector<Seed> sampled_seeds;
   PostureSummary summary;
   PostureOptions options;
   StpikOptions simulation;
@@ -79,7 +85,7 @@ StpikCheck::ValidateTasks validate_posture_hierarchy(
 PosturePlan optimize_posture(
   StpikSnapshot snapshot, const Preparation::Goal &,
   const StpikOptions &, const PostureOptions &, const StpikCheck::Canceled &,
-  const std::function<void(unsigned)> & feedback, const StpikAction::Result * baseline = nullptr);
+  const std::function<void(unsigned)> & feedback, const StpikAction::Result * baseline = nullptr, StpikTrace baseline_trace = {});
 // Cartesian tracking request equivalent to a posture preparation goal.
 StpikAction::Goal posture_tracking_goal(const Preparation::Goal &);
 // Build the check for a candidate using the measured start in plan.snapshot.

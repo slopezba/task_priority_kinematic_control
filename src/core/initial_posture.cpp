@@ -729,7 +729,7 @@ PosturePlan optimize_posture(
   StpikSnapshot snapshot, const Preparation::Goal & goal,
   const StpikOptions & simulation, const PostureOptions & options,
   const StpikCheck::Canceled & canceled, const std::function<void(unsigned)> & feedback,
-  const StpikAction::Result * baseline)
+  const StpikAction::Result * baseline, StpikTrace baseline_trace)
 {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(options.budget);
   PosturePlan best;
@@ -749,9 +749,13 @@ PosturePlan optimize_posture(
       measured = recheck_posture(best, [&] {
           return (canceled && canceled()) ||
             (options.budget > 0.0 && std::chrono::steady_clock::now() >= deadline);
+        }, nullptr, nullptr, [&](const WholeBodyState & state, double time) {
+          baseline_trace.append(state, time);
         });
       baseline = &*measured;
     }
+    best.validation = *baseline;
+    best.trace = std::move(baseline_trace);
     if (baseline->outcome == baseline->SUCCESS && std::isfinite(baseline->cost)) {
       sura_manipulation_actions::copyStpikMetrics(*baseline, best.summary);
       best.summary.level = "stpik";
@@ -804,10 +808,11 @@ PosturePlan optimize_posture(
       double cost;
       std::vector<WholeBodyState> path;
       const char * source;
+      StpikTrace trace;
     };
     const auto order = [](const Candidate & a, const Candidate & b) {return a.cost < b.cost;};
     std::vector<Candidate> global, shortlist;
-    const auto retained_samples = std::max(1u, options.refine_best);
+    const auto retained_samples = std::max({1u, options.refine_best, options.nominal_seeds});
     PosturePlan candidate = best;
     candidate.simulation.dt = std::min(simulation.screening_dt, simulation.stall_window);
     const double fine_ratio = std::max(1.0, candidate.simulation.dt / simulation.dt);
@@ -823,12 +828,17 @@ PosturePlan optimize_posture(
         candidate.target = candidate.path.back();
         candidate.move = true;
         try {
-          const auto report = recheck_posture(candidate, stop);
+          StpikTrace trace;
+          StpikCheck::Observer observe;
+          if (&results == &global && options.nominal_seeds > 0) {
+            observe = [&](const WholeBodyState & state, double time) {trace.append(state, time);};
+          }
+          const auto report = recheck_posture(candidate, stop, nullptr, nullptr, observe);
           if (report.outcome == report.SUCCESS && std::isfinite(report.cost)) {
             const auto where = std::lower_bound(results.begin(), results.end(), report.cost,
               [](const auto & item, double value) {return item.cost < value;});
             if (where != results.end() || results.size() < limit) {
-              results.insert(where, {report.cost, candidate.path, source});
+              results.insert(where, {report.cost, candidate.path, source, std::move(trace)});
               if (results.size() > limit) {results.pop_back();}
             }
           }
@@ -934,8 +944,12 @@ PosturePlan optimize_posture(
     const auto validation_start = std::chrono::steady_clock::now();
     best.summary.ip_refinement_seconds = std::chrono::duration<double>(validation_start - refinement_start).count();
     candidate.simulation = simulation;
-    if (!global.empty()) {best.sampled_path = global.front().path;}
-    for (auto & sample : global) {shortlist.push_back(std::move(sample));}
+    for (size_t i = 0; i < std::min<size_t>(options.nominal_seeds, global.size()); ++i) {
+      best.sampled_seeds.push_back({global[i].path, std::move(global[i].trace)});
+    }
+    for (size_t i = 0; i < std::min<size_t>(std::max(1u, options.refine_best), global.size()); ++i) {
+      shortlist.push_back(std::move(global[i]));
+    }
     std::sort(shortlist.begin(), shortlist.end(), order);
     const auto finalists = std::min<size_t>(options.refine_best, shortlist.size());
     for (size_t i = 0; i < finalists && !stop(); ++i) {
@@ -945,9 +959,13 @@ PosturePlan optimize_posture(
       set_posture_path(candidate, std::move(entry.path));
       ++best.summary.ip_candidates_validated;
       try {
-        const auto report = recheck_posture(candidate, stop);
+        StpikTrace trace;
+        const auto report = recheck_posture(candidate, stop, nullptr, nullptr,
+          [&](const WholeBodyState & state, double time) {trace.append(state, time);});
         if (report.outcome != report.SUCCESS || !std::isfinite(report.cost) ||
           !(report.cost < best.summary.cost)) {continue;}
+        best.validation = report;
+        best.trace = std::move(trace);
         sura_manipulation_actions::copyStpikMetrics(report, best.summary);
         best.summary.level = "ip";
         best.summary.start_posture_source = entry.source;

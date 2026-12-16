@@ -422,6 +422,12 @@ TEST_F(NominalPlannerTest, GlobalSamplingEscapesAStationaryLocalPosture)
   ip.refine_best = 1;
   const auto global = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
   ASSERT_EQ(global.summary.level, "ip") << global.summary.kept_reason;
+  ASSERT_FALSE(global.sampled_seeds.empty());
+  EXPECT_LE(global.sampled_seeds.size(), global.options.nominal_seeds);
+  for (const auto & seed : global.sampled_seeds) {
+    EXPECT_GE(seed.path.size(), 2u);
+    EXPECT_FALSE(seed.trace.times.empty());
+  }
   EXPECT_EQ(global.summary.start_posture_source, "ip_sampled");
   EXPECT_GT(global.summary.samples_evaluated, global.summary.ip_candidates_validated);
   EXPECT_EQ(global.summary.ip_candidates_validated, ip.refine_best);
@@ -458,11 +464,10 @@ TEST_F(NominalPlannerTest, NominalKeepsTheHoldInsideTheActivationRadius)
   EXPECT_LT(wt.planned_activation, wt.incumbent_activation - NominalOptions{}.activation_tie_tolerance);
   EXPECT_GT(wt.prevention_before, 0.0);
   EXPECT_NEAR(wt.prevention_after, 0.0, 1e-7);
-  EXPECT_TRUE(wt.relaxed_knots.empty());
-  // The runtime releases at limit minus release_margin plus eps.
-  constexpr double release_radius = 0.05 - 0.02 + 0.0001;
+  EXPECT_EQ(wt.relaxation_step, 0);
+  EXPECT_EQ(wt.seed, "incumbent");
   for (const auto & knot : wt.knots) {
-    EXPECT_LE(std::abs(knot_position(knot, "right").y()), release_radius + simulation.numerical_tolerance);
+    EXPECT_LE(std::abs(knot_position(knot, "right").y()), NominalOptions{}.hold_band + 3e-5);
   }
   EXPECT_DOUBLE_EQ(wt.validation.set_based_active_percent, 0.0);
 }
@@ -496,53 +501,117 @@ TEST_F(NominalPlannerTest, PreventsActivationDuringTheCartesianRollout)
   EXPECT_DOUBLE_EQ(wt.validation.set_based_active_percent, 0.0);
 }
 
-TEST_F(NominalPlannerTest, ReportsRelaxedHoldKnotsWhenTheToolPathRequiresThem)
+TEST_F(NominalPlannerTest, RelaxesTheWholePathToTheFirstFeasibleBand)
 {
   add_position_hold("left", {1, 0, 0});
-  tasks.front()->configure("joint_limits", "JointLimitsTask", {
-    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-1.0, -1.0})},
-    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{1.0, 1.0})},
-    {"alpha", rclcpp::Parameter("alpha", 0.1)}, {"delta", rclcpp::Parameter("delta", 0.2)}}, context);
-  state.joint_positions(1) = 0.875;
-  backend->update(state);
   auto goal = request(0.0, 1.0);
-  goal.trajectory.target_pose.position.x += 0.044;
-  goal.path_tolerance[0] = goal.goal_tolerance[0] = 0.002;
+  goal.trajectory.target_pose.position.x += 0.0115;
+  goal.path_tolerance[0] = goal.goal_tolerance[0] = 0.004;
+  NominalOptions options;
+  options.band_ladder = {0.25, 0.5};
+  options.hold_band_ladder = {0.01};
+  const auto validate = [&](const NominalPlan & plan, const StpikOptions & simulation,
+    const StpikCheck::Canceled & canceled, const StpikCheck::Observer & observe) {
+      PosturePlan trial;
+      trial.snapshot = snapshot();
+      trial.request = goal;
+      trial.simulation = simulation;
+      set_posture_path(trial, plan.start_path);
+      const auto continuation = nominal_tracking_goal(goal, plan);
+      return recheck_posture(trial, canceled, nullptr, &continuation, observe);
+    };
+  // No incumbent cost comparison is needed to exercise the band ladder.
+  const auto wt = optimize_nominal_trajectory(snapshot(), goal, {}, options, {}, {}, nullptr,
+    validate, std::numeric_limits<double>::infinity());
+  ASSERT_FALSE(wt.joints.points.empty()) << wt.kept_reason;
+  EXPECT_EQ(wt.validation.outcome, wt.validation.SUCCESS);
+  EXPECT_EQ(wt.relaxation_step, 1);
+  EXPECT_DOUBLE_EQ(wt.path_band_fraction, 0.5);
+  EXPECT_DOUBLE_EQ(wt.hold_band, 0.01);
+  const double final_position = knot_position(wt.knots.back(), "left").x();
+  EXPECT_GE(final_position, 0.0095 - 3e-5);
+  EXPECT_LE(final_position, 0.01 + 3e-5);
+}
+
+TEST_F(NominalPlannerTest, LayeredSeedRecoversWhenTheIncumbentCannotReachTheHoldBand)
+{
+  add_position_hold("right", {0, 1, 0});
+  state.joint_positions(1) = 0.037;
+  backend->update(state);
   StpikOptions simulation;
   simulation.dt = 0.02;
-  simulation.screening_dt = 0.05;
-  simulation.cost.task_preferred_margin_weights["joint_limits"] = 2.0;
   PostureOptions ip;
   ip.budget = 0.0;
-  ip.duration = 0.5;  // A short, reachable transition for this one-second tool path.
-  const auto incumbent = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
+  auto incumbent = optimize_posture(snapshot(), request(0.0, 1.0), simulation, ip, {}, {});
   ASSERT_EQ(incumbent.summary.level, "stpik");
-  const auto wt = optimize_nominal_trajectory(incumbent, {}, {}, {});
+
+  NominalOptions options;
+  options.trust_joint = 0.015;
+  options.iterations = 1;
+  options.band_ladder = {0.25};
+  options.hold_band_ladder = {0.01};
+  options.global_fallback = false;
+  const auto infeasible = optimize_nominal_trajectory(incumbent, options, {}, {});
+  EXPECT_TRUE(infeasible.joints.points.empty());
+  EXPECT_NE(infeasible.kept_reason.find("No feasible"), std::string::npos);
+
+  options.global_fallback = true;
+  const auto recovered = optimize_nominal_trajectory(incumbent, options, {}, {});
+  ASSERT_FALSE(recovered.joints.points.empty()) << recovered.kept_reason;
+  EXPECT_EQ(recovered.seed, "layered_dp");
+  EXPECT_EQ(recovered.relaxation_step, 0);
+  EXPECT_NEAR(recovered.prevention_after, 0.0, 1e-7);
+  EXPECT_DOUBLE_EQ(recovered.validation.set_based_active_percent, 0.0);
+}
+
+TEST_F(NominalPlannerTest, ZeroActivationStopsBeforeOtherSeeds)
+{
+  add_position_hold("right", {0, 1, 0});
+  state.joint_positions(1) = 0.037;
+  backend->update(state);
+  PostureOptions ip;
+  ip.budget = 0.0;
+  auto incumbent = optimize_posture(snapshot(), request(0.0, 1.0), {}, ip, {}, {});
+  ASSERT_EQ(incumbent.summary.level, "stpik");
+  incumbent.sampled_seeds.push_back({{state, state}, incumbent.trace});
+  std::vector<std::string> phases;
+  const auto wt = optimize_nominal_trajectory(incumbent, {}, {},
+    [&](const std::string & phase) {phases.push_back(phase);});
   ASSERT_FALSE(wt.joints.points.empty()) << wt.kept_reason;
-  EXPECT_LT(wt.cost, incumbent.summary.cost);
-  EXPECT_EQ(wt.validation.outcome, wt.validation.SUCCESS);
-  ASSERT_FALSE(wt.relaxed_knots.empty());
-  EXPECT_NE(std::find(wt.relaxed_knots.begin(), wt.relaxed_knots.end(),
-    std::make_pair(static_cast<uint32_t>(wt.knots.size() - 1), std::string("left_position_norm"))),
-    wt.relaxed_knots.end());
-  const double final_position = knot_position(wt.knots.back(), "left").x();
-  EXPECT_GT(final_position, 0.04);
-  EXPECT_NEAR(final_position, 0.044 - goal.path_tolerance[0], 1e-5);
-  EXPECT_LE(final_position, 0.05);
-  sura_manipulation_actions::CartesianPosePath path;
-  std::string reason;
-  ASSERT_TRUE(path.initTimed(goal.trajectory, reason)) << reason;
-  constexpr double release_radius = 0.05 - 0.02 + 0.0001;
-  double minimum_prevention = 0.0;
-  for (const double time : wt.times) {
-    const double slack = std::max(0.0, path.sample(time).translation().x() -
-      goal.path_tolerance[0] - release_radius) / (0.04 - release_radius);
-    minimum_prevention += slack * slack / (wt.times.size() - 1);
-  }
-  EXPECT_NEAR(wt.prevention_after, minimum_prevention, 0.005);
-  EXPECT_LT(wt.prevention_after, wt.prevention_before);
-  // A free joint still has a secondary optimum within the preventive solution.
-  EXPECT_LT(wt.knots.front()(7), state.joint_positions(1));
+  EXPECT_EQ(wt.seed, "incumbent");
+  EXPECT_NEAR(wt.prevention_after, 0.0, 1e-7);
+  EXPECT_DOUBLE_EQ(wt.validation.set_based_active_percent, 0.0);
+  EXPECT_EQ(phases, (std::vector<std::string>{
+    "Direct transcription SQP from incumbent", "Validating direct transcription candidate in STPIK"}));
+}
+
+TEST_F(NominalPlannerTest, SmoothnessReducesKnotAcceleration)
+{
+  auto goal = request(0.08, 2.0);
+  goal.path_tolerance[0] = goal.goal_tolerance[0] = 0.03;
+  goal.path_tolerance[2] = goal.goal_tolerance[2] = 0.03;
+  NominalOptions options;
+  options.smooth_weight = 0.0;
+  const auto solve = [&](const NominalOptions & settings) {
+      return optimize_nominal_trajectory(snapshot(), goal, {}, settings, {}, {}, nullptr, {},
+        std::numeric_limits<double>::infinity());
+    };
+  const auto unsmoothed = solve(options);
+  options.smooth_weight = 1.0;
+  const auto smoothed = solve(options);
+  ASSERT_FALSE(unsmoothed.knots.empty());
+  ASSERT_FALSE(unsmoothed.joints.points.empty()) << unsmoothed.kept_reason;
+  ASSERT_FALSE(smoothed.joints.points.empty()) << smoothed.kept_reason;
+  const auto acceleration = [](const NominalPlan & plan) {
+      double sum = 0.0;
+      for (size_t k = 0; k < plan.knots.size(); ++k) {
+        const auto previous = k == 0 ? 0 : k - 1;
+        const auto next = std::min(k + 1, plan.knots.size() - 1);
+        sum += (plan.knots[previous] - 2.0 * plan.knots[k] + plan.knots[next]).squaredNorm();
+      }
+      return sum;
+    };
+  EXPECT_LT(acceleration(smoothed), acceleration(unsmoothed));
 }
 
 TEST_F(NominalPlannerTest, AlreadyReachedPostureStartsTheValidatedContinuationImmediately)
@@ -1024,6 +1093,21 @@ TEST_F(FacingNominalTest, FacingRollErrorUsesTheNamedWeightInTheRollout)
   EXPECT_GT(roll_cost(baseline), 0.0);
   EXPECT_DOUBLE_EQ(roll_cost(unweighted), 0.0);
   EXPECT_NEAR(baseline.cost - unweighted.cost, roll_cost(baseline), 1e-12);
+}
+
+TEST_F(FacingNominalTest, ZeroIncumbentActivationSkipsWholeTrajectorySearch)
+{
+  PostureOptions ip;
+  ip.budget = 0.0;
+  const auto incumbent = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
+  ASSERT_EQ(incumbent.summary.level, "stpik") << incumbent.summary.kept_reason;
+  const auto wt = optimize_nominal_trajectory(incumbent, options, {},
+    [](const std::string & phase) {ADD_FAILURE() << phase;});
+  EXPECT_TRUE(wt.joints.points.empty());
+  EXPECT_DOUBLE_EQ(wt.incumbent_activation, 0.0);
+  EXPECT_EQ(wt.kept_reason, "incumbent already at zero activation");
+  EXPECT_EQ(std::find(wt.prevention_task_ids.begin(), wt.prevention_task_ids.end(), roll->id()),
+    wt.prevention_task_ids.end());
 }
 
 TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncremental)

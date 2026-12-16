@@ -11,7 +11,7 @@
 
 namespace task_priority_kinematic_control
 {
-// SQP from a STPIK rollout, with validation of every admitted result. Knots are ordered as
+// Direct transcription with SQP and STPIK validation. Knots are ordered as
 // [world xyz, ZYX roll/pitch/yaw, controller joints].
 struct NominalOptions
 {
@@ -29,6 +29,12 @@ struct NominalOptions
   double constraint_weight = 100.0;
   double regularization = 1e-4;
   double activation_tie_tolerance = 0.01;
+  double smooth_weight = 1.0, soft_task_weight = 50.0;
+  double path_band_fraction = 0.25;
+  double hold_band = 0.01;  // Metres for translation, radians for orientation.
+  std::vector<double> band_ladder{0.25, 0.5, 1.0};
+  std::vector<double> hold_band_ladder{0.01, 0.03};
+  bool global_fallback = true;
   bool valid(std::string & reason) const;
 };
 
@@ -40,14 +46,16 @@ struct NominalPlan
   trajectory_msgs::msg::JointTrajectory joints;
   trajectory_msgs::msg::MultiDOFJointTrajectory base;
   sura_manipulation_actions::msg::FacingPath facing_path;
-  std::string method;
+  std::string method, seed;
+  int relaxation_step = -1;
+  double path_band_fraction = 0.0, hold_band = 0.0;
+  double seed_seconds = 0.0, sqp_seconds = 0.0, validation_seconds = 0.0;
   double cost = 0.0;
   std::string kept_reason, selection_reason;
   std::vector<std::string> prevention_task_ids;
   double prevention_before = 0.0, prevention_after = 0.0;
   double planned_activation = 0.0, incumbent_activation = 0.0;
   StpikAction::Result validation;
-  std::vector<std::pair<uint32_t, std::string>> relaxed_knots;
 };
 
 using NominalValidation = std::function<StpikAction::Result(

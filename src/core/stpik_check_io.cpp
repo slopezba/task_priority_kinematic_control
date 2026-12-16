@@ -26,7 +26,7 @@ bool StpikCheckIO::same_request(const StpikAction::Goal & a, const StpikAction::
     a.facing_tasks == b.facing_tasks && a.facing_guard_tasks == b.facing_guard_tasks;
 }
 
-std::optional<std::pair<StpikSnapshot, StpikAction::Result>> StpikCheckIO::planning_seed(
+std::optional<StpikPlanningSeed> StpikCheckIO::planning_seed(
   const StpikAction::Goal & goal, const StpikOptions & options)
 {
   std::scoped_lock lock(mutex_);
@@ -34,7 +34,7 @@ std::optional<std::pair<StpikSnapshot, StpikAction::Result>> StpikCheckIO::plann
     !validated_request_.planning_only || !same_request(goal, validated_request_) ||
     options.configuration_key() != validated_settings_.configuration_key())
   {return std::nullopt;}
-  return std::make_pair(*validated_snapshot_, planning_report_);
+  return StpikPlanningSeed{*validated_snapshot_, planning_report_, planning_trace_};
 }
 
 bool StpikCheckIO::facing_ready(
@@ -141,10 +141,14 @@ void StpikCheckIO::accept(const std::shared_ptr<Handle> & handle)
           if (!goal.prediction.visualization_id) {work.visualize = {};}
           return work;
         }
+        StpikCheck::Observer observe;
+        if (goal.planning_only) {
+          observe = [&](const WholeBodyState & state, double time) {work.trace.append(state, time);};
+        }
         work.decision = StpikCheck::run(std::move(snapshot), goal, settings,
           [this]() {return cancel_.load();}, [this](double time, double total) {
             progress_time_.store(time); progress_total_.store(total);
-          });
+          }, observe, {}, {}, nullptr, nullptr, true);
         return work;
       });
   } catch (const std::exception & exception) {
@@ -222,7 +226,10 @@ void StpikCheckIO::poll()
         validated_snapshot_ = std::move(snapshot_); validated_request_ = request_;
         validated_settings_ = settings_; validated_id_ = ++next_id_;
         result.validation_id = validated_id_;
-        if (request_.planning_only) {planning_report_ = result;}
+        if (request_.planning_only) {
+          planning_report_ = result;
+          planning_trace_ = std::move(work.trace);
+        }
         if (work.visualize) {
           pending_visualization_ = [this, publisher = visualization_publisher_,
               id = request_.prediction.visualization_id, epoch = visualization_epoch_.load(),

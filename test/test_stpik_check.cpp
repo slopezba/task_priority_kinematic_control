@@ -693,8 +693,10 @@ TEST_F(SplitFacingStpikTest, PlanningSnapshotIsReusedAndCheckedForDriftAtAdmissi
   request.planning_only = false;
   const auto seed = io.planning_seed(request, StpikCheckIO::read_options(node.get()));
   ASSERT_TRUE(seed);
-  EXPECT_DOUBLE_EQ(seed->second.cost, planned->cost);
-  EXPECT_TRUE(seed->first.initial_state.joint_positions.isApprox(state.joint_positions));
+  EXPECT_DOUBLE_EQ(seed->report.cost, planned->cost);
+  ASSERT_FALSE(seed->trace.times.empty());
+  EXPECT_DOUBLE_EQ(seed->trace.times.front(), 0.0);
+  EXPECT_TRUE(seed->snapshot.initial_state.joint_positions.isApprox(state.joint_positions));
 
   sent = client->async_send_goal(request);
   ASSERT_EQ(executor.spin_until_future_complete(sent, 3s), rclcpp::FutureReturnCode::SUCCESS);
