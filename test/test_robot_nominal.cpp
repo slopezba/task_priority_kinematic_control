@@ -539,6 +539,7 @@ TEST_F(NominalPlannerTest, RecoversLongSeedWithStartDriftAndAnActivatingHold)
   incumbent.target.joint_positions(1) += 0.029;
   NominalOptions options;
   options.budget = 30.0;
+  options.equality_bands["left_pose"] = 1e-5;
   options.global_fallback = false;
   std::vector<std::string> phases;
   const auto wt = optimize_nominal_trajectory(incumbent, options, {},
@@ -642,6 +643,8 @@ TEST_F(NominalPlannerTest, ZeroActivationStopsBeforeOtherSeeds)
   ASSERT_EQ(phases.size(), 2u);
   EXPECT_EQ(phases.front().find("incumbent step0"), 0u);
   EXPECT_NE(phases.front().find("safe true"), std::string::npos);
+  EXPECT_NE(phases.front().find("converged secondary"), std::string::npos);
+  EXPECT_NE(phases.front().find("line search s"), std::string::npos);
   EXPECT_EQ(phases.back(), "Validating direct transcription candidate in STPIK");
 }
 
@@ -1168,6 +1171,71 @@ TEST_F(FacingNominalTest, ZeroIncumbentActivationSkipsWholeTrajectorySearch)
   EXPECT_EQ(wt.kept_reason, "incumbent already at zero activation");
   EXPECT_EQ(std::find(wt.prevention_task_ids.begin(), wt.prevention_task_ids.end(), roll->id()),
     wt.prevention_task_ids.end());
+}
+
+TEST_F(FacingNominalTest, LevelingEnvelopeAllowsInitialTiltAndRequiresConvergence)
+{
+  auto level = std::make_shared<FramePoseTask>();
+  level->configure("stabilize", "FramePoseTask", {
+    {"frame_id", rclcpp::Parameter("frame_id", "base")},
+    {"roll_pitch_control", rclcpp::Parameter("roll_pitch_control", true)},
+    {"activation", rclcpp::Parameter("activation", std::vector<int64_t>{0, 0, 0, 1, 1, 0})},
+    {"gain", rclcpp::Parameter("gain", std::vector<double>{1.0, 1.0, 1.0, 0.7, 0.7, 0.7})}}, context);
+  tasks.insert(tasks.begin() + 2, level);
+  state.base_rpy.y() = 0.0357;
+  state.joint_positions(2) = 0.96;
+  backend->update(state);
+  std::string reason;
+  ASSERT_TRUE(facing::endpoints(backend->get_frame_state("left").pose,
+    backend->get_frame_state("right").pose, left_goal, right_goal,
+    std::numeric_limits<double>::quiet_NaN(), 0.06, 0.02, from, to, reason)) << reason;
+  to.roll = facing::wrapAngle(from.roll - 0.25);
+  set_path();
+  sura_manipulation_actions::msg::FacingPhaseTiming timing;
+  timing.end_progress = 1.0;
+  timing.duration = 15.0;
+  timing.acceleration_time = 1.0;
+  goal.facing_timing = {timing};
+  options.knot_dt = 0.25;
+  goal.path_tolerance[4] = goal.goal_tolerance[4] = 0.35;
+  PostureOptions ip;
+  ip.budget = 0.0;
+  options.budget = 30.0;
+  options.equality_bands["stabilize"] = std::vector<double>{0.02, 0.02};
+  options.global_fallback = false;
+  options.band_ladder = {options.path_band_fraction};
+  options.hold_band_ladder = {options.hold_band};
+
+  const auto incumbent = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
+  ASSERT_EQ(incumbent.summary.level, "stpik") << incumbent.summary.kept_reason;
+  std::vector<std::string> phases;
+  const auto plan = optimize_nominal_trajectory(incumbent, options, {},
+    [&](const std::string & phase) {phases.push_back(phase);});
+  ASSERT_FALSE(plan.joints.points.empty()) << plan.kept_reason;
+  EXPECT_EQ(plan.relaxation_step, 0);
+  EXPECT_EQ(plan.knots.size(), 61u);
+  EXPECT_NE(plan.selection_reason.find("converged secondary"), std::string::npos) << plan.selection_reason;
+  ASSERT_FALSE(phases.empty());
+  RecordProperty("nominal_attempt", phases.front());
+  RecordProperty("sqp_seconds", std::to_string(plan.sqp_seconds));
+  EXPECT_NEAR(plan.knots.front()(4), state.base_rpy.y(), 1e-9);
+  for (size_t k = 1; k < plan.knots.size(); ++k) {
+    const double limit = std::max(0.02, state.base_rpy.y() * std::exp(-0.7 * plan.times[k]));
+    EXPECT_LE(std::abs(plan.knots[k](4)), limit + 2e-5);
+  }
+  EXPECT_LE(std::abs(plan.knots.back()(4)), 0.02 + 2e-5);
+
+  simulation.fixed_base = true;
+  const auto fixed = optimize_posture(snapshot(), goal, simulation, ip, {}, {});
+  ASSERT_EQ(fixed.summary.level, "stpik");
+  const auto rejected = optimize_nominal_trajectory(fixed, options, {}, {});
+  EXPECT_TRUE(rejected.joints.points.empty());
+  EXPECT_NE(rejected.kept_reason.find("task_equality(stabilize/1)"), std::string::npos);
+
+  options.equality_bands["stabilize"] = std::vector<double>{0.02};
+  const auto malformed = optimize_nominal_trajectory(incumbent, options, {}, {});
+  EXPECT_TRUE(malformed.joints.points.empty());
+  EXPECT_NE(malformed.kept_reason.find("Wrong equality band row count for stabilize"), std::string::npos);
 }
 
 TEST_F(FacingNominalTest, NullSpaceRollMotionPreservesFacingAndCostsAreIncremental)

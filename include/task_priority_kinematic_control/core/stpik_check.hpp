@@ -108,6 +108,8 @@ public:
     Eigen::Vector2d & lower, Eigen::Vector2d & upper);
   static void bind(TaskBase &, const TaskContext &);
   static bool prevention_task(const TaskBase &);
+  static Eigen::VectorXd equality_gains(const TaskBase &);
+  static bool levels_base(const TaskBase &);
   static bool facing_equality(const FacingTaskCommon &);
   static bool facing_guard(const FacingTaskCommon &, const std::vector<std::string> &);
   static const FacingRollTask * facing_roll_task(const PostureCost::Tasks &,

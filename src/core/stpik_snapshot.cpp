@@ -776,6 +776,61 @@ bool StpikTaskAccess::posture_region(const TaskBase & task, PostureRegion & regi
   return false;
 }
 
+Eigen::VectorXd StpikTaskAccess::equality_gains(const TaskBase & task)
+{
+  const auto active_rows = [](const auto & gains, const auto & active) {
+      Eigen::VectorXd rows(gains.size());
+      Eigen::Index r = 0;
+      for (Eigen::Index i = 0; i < gains.size(); ++i) {
+        if (active(i)) {rows(r++) = gains(i);}
+      }
+      return Eigen::VectorXd(rows.head(r));
+    };
+  if (const auto * frame = dynamic_cast<const FramePoseTask *>(&task)) {
+    return active_rows(frame->gains_, frame->activation_);
+  }
+  if (const auto * pose = dynamic_cast<const EndEffectorPoseTask *>(&task)) {return pose->gains_;}
+  if (const auto * position = dynamic_cast<const EndEffectorPositionTask *>(&task)) {return position->gains_;}
+  if (const auto * orientation = dynamic_cast<const EndEffectorOrientationTask *>(&task)) {return orientation->gains_;}
+  if (const auto * relative = dynamic_cast<const EndEffectorsRelativePoseTask *>(&task)) {
+    return active_rows(relative->gains_, relative->activation_);
+  }
+  if (const auto * pointing = dynamic_cast<const FacingPointingTask *>(&task)) {return pointing->gains_;}
+  if (const auto * yaw = dynamic_cast<const BaseYawTask *>(&task)) {
+    return Eigen::VectorXd::Constant(1, yaw->gain_);
+  }
+  if (const auto * nominal = dynamic_cast<const JointNominalTask *>(&task)) {
+    Eigen::VectorXd rows(nominal->gains_.size());
+    Eigen::Index r = 0;
+    for (Eigen::Index i = 0; i < nominal->gains_.size(); ++i) {
+      if (nominal->joint_activation_[i]) {rows(r++) = nominal->gains_(i);}
+    }
+    return Eigen::VectorXd(rows.head(r));
+  }
+  if (const auto * facing = dynamic_cast<const EndEffectorsFacingTask *>(&task)) {
+    return active_rows(facing->gains_, facing->activation_);
+  }
+  if (const auto * distance = dynamic_cast<const FacingDistanceTask *>(&task)) {
+    return Eigen::VectorXd::Constant(1, distance->gain_);
+  }
+  if (const auto * roll = dynamic_cast<const FacingRollTask *>(&task)) {
+    return Eigen::VectorXd::Constant(1, roll->gain_);
+  }
+  if (const auto * norm = dynamic_cast<const FramePositionNormLimitsTask *>(&task)) {
+    return Eigen::VectorXd::Constant(1, norm->gain_);
+  }
+  if (const auto * norm = dynamic_cast<const FrameOrientationNormLimitsTask *>(&task)) {
+    return Eigen::VectorXd::Constant(1, norm->gain_);
+  }
+  return {};
+}
+
+bool StpikTaskAccess::levels_base(const TaskBase & task)
+{
+  const auto * pose = dynamic_cast<const FramePoseTask *>(&task);
+  return pose && pose->enabled() && pose->roll_pitch_control_ && !pose->allow_roll_pitch_;
+}
+
 bool StpikTaskAccess::prevention_task(const TaskBase & task)
 {
   if (const auto * position = dynamic_cast<const FramePositionNormLimitsTask *>(&task)) {

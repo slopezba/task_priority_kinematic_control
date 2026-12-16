@@ -42,6 +42,8 @@ PostureAction::PostureAction(
       {"activation_tie_tolerance", NominalOptions{}.activation_tie_tolerance},
       {"trust_position", 0.08}, {"trust_angle", 0.15}, {"trust_joint", 0.3},
       {"equality_tolerance", 0.02}, {"velocity_fraction", 0.8},
+      {"equality_convergence_rate", NominalOptions{}.equality_convergence_rate},
+      {"relative_tolerance", NominalOptions{}.relative_tolerance},
       {"minimum_step", 0.001}, {"constraint_weight", 100.0}, {"regularization", 1e-4},
       {"smooth_weight", NominalOptions{}.smooth_weight}, {"soft_task_weight", NominalOptions{}.soft_task_weight},
       {"path_band_fraction", NominalOptions{}.path_band_fraction}, {"hold_band", NominalOptions{}.hold_band}})
@@ -53,6 +55,16 @@ PostureAction::PostureAction(
       const auto name = "posture.nominal." + suffix;
       if (!node_->has_parameter(name)) {node_->declare_parameter(name, value);}
     };
+  declare_nominal("patience", static_cast<int64_t>(NominalOptions{}.patience));
+  rcl_interfaces::msg::ParameterDescriptor equality_band;
+  equality_band.dynamic_typing = true;
+  if (node_->has_parameter("task_ids")) {
+    const auto task_ids = node_->get_parameter("task_ids");
+    for (const auto & id : task_ids.as_string_array()) {
+      const auto name = "posture.nominal.equality_bands." + id;
+      if (!node_->has_parameter(name)) {node_->declare_parameter(name, rclcpp::ParameterValue{}, equality_band);}
+    }
+  }
   declare_nominal("band_ladder", NominalOptions{}.band_ladder);
   declare_nominal("hold_band_ladder", NominalOptions{}.hold_band_ladder);
   declare_nominal("global_fallback", NominalOptions{}.global_fallback);
@@ -143,6 +155,29 @@ NominalOptions PostureAction::nominal_settings() const
   options.trust_position = value("trust_position"); options.trust_angle = value("trust_angle");
   options.trust_joint = value("trust_joint");
   options.equality_tolerance = value("equality_tolerance");
+  options.equality_convergence_rate = value("equality_convergence_rate");
+  options.relative_tolerance = value("relative_tolerance");
+  const auto patience = node_->get_parameter("posture.nominal.patience").as_int();
+  if (patience <= 0 || patience > std::numeric_limits<unsigned>::max()) {
+    throw std::runtime_error("Invalid posture.nominal.patience");
+  }
+  options.patience = static_cast<unsigned>(patience);
+  std::map<std::string, rclcpp::Parameter> equality_bands;
+  node_->get_node_parameters_interface()->get_parameters_by_prefix("posture.nominal.equality_bands", equality_bands);
+  for (const auto & [id, parameter] : equality_bands) {
+    switch (parameter.get_type()) {
+      case rclcpp::PARAMETER_NOT_SET: break;
+      case rclcpp::PARAMETER_DOUBLE: options.equality_bands[id] = parameter.as_double(); break;
+      case rclcpp::PARAMETER_INTEGER: options.equality_bands[id] = double(parameter.as_int()); break;
+      case rclcpp::PARAMETER_DOUBLE_ARRAY: options.equality_bands[id] = parameter.as_double_array(); break;
+      case rclcpp::PARAMETER_INTEGER_ARRAY: {
+        const auto & rows = parameter.as_integer_array();
+        options.equality_bands[id] = std::vector<double>(rows.begin(), rows.end());
+        break;
+      }
+      default: throw std::runtime_error("Expected a numeric scalar or array for equality band " + id);
+    }
+  }
   options.velocity_fraction = value("velocity_fraction");
   options.minimum_step = value("minimum_step");
   options.constraint_weight = value("constraint_weight");
@@ -200,7 +235,10 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
           plan_->request.facing_guard_tasks == g.facing_guard_tasks;
       };
     if (g.operation == g.PLAN) {
-      if (!std::isfinite(g.budget) || remaining() <= 0.0) {
+      const auto nominal_remaining = [&] {return remaining() + g.nominal_budget;};
+      if (!std::isfinite(g.budget) || g.budget < 0.0 || !std::isfinite(g.nominal_budget) ||
+        g.nominal_budget < 0.0 || (!g.full_trajectory && g.nominal_budget > 0.0) ||
+        nominal_remaining() <= 0.0) {
         throw std::runtime_error("Cartesian planning budget exhausted");
       }
       checked_.reset();
@@ -214,9 +252,6 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
         plan_.reset();
         nominal_.reset();
         auto options = settings();
-        if (!std::isfinite(g.initial_posture_fraction) ||
-          g.initial_posture_fraction < 0.0 || g.initial_posture_fraction > 1.0)
-        {throw std::runtime_error("Invalid initial posture budget fraction");}
         if (g.baseline_failed && g.baseline_validation_id) {
           throw std::runtime_error("A rejected baseline cannot have a validation token");
         }
@@ -227,7 +262,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
           throw std::runtime_error("Planning snapshot for the geometric path is unavailable");
         }
         auto snapshot = baseline ? std::move(baseline->snapshot) : capture();
-        options.budget = std::max(0.0, remaining() * (g.full_trajectory ? g.initial_posture_fraction : 1.0));
+        options.budget = std::max(0.0, remaining());
         // The search returns its incumbent when its budget ends. Only a canceled
         // action should discard that result.
         plan_ = optimize_posture(std::move(snapshot), g, simulation, options, canceled,
@@ -251,10 +286,10 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
             r->proposal.kept_reason = reason;
           }
         };
-      if (g.full_trajectory && remaining() > 0.0) {
+      if (g.full_trajectory && nominal_remaining() > 0.0) {
         try {
           auto options = nominal_settings();
-          options.budget = std::max(0.0, remaining());
+          options.budget = std::max(0.0, nominal_remaining());
           auto nominal = optimize_nominal_trajectory(p, options, canceled,
             [&](const std::string & stage) {
               RCLCPP_INFO(node_->get_logger(), "WT %s", stage.c_str());

@@ -104,6 +104,8 @@ void KDLKinematicsBackend::configure(
   // Collision geometry is configured manually by the task, never extracted from meshes.
   collision_capsules_.clear();
 
+  planning_ = false;
+  planning_knots_.clear();
   chains_.clear();
   joint_child_frames_.clear();
   for (const auto & entry : tree_.getSegments()) {
@@ -116,7 +118,10 @@ void KDLKinematicsBackend::configure(
       continue;
     }
     try {
-      chains_.emplace(frame_id, build_chain_data(tree_, model_.base_frame(), frame_id));
+      auto chain = build_chain_data(tree_, model_.base_frame(), frame_id);
+      chain.cache_index = chains_.size() + 1;
+      for (const auto & joint : chain.joint_names) {chain.joint_indices.push_back(model_.joint_index(joint));}
+      chains_.emplace(frame_id, std::move(chain));
     } catch (const std::exception &) {
       continue;
     }
@@ -140,6 +145,7 @@ void KDLKinematicsBackend::configure(
 
 void KDLKinematicsBackend::update(const WholeBodyState & state)
 {
+  planning_ = false;
   last_state_ = state;
   cached_frames_.clear();
   FrameState base_state;
@@ -161,8 +167,115 @@ void KDLKinematicsBackend::update(const WholeBodyState & state)
   }
 }
 
+void KDLKinematicsBackend::prepare_planning_knots(size_t count, bool jacobians_for_values)
+{
+  jacobians_for_values_ = jacobians_for_values;
+  planning_zero_.setZero(6, model_.total_dofs());
+  planning_knots_.resize(count);
+  for (auto & knot : planning_knots_) {
+    knot.frames.resize(chains_.size() + 1);
+    for (auto & frame : knot.frames) {frame.result.jacobian = planning_zero_;}
+    for (const auto & [name, chain] : chains_) {
+      knot.frames[chain.cache_index].joint_prefixes.resize(chain.joint_indices.size());
+    }
+  }
+}
+
+bool KDLKinematicsBackend::matches_planning_state(const WholeBodyState & state) const
+{
+  if (!planning_) {return false;}
+  const auto & knot = planning_knots_[planning_index_];
+  return knot.version && knot.state.base_position == state.base_position &&
+    knot.state.base_rpy == state.base_rpy &&
+    knot.state.joint_positions.size() == state.joint_positions.size() &&
+    knot.state.joint_positions == state.joint_positions;
+}
+
+void KDLKinematicsBackend::update_planning_knot(size_t index, const WholeBodyState & state, bool linearize)
+{
+  planning_index_ = index;
+  planning_ = true;
+  planning_linearize_ = linearize || jacobians_for_values_;
+  if (matches_planning_state(state)) {return;}
+  auto & knot = planning_knots_[index];
+  knot.state = state;
+  knot.base = base_pose_from_state(state);
+  ++knot.version;
+}
+
+const FrameState * KDLKinematicsBackend::planning_frame(const std::string & name) const
+{
+  auto & knot = planning_knots_[planning_index_];
+  const ChainData * chain = nullptr;
+  if (name != model_.base_frame()) {
+    const auto it = chains_.find(name);
+    if (it == chains_.end()) {return nullptr;}
+    chain = &it->second;
+  }
+  auto & cache = knot.frames[chain ? chain->cache_index : 0];
+  if (cache.pose_version != knot.version) {
+    KDL::Frame local = KDL::Frame::Identity();
+    if (chain) {
+      size_t joint = 0;
+      for (unsigned int i = 0; i < chain->chain.getNrOfSegments(); ++i) {
+        const auto & segment = chain->chain.getSegment(i);
+        double value = 0.0;
+        if (segment.getJoint().getType() != KDL::Joint::None) {
+          cache.joint_prefixes[joint] = local;
+          const auto index = chain->joint_indices[joint++];
+          if (index >= 0 && index < knot.state.joint_positions.size()) {value = knot.state.joint_positions(index);}
+        }
+        local = local * segment.pose(value);
+      }
+    }
+    cache.result.pose = knot.base * to_isometry(local);
+    cache.pose_version = knot.version;
+  }
+  if (planning_linearize_ && cache.jacobian_version != knot.version) {
+    planning_jacobian(cache, chain, knot);
+    cache.jacobian_version = knot.version;
+  }
+  return &cache.result;
+}
+
+void KDLKinematicsBackend::planning_jacobian(
+  PlanningFrame & frame, const ChainData * chain, const PlanningKnot & knot) const
+{
+  auto & jacobian = frame.result.jacobian;
+  jacobian.setZero();
+  const Eigen::Vector3d displacement = frame.result.pose.translation() - knot.state.base_position;
+  Eigen::Matrix<double, 6, 6> base;
+  base.setIdentity();
+  base.topRightCorner<3, 3>() = -skew(displacement);
+  const auto & axes = model_.active_base_dofs();
+  for (size_t i = 0; i < axes.size(); ++i) {jacobian.col(i) = base.col(axes[i]);}
+  if (!chain) {return;}
+  size_t index = 0;
+  for (unsigned int i = 0; i < chain->chain.getNrOfSegments(); ++i) {
+    const auto & joint = chain->chain.getSegment(i).getJoint();
+    if (joint.getType() == KDL::Joint::None) {continue;}
+    const auto & prefix = frame.joint_prefixes[index];
+    const int column = chain->joint_indices[index++];
+    if (column < 0) {continue;}
+    auto j = jacobian.col(model_.base_dofs() + column);
+    const auto transform = knot.base * to_isometry(prefix);
+    const Eigen::Vector3d axis = transform.rotation() * to_eigen(joint.JointAxis()).normalized();
+    if (is_revolute(joint.getType())) {
+      j.head<3>() = axis.cross(frame.result.pose.translation() - transform * to_eigen(joint.JointOrigin()));
+      j.tail<3>() = axis;
+    } else if (is_prismatic(joint.getType())) {
+      j.head<3>() = axis;
+    }
+  }
+}
+
 FrameState KDLKinematicsBackend::get_frame_state(const std::string & frame_id) const
 {
+  if (planning_) {
+    FrameState out;
+    if (read_frame_state(frame_id, out)) {return out;}
+    throw std::runtime_error("Requested frame is not available in the KDL model: " + frame_id);
+  }
   const auto it = cached_frames_.find(frame_id);
   if (it == cached_frames_.end()) {
     throw std::runtime_error("Requested frame is not available in the KDL backend cache: " + frame_id);
@@ -172,6 +285,13 @@ FrameState KDLKinematicsBackend::get_frame_state(const std::string & frame_id) c
 
 bool KDLKinematicsBackend::read_frame_state(const std::string & frame_id, FrameState & out) const
 {
+  if (planning_) {
+    const auto * frame = planning_frame(frame_id);
+    if (!frame) {return false;}
+    out.pose = frame->pose;
+    out.jacobian = planning_linearize_ ? frame->jacobian : planning_zero_;
+    return true;
+  }
   const auto it = cached_frames_.find(frame_id);
   if (it == cached_frames_.end()) {return false;}
   out.pose = it->second.pose;
@@ -211,6 +331,7 @@ FrameState KDLKinematicsBackend::compute_frame_state(
   const WholeBodyState & state,
   const std::string & frame_id) const
 {
+  if (matches_planning_state(state)) {return get_frame_state(frame_id);}
   if (frame_id == model_.base_frame()) {
     FrameState base_state;
     base_state.pose = base_pose_from_state(state);

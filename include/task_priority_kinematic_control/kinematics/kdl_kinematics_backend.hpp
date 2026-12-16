@@ -21,6 +21,11 @@ public:
 
   void update(const WholeBodyState & state) override;
 
+  // Only used on isolated planning snapshots. A values pass caches the FK
+  // prefixes needed to materialize Jacobians if the trial is accepted.
+  void prepare_planning_knots(size_t count, bool jacobians_for_values);
+  void update_planning_knot(size_t knot, const WholeBodyState &, bool linearize);
+
   FrameState get_frame_state(const std::string & frame_id) const override;
 
   bool read_frame_state(const std::string & frame_id, FrameState & out) const override;
@@ -51,7 +56,26 @@ private:
   {
     KDL::Chain chain;
     std::vector<std::string> joint_names;
+    std::vector<int> joint_indices;
+    size_t cache_index = 0;
   };
+
+  struct PlanningFrame
+  {
+    FrameState result;
+    std::vector<KDL::Frame> joint_prefixes;
+    uint64_t pose_version = 0, jacobian_version = 0;
+  };
+  struct PlanningKnot
+  {
+    WholeBodyState state;
+    Eigen::Isometry3d base;
+    std::vector<PlanningFrame> frames;
+    uint64_t version = 0;
+  };
+  const FrameState * planning_frame(const std::string & frame) const;
+  bool matches_planning_state(const WholeBodyState &) const;
+  void planning_jacobian(PlanningFrame &, const ChainData *, const PlanningKnot &) const;
 
   static Eigen::Isometry3d to_isometry(const KDL::Frame & frame);
   ChainData build_chain_data(
@@ -73,6 +97,10 @@ private:
   std::unordered_map<std::string, std::string> joint_child_frames_;
   std::unordered_map<std::string, FrameState> cached_frames_;
   std::vector<CollisionCapsule> collision_capsules_;
+  mutable std::vector<PlanningKnot> planning_knots_;
+  size_t planning_index_ = 0;
+  bool planning_ = false, planning_linearize_ = true, jacobians_for_values_ = false;
+  Eigen::MatrixXd planning_zero_;
 };
 
 }  // namespace task_priority_kinematic_control

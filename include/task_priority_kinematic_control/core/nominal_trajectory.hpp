@@ -4,9 +4,11 @@
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
 #include <trajectory_msgs/msg/multi_dof_joint_trajectory.hpp>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace task_priority_kinematic_control
@@ -24,6 +26,11 @@ struct NominalOptions
   double trust_joint = 0.3;
   // Per equality row, in task units: metres for position, radians for angles.
   double equality_tolerance = 0.02;
+  using EqualityBand = std::variant<double, std::vector<double>>;
+  std::map<std::string, EqualityBand, std::less<>> equality_bands;
+  double equality_convergence_rate = 1.0;  // 1/s when the controller gain is unavailable or zero.
+  double relative_tolerance = 1e-3;
+  unsigned patience = 2;
   double velocity_fraction = 0.8;
   double minimum_step = 0.001;
   double constraint_weight = 100.0;
