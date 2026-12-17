@@ -1,4 +1,6 @@
 #include "task_priority_kinematic_control/core/stpik_check.hpp"
+#include "task_priority_kinematic_control/core/disturbance.hpp"
+#include "task_priority_kinematic_control/core/runtime_node.hpp"
 #include "task_priority_kinematic_control/core/initial_posture.hpp"
 #include "task_priority_kinematic_control/kinematics/kdl_kinematics_backend.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
@@ -9,6 +11,7 @@
 #include "task_priority_kinematic_control/tasks/self_collision_avoidance_task.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
+#include "sura_manipulation_actions/progress_nominal.hpp"
 #include <gtest/gtest.h>
 #include <rclcpp/executors/single_threaded_executor.hpp>
 #include "task_priority_kinematic_control/core/local_prediction.hpp"
@@ -133,14 +136,41 @@ protected:
                 << report.candidates << "," << report.compute_seconds << std::endl;
       if (const char * path = std::getenv("SURA_LOCAL_PLANNER_CSV")) {
         std::ofstream csv(path,std::ios::app);
+        const auto write_prefix = [&] {
+          csv << name << ',' << explore << ',' << report.code << ',' << report.compute_seconds << ',';
+        };
+        const auto write_diagnostics = [&](const auto & d) {
+          csv << ',' << d.e_h_norm << ',' << d.e_g_norm << ',' << d.e_t_norm << ','
+              << d.e_n_norm << ',' << d.operational_coupling << ',' << d.progress_predictor
+              << ',' << d.d_rec << ',' << d.rho << ',' << d.r_g << ',' << d.sigma_min;
+        };
         for (const auto & step : report.trace) {
-          csv << name << ',' << explore << ',' << report.code << ',' << report.compute_seconds << ','
-              << step.elapsed << ',' << step.progress << ',' << step.confirmed_progress << ','
+          write_prefix();
+          csv << step.elapsed << ',' << step.progress << ',' << step.confirmed_progress << ','
               << step.configuration_error << ',' << step.hierarchy_rank << ',' << step.clearance;
           for (double e : step.cartesian_error) {csv << ',' << e;}
           csv << ',';
           for (const auto & id : step.active_constraints) {csv << id << ' ';}
-          csv << '\n';
+          write_diagnostics(step);
+          csv << ",trace,," << report.selected_strategy << ",\n";
+        }
+        // Decision and candidate rows leave unavailable trace columns empty.
+        const std::string empty_trace(12, ',');
+        write_prefix();
+        csv << "0," << request.prediction.start_progress << std::string(11, ',');
+        write_diagnostics(report.decision_diagnostics);
+        csv << ",decision,,,\n";
+        for (size_t i = 0; i < report.explored_paths.size(); ++i) {
+          const auto & candidate = report.explored_paths[i];
+          const auto write_endpoint = [&](const auto & diagnostics, const char * kind) {
+            write_prefix();
+            csv << empty_trace;
+            write_diagnostics(diagnostics);
+            csv << ',' << kind << ',' << i << ',' << candidate.strategy << ','
+                << candidate.mean_progress_rate_sign << '\n';
+          };
+          write_endpoint(candidate.first_diagnostics, "candidate_first");
+          write_endpoint(candidate.last_diagnostics, "candidate_last");
         }
       }
       return report;
@@ -181,6 +211,225 @@ protected:
   std::vector<std::shared_ptr<TaskBase>> tasks;
   StpikOptions options;
 };
+
+DisturbanceAnchor disturbance_anchor(const StpikAction::Goal & goal, bool fixed_base = false)
+{
+  DisturbanceAnchor anchor;
+  anchor.position_scale = 0.1;
+  anchor.angle_scale = 0.5;
+  anchor.fixed_base = fixed_base;
+  anchor.progress = 0.4;
+  anchor.pose_task = goal.task_id;
+  anchor.pose_target = goal.trajectory.start_pose;
+  anchor.command.header.frame_id = "world";
+  anchor.command.base_pose.orientation.w = 1.0;
+  anchor.command.joint_names = {"l", "r"};
+  anchor.command.positions = anchor.command.velocities = {0.0, 0.0};
+  anchor.nominal = anchor.command;
+  return anchor;
+}
+
+TEST_F(StpikTest, DisturbanceInManifoldPreservesTheCartesianTaskAndIsSeeded)
+{
+  const auto anchor = disturbance_anchor(local_goal(false));
+  DisturbanceRequest request;
+  request.mode = "in_manifold";
+  request.tangent_norm = 0.15;
+  request.duration = 0.2;
+  request.seed = 7;
+
+  DisturbancePlanner planner(snapshot(), anchor, options);
+  const auto plan = planner.plan(request, false);
+  DisturbanceResult result;
+  for (const auto & point : plan.path) {
+    planner.measure(point, result);
+    EXPECT_NEAR(result.hierarchy_error_norm, 0.0, 1e-8);
+  }
+  EXPECT_DOUBLE_EQ(plan.duration, request.duration);
+  EXPECT_NEAR(result.tangent_norm, request.tangent_norm, 1e-5);
+  EXPECT_NEAR(result.normal_norm, 0.0, 1e-8);
+
+  DisturbancePlanner repeated(snapshot(), anchor, options);
+  const auto second = repeated.plan(request, false);
+  DisturbanceResult again;
+  repeated.measure(second.path.back(), again);
+  EXPECT_EQ(result.delta_joints, again.delta_joints);
+  EXPECT_EQ(result.delta_base, again.delta_base);
+}
+
+TEST_F(StpikTest, DisturbanceNormalAndCombinedReachRequestedNorms)
+{
+  auto anchor = disturbance_anchor(local_goal(false), true);
+  // A fixed-base run excludes all six base coordinates even if the global
+  // nominal base differs from the measured base.
+  anchor.nominal.base_pose.position.x = 0.5;
+  for (const auto & mode : {"off_manifold", "combined"}) {
+    DisturbanceRequest request;
+    request.mode = mode;
+    request.normal_norm = 0.1;
+    request.tangent_norm = request.mode == "combined" ? 0.15 : 0.0;
+    request.seed = 7;
+    DisturbancePlanner planner(snapshot(), anchor, options);
+    const auto plan = planner.plan(request, false);
+    DisturbanceResult result;
+    planner.measure(plan.path.back(), result);
+    EXPECT_NEAR(result.tangent_norm, request.tangent_norm, 1e-8);
+    EXPECT_NEAR(result.normal_norm, request.normal_norm, 1e-8);
+    for (double axis : result.delta_base) {EXPECT_DOUBLE_EQ(axis, 0.0);}
+    EXPECT_TRUE(plan.path.back().base_position.isZero(0.0));
+    EXPECT_TRUE(plan.path.back().base_rpy.isZero(0.0));
+  }
+}
+
+TEST_F(StpikTest, DisturbanceRejectsJointLimitAndCollisionAlongThePath)
+{
+  const auto anchor = disturbance_anchor(local_goal(false), true);
+  DisturbanceRequest request;
+  request.mode = "off_manifold";
+  request.normal_norm = 0.5;
+  request.seed = 7;
+  const auto expect_rejection = [&](const std::string & reason) {
+      DisturbancePlanner planner(snapshot(), anchor, options);
+      try {
+        planner.plan(request, false);
+        ADD_FAILURE() << "Unsafe disturbance was accepted";
+      } catch (const std::runtime_error & exception) {
+        EXPECT_NE(std::string(exception.what()).find(reason), std::string::npos) << exception.what();
+      }
+    };
+  auto limits = std::make_shared<JointLimitsTask>();
+  limits->configure("joint_limits", "JointLimitsTask", {
+    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-0.02, -1.0})},
+    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{0.02, 1.0})}},
+    TaskContext{model, backend});
+  tasks.insert(tasks.begin(), limits);
+  expect_rejection("JOINT_LIMIT");
+  tasks.erase(tasks.begin());
+  collision(0.02);
+  expect_rejection("COLLISION_CLEARANCE");
+}
+
+class DisturbanceRuntimeTest : public StpikTest
+{
+protected:
+  // RuntimeNode creates a TF listener whose internal node uses the default context.
+  static void SetUpTestSuite() {rclcpp::init(0, nullptr);}
+  static void TearDownTestSuite() {rclcpp::shutdown();}
+
+  void exercise(bool enabled)
+  {
+    using namespace std::chrono_literals;
+    using Service = sura_manipulation_actions::srv::InjectDisturbance;
+    rclcpp::NodeOptions node_options;
+    node_options.automatically_declare_parameters_from_overrides(true);
+    node_options.parameter_overrides({
+      rclcpp::Parameter("robot_description", robot),
+      rclcpp::Parameter("world_frame", "world"), rclcpp::Parameter("base_frame", "base"),
+      rclcpp::Parameter("left_tip_frame", "left"), rclcpp::Parameter("right_tip_frame", "right"),
+      rclcpp::Parameter("left_arm_joints", std::vector<std::string>{"l"}),
+      rclcpp::Parameter("right_arm_joints", std::vector<std::string>{"r"}),
+      rclcpp::Parameter("task_ids", std::vector<std::string>{"left_pose", "robot_nominal"}),
+      rclcpp::Parameter("tasks.left_pose.plugin", "task_priority_kinematic_control/FramePoseTask"),
+      rclcpp::Parameter("tasks.left_pose.frame_id", "left"),
+      rclcpp::Parameter("tasks.robot_nominal.plugin", "task_priority_kinematic_control/RobotNominalTask"),
+      rclcpp::Parameter("tasks.robot_nominal.priority", 10.0),
+      rclcpp::Parameter("navigator_topic", "/j3/navigation"),
+      rclcpp::Parameter("joint_states_topic", "/j3/joints"),
+      rclcpp::Parameter("base_command_topic", "/j3/base_command"),
+      rclcpp::Parameter("left_arm_command_topic", "/j3/left_arm_command"),
+      rclcpp::Parameter("right_arm_command_topic", "/j3/right_arm_command"),
+      rclcpp::Parameter("rate_hz", 200.0)});
+    if (enabled) {
+      node_options.append_parameter_override("disturbance.enabled", true);
+      node_options.append_parameter_override("disturbance.kinematic", true);
+    }
+    auto runtime = std::make_shared<RuntimeNode>(node_options);
+    auto peer = std::make_shared<rclcpp::Node>("disturbance_test");
+    rclcpp::executors::SingleThreadedExecutor executor;
+    executor.add_node(runtime);
+    executor.add_node(peer);
+    auto client = peer->create_client<Service>("/task_priority_runtime/inject_disturbance");
+    auto request = std::make_shared<Service::Request>();
+    request->mode = "in_manifold";
+    request->duration = 0.3;
+    request->trigger_progress = 0.4;
+    request->tangent_norm = 0.15;
+    request->seed = 7;
+
+    ASSERT_TRUE(client->wait_for_service(2s));
+    auto armed = client->async_send_request(request);
+    ASSERT_EQ(executor.spin_until_future_complete(armed, 2s), rclcpp::FutureReturnCode::SUCCESS);
+    const auto response = armed.get();
+    ASSERT_EQ(response->accepted, enabled) << response->message;
+    if (!enabled) {
+      EXPECT_NE(response->message.find("disabled"), std::string::npos);
+      return;
+    }
+
+    auto navigator = peer->create_publisher<sura_msgs::msg::Navigator>("/j3/navigation", 10);
+    auto joints = peer->create_publisher<sensor_msgs::msg::JointState>("/j3/joints", 10);
+    auto publisher = peer->create_publisher<DisturbanceAnchor>(
+      "/task_priority/check_cartesian_trajectory/disturbance/anchor", 1);
+    auto anchor = disturbance_anchor(goal(0.0, 0.0));
+    anchor.id = response->id;
+    anchor.progress = 0.39;
+    sensor_msgs::msg::JointState observed;
+    observed.name = {"l", "r"};
+    observed.position = {0.0, 0.0};
+    DisturbanceResult::ConstSharedPtr result;
+    size_t results = 0;
+    const auto qos = rclcpp::QoS(1).reliable().transient_local();
+    auto subscription = peer->create_subscription<DisturbanceResult>(
+      "/task_priority_runtime/disturbance_result", qos,
+      [&](DisturbanceResult::ConstSharedPtr message) {result = std::move(message); ++results;});
+    bool state_ready = false;
+    auto task_state = peer->create_subscription<msg::TaskState>(
+      "/task_priority/tasks/left_pose/state", rclcpp::QoS(1).best_effort(),
+      [&](msg::TaskState::ConstSharedPtr message) {
+        state_ready = message->active && message->has_frame_pose;
+      });
+    auto timer = peer->create_wall_timer(10ms, [&] {
+        navigator->publish(sura_msgs::msg::Navigator());
+        joints->publish(observed);
+        publisher->publish(anchor);
+      });
+    const auto discovery_deadline = std::chrono::steady_clock::now() + 5s;
+    while ((!state_ready || publisher->get_subscription_count() == 0 ||
+      subscription->get_publisher_count() == 0) && std::chrono::steady_clock::now() < discovery_deadline)
+    {executor.spin_once(10ms);}
+    ASSERT_TRUE(state_ready);
+    ASSERT_GT(publisher->get_subscription_count(), 0u);
+    ASSERT_GT(subscription->get_publisher_count(), 0u);
+    const auto before_trigger = std::chrono::steady_clock::now() + 300ms;
+    while (std::chrono::steady_clock::now() < before_trigger) {executor.spin_once(10ms);}
+    ASSERT_FALSE(result);
+    anchor.progress = 0.4;
+    const auto triggered = std::chrono::steady_clock::now();
+    while (!result && std::chrono::steady_clock::now() - triggered < 5s) {executor.spin_once(10ms);}
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->id, response->id);
+    EXPECT_FALSE(result->infeasible) << result->reason;
+    EXPECT_DOUBLE_EQ(result->trigger_progress, 0.4);
+    EXPECT_NEAR(result->tangent_norm, 0.15, 1e-5);
+    EXPECT_GE(std::chrono::steady_clock::now() - triggered, 290ms);
+    const auto after_trigger = std::chrono::steady_clock::now() + 300ms;
+    while (std::chrono::steady_clock::now() < after_trigger) {executor.spin_once(10ms);}
+    EXPECT_EQ(results, 1u);
+
+    // A late subscriber still receives that one terminal result.
+    DisturbanceResult::ConstSharedPtr late;
+    auto latched = peer->create_subscription<DisturbanceResult>(
+      "/task_priority_runtime/disturbance_result", qos,
+      [&](DisturbanceResult::ConstSharedPtr message) {late = std::move(message);});
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!late && std::chrono::steady_clock::now() < deadline) {executor.spin_once(10ms);}
+    ASSERT_TRUE(late);
+    EXPECT_EQ(late->id, result->id);
+  }
+};
+
+TEST_F(DisturbanceRuntimeTest, DisabledServiceRejectsRequest) {exercise(false);}
+TEST_F(DisturbanceRuntimeTest, FiresOnceAtProgressAndLatchesResult) {exercise(true);}
 
 // Facing fixture: both tools on the world X axis; the left prismatic joint changes the distance.
 class FacingStpikTest : public StpikTest
@@ -245,6 +494,34 @@ protected:
   std::shared_ptr<EndEffectorsFacingTask> facing;
   std::shared_ptr<RobotNominalTask> nominal;
 };
+
+TEST_F(FacingStpikTest, DisturbanceUsesFrozenFacingReferenceWithFixedBase)
+{
+  const auto goal = facing_goal();
+  auto anchor = disturbance_anchor(goal, true);
+  anchor.pose_task.clear();
+  anchor.facing_tasks = {"facing"};
+  namespace facing_geometry = sura_manipulation_actions::facing;
+  const facing_geometry::PureAxis left{0, 1.0}, right{0, -1.0};
+  const facing_geometry::Reference target{left.vector(), right.vector(), std::acos(-1.0), 0.09};
+  facing_geometry::Path path;
+  std::string reason;
+  ASSERT_TRUE(path.init({{0.0, target}, {1.0, target}}, reason)) << reason;
+  anchor.facing_target = facing_geometry::referenceMessage(left, right, path, 0.0, 0.0);
+  anchor.command.activation = goal.nominal_activation;
+  DisturbanceRequest request;
+  request.mode = "off_manifold";
+  request.normal_norm = 0.15;
+  request.seed = 7;
+
+  DisturbancePlanner planner(snapshot(), anchor, options);
+  const auto plan = planner.plan(request, false);
+  DisturbanceResult result;
+  planner.measure(plan.path.back(), result);
+  EXPECT_NEAR(result.normal_norm, request.normal_norm, 1e-8);
+  EXPECT_NEAR(result.tangent_norm, 0.0, 1e-8);
+  EXPECT_EQ(result.delta_base, (std::array<double, 6>{}));
+}
 
 TEST_F(FacingStpikTest, SimulatesTheFacingPathWithTheMaskedRobotNominal)
 {
@@ -360,6 +637,7 @@ TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothToolsWithoutAP
   const auto result = predict_local_segment(snapshot(), request, options, {}, &visualize);
   ASSERT_EQ(result.outcome, result.SUCCESS) << result.code << ": " << result.message;
   EXPECT_EQ(result.selected_strategy, "nominal");
+  EXPECT_DOUBLE_EQ(result.segment_cost, result.continuation_cost);
   EXPECT_EQ(result.candidates, 1u);
   EXPECT_NEAR(result.segment.progress.back(), 0.1, 1e-12);
   EXPECT_EQ(result.prefix_rank, 2u);
@@ -367,6 +645,18 @@ TEST_F(FacingPredictionTest, KeepsTheFeasibleNominalAndReportsBothToolsWithoutAP
   EXPECT_NEAR(result.base_pose.position.x, 0.0, 1e-12);
   ASSERT_FALSE(result.trace.empty());
   const auto & first = result.trace.front();
+  EXPECT_DOUBLE_EQ(result.decision_diagnostics.d_rec, result.null_space_dimension);
+  EXPECT_DOUBLE_EQ(result.decision_diagnostics.e_g_norm, first.e_g_norm);
+  EXPECT_DOUBLE_EQ(first.e_g_norm, 0.0);
+  EXPECT_TRUE(std::isnan(first.rho));
+  EXPECT_DOUBLE_EQ(first.e_t_norm, 0.0);
+  EXPECT_DOUBLE_EQ(first.progress_predictor, 0.0);
+  EXPECT_TRUE(std::isfinite(first.e_h_norm));
+  EXPECT_TRUE(std::isfinite(first.e_n_norm));
+  EXPECT_TRUE(std::isfinite(first.operational_coupling));
+  EXPECT_TRUE(std::isfinite(first.sigma_min));
+  // The maximum-distance guard uses the unshifted tools (0.09 m apart).
+  EXPECT_NEAR(first.r_g, (0.125 - 0.09) / request.prediction.position_scale, 1e-12);
   EXPECT_NEAR(first.right_tool_pose.position.x - first.tip_pose.position.x, 0.13, 1e-12);
   EXPECT_TRUE(result.explored_paths.empty());
   EXPECT_FALSE(visualize);
@@ -396,6 +686,10 @@ TEST_F(FacingPredictionTest, ExtendsExploredAndAcceptedToolPathsUntilRejoin)
   for (const auto & candidate : paths.explored_paths) {
     EXPECT_TRUE(candidate.rejoined) << candidate.strategy << ", cost=" << candidate.cost;
     EXPECT_EQ(candidate.poses.size(), candidate.right_poses.size());
+    EXPECT_TRUE(std::isfinite(candidate.first_diagnostics.sigma_min));
+    EXPECT_TRUE(std::isfinite(candidate.last_diagnostics.e_g_norm));
+    EXPECT_DOUBLE_EQ(candidate.first_diagnostics.d_rec, 0.0);
+    EXPECT_DOUBLE_EQ(candidate.mean_progress_rate_sign, 1.0);
   }
   ASSERT_GT(paths.left_path.poses.size(), result.trace.size());
   ASSERT_EQ(paths.left_path.poses.size(), paths.right_path.poses.size());
@@ -1085,6 +1379,107 @@ TEST_F(StpikTest, LocalMovingPathChecksBothArms)
   EXPECT_EQ(local.segment.joints.joint_names,model->all_joint_names());
 }
 
+TEST_F(StpikTest, LocalHoldAppliesOnlyInRecoveryAndCoversEveryStrategy)
+{
+  auto request = local_goal(true);
+  auto & prediction = request.prediction;
+  prediction.progress_policy = "hold";
+  const auto start = snapshot();
+  const auto healthy = predict_local_segment(start, request, options);
+  ASSERT_EQ(healthy.outcome, healthy.SUCCESS) << healthy.message;
+  EXPECT_GT(healthy.segment.progress.back(), healthy.segment.progress.front());
+
+  prediction.in_recovery = true;
+  prediction.recovery_budget = 10.0;
+  prediction.strategies = {"nominal", "physical_progress", "axis", "forward_posture",
+    "backward_posture", "free_random", "free_combination", "svd", "cost_gradient"};
+  const auto held = predict_local_segment(start, request, options);
+  ASSERT_EQ(held.outcome, held.SUCCESS) << held.message;
+  ASSERT_GT(held.candidates, 1u);
+  for (const auto & step : held.trace) {EXPECT_DOUBLE_EQ(step.progress, prediction.start_progress);}
+  for (const auto & path : held.explored_paths) {
+    EXPECT_DOUBLE_EQ(path.mean_progress_rate_sign, 0.0) << path.strategy;
+  }
+
+  prediction.explore = false;
+  const auto nominal = predict_local_segment(start, request, options);
+  ASSERT_EQ(nominal.outcome, nominal.SUCCESS) << nominal.message;
+  EXPECT_EQ(nominal.selected_strategy, "nominal");
+  EXPECT_EQ(nominal.candidates, 1u);
+  EXPECT_DOUBLE_EQ(nominal.segment.progress.back(), prediction.start_progress);
+
+  // The moving forecast has a positive outgoing tangent. The supervised
+  // recovery prefix still starts and remains at the held progress.
+  prediction.explore = true;
+  prediction.global_continuation = healthy.segment;
+  prediction.streamed_prefix = healthy.segment;
+  prediction.streamed_stamp = rclcpp::Time(start.initial_state.ros_time_ns);
+  const auto supervised = predict_local_segment(start, request, options);
+  ASSERT_EQ(supervised.outcome, supervised.SUCCESS) << supervised.message;
+  for (const auto & step : supervised.trace) {
+    EXPECT_DOUBLE_EQ(step.progress, prediction.start_progress);
+  }
+  for (const auto & point : supervised.segment.joints.points) {
+    const auto phase = sura_manipulation_actions::segmentPhase(
+      supervised.segment, sura_manipulation_actions::baseTrajectorySeconds(point.time_from_start));
+    EXPECT_DOUBLE_EQ(phase.s, prediction.start_progress);
+    EXPECT_DOUBLE_EQ(phase.rate, 0.0);
+  }
+}
+
+TEST_F(StpikTest, LocalMonotoneRemovesRetreatFromRecoverySearch)
+{
+  auto request = local_goal(true);
+  request.trajectory.start_pose.position.z -= 0.05 * (0.4 / 0.6);
+  auto & prediction = request.prediction;
+  prediction.start_progress = prediction.maximum_progress = 0.4;
+  prediction.in_recovery = true;
+  prediction.recovery_budget = 10.0;
+  prediction.strategies = {"nominal", "physical_progress"};
+  const auto start = snapshot();
+  const auto full = predict_local_segment(start, request, options);
+  ASSERT_FALSE(full.explored_paths.empty());
+  EXPECT_TRUE(std::any_of(full.explored_paths.begin(), full.explored_paths.end(),
+    [](const auto & path) {return path.mean_progress_rate_sign < 0.0;}));
+  prediction.progress_policy = "monotone";
+  const auto monotone = predict_local_segment(start, request, options);
+  ASSERT_FALSE(monotone.explored_paths.empty());
+  for (const auto & path : monotone.explored_paths) {
+    EXPECT_GE(path.mean_progress_rate_sign, 0.0) << path.strategy;
+  }
+  EXPECT_LT(monotone.candidates, full.candidates);
+}
+
+TEST_F(StpikTest, LocalNominalPredictorChecksHeldSlowedAndCruisingReferencesWithoutSearch)
+{
+  namespace sm = sura_manipulation_actions;
+  auto request = local_goal(true);
+  auto & prediction = request.prediction;
+  prediction.explore = false;
+  const auto start = snapshot();
+  const double cruising_rate = 0.5;
+  for (const double scale : {0.0, 0.5, 1.0}) {
+    SCOPED_TRACE(scale);
+    auto & continuation = prediction.global_continuation;
+    const double end = scale * cruising_rate * prediction.horizon;
+    continuation.progress = {0.0, end};
+    std::vector<sm::BaseCoordinates> base(2, sm::BaseCoordinates::Zero());
+    base.back()(2) = 0.05 * end;
+    std::string error;
+    ASSERT_TRUE(sm::buildWholeBodyNominal({0.0, prediction.horizon}, base,
+      {Eigen::Vector2d::Zero(), Eigen::Vector2d::Zero()}, model->all_joint_names(), "world",
+      continuation.joints, continuation.base, error)) << error;
+    const auto report = predict_local_segment(start, request, options);
+    ASSERT_EQ(report.outcome, report.SUCCESS) << report.message;
+    EXPECT_EQ(report.selected_strategy, "nominal");
+    EXPECT_EQ(report.candidates, 1u);
+    EXPECT_EQ(report.segment.progress, continuation.progress);
+    EXPECT_DOUBLE_EQ(report.trace.back().progress, end);
+    EXPECT_TRUE(std::isfinite(report.decision_diagnostics.e_g_norm));
+    EXPECT_TRUE(std::isfinite(report.decision_diagnostics.e_h_norm));
+  }
+}
+
 TEST_F(StpikTest, RecoveryVisualizationExtendsPastAcceptedSegment)
 {
   auto request = local_goal(false);
@@ -1170,6 +1565,7 @@ TEST_F(StpikTest, LocalForwardPostureRecoversWithoutSlowingCartesianProgress)
   EXPECT_EQ(result.prefix_rank + result.null_space_dimension, model->total_dofs());
   EXPECT_EQ(result.blocking_task, "left_pose");
   EXPECT_EQ(result.blocking_reason, "largest_normalized_prefix_error");
+  EXPECT_NEAR(result.decision_diagnostics.progress_predictor, -60.0, 1e-8);
 }
 
 TEST_F(StpikTest, LocalCostGradientTracksSuccessByName)
@@ -1191,6 +1587,22 @@ TEST_F(StpikTest, LocalCostGradientTracksSuccessByName)
   EXPECT_EQ(result.explored_paths.back().strategy, result.selected_strategy);
   EXPECT_DOUBLE_EQ(result.explored_paths.back().cost, result.segment_cost);
   EXPECT_DOUBLE_EQ(result.explored_paths.back().rho, result.rho.front());
+  const auto & diagnostics = result.decision_diagnostics;
+  EXPECT_DOUBLE_EQ(diagnostics.d_rec, result.null_space_dimension);
+  EXPECT_NEAR(diagnostics.e_g_norm, 0.6, 1e-12);
+  EXPECT_NEAR(diagnostics.e_t_norm, diagnostics.e_g_norm, 1e-12);
+  EXPECT_NEAR(diagnostics.e_n_norm, 0.0, 1e-12);
+  EXPECT_NEAR(diagnostics.rho, 1.0, 1e-12);
+  EXPECT_TRUE(std::isfinite(diagnostics.e_h_norm));
+  EXPECT_TRUE(std::isfinite(diagnostics.operational_coupling));
+  EXPECT_DOUBLE_EQ(diagnostics.progress_predictor, 0.0);
+  EXPECT_TRUE(std::isnan(diagnostics.r_g));
+  ASSERT_FALSE(result.trace.empty());
+  const auto & candidate = result.explored_paths.back();
+  EXPECT_DOUBLE_EQ(candidate.mean_progress_rate_sign, 0.0);
+  EXPECT_DOUBLE_EQ(candidate.first_diagnostics.e_g_norm, result.trace.front().e_g_norm);
+  EXPECT_DOUBLE_EQ(candidate.last_diagnostics.e_g_norm, result.trace.back().e_g_norm);
+  EXPECT_TRUE(std::isfinite(candidate.last_diagnostics.sigma_min));
 }
 
 TEST_F(StpikTest, LocalAdaptiveSearchReordersOnlyEnabledStrategies)
@@ -1298,6 +1710,8 @@ TEST_F(StpikTest, LocalBlockingDiagnosticsSurviveRejectionAtTheCapturedState)
   EXPECT_EQ(result.prefix_rank + result.null_space_dimension, model->total_dofs());
   EXPECT_FALSE(result.projected_singular_values.empty());
   EXPECT_EQ(result.rho.size(), 7u);
+  EXPECT_TRUE(std::isfinite(result.decision_diagnostics.sigma_min));
+  EXPECT_LT(result.decision_diagnostics.r_g, 0.0);
 }
 
 TEST_F(StpikTest, LocalBlockingUsesTheSmallestActiveMarginAcrossPriorities)

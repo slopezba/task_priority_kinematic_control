@@ -429,16 +429,19 @@ void RuntimeNode::configure_subscribers()
         (navigator_timeout_ <= 0 || (navigation_age >= 0 && navigation_age <= navigator_timeout_*1e9)) &&
         (joint_state_timeout_ <= 0 || (joints_age >= 0 && joints_age <= joint_state_timeout_*1e9));
     });
-  stpik_check_io_.configure_host(this, task_mutex_, state_, model_, backend_, solver_, task_manager_,
-    [this]() {
-      const int64_t now_ns = now().nanoseconds();
-      const int64_t nav_age = now_ns - navigator_received_ns_;
-      const int64_t joint_age = now_ns - joints_received_ns_;
-      return trajectory_action_slots_.empty() && !cartesian_coordinator_.owns_tasks() &&
-        state_.navigation_valid && state_.joints_valid &&
-        (navigator_timeout_ <= 0 || (nav_age >= 0 && nav_age <= navigator_timeout_ * 1e9)) &&
-        (joint_state_timeout_ <= 0 || (joint_age >= 0 && joint_age <= joint_state_timeout_ * 1e9));
-    });
+  const auto predictive_ready = [this]() {
+    const int64_t now_ns = now().nanoseconds();
+    const int64_t nav_age = now_ns - navigator_received_ns_;
+    const int64_t joint_age = now_ns - joints_received_ns_;
+    return trajectory_action_slots_.empty() && !cartesian_coordinator_.owns_tasks() &&
+      state_.navigation_valid && state_.joints_valid &&
+      (navigator_timeout_ <= 0 || (nav_age >= 0 && nav_age <= navigator_timeout_ * 1e9)) &&
+      (joint_state_timeout_ <= 0 || (joint_age >= 0 && joint_age <= joint_state_timeout_ * 1e9));
+  };
+  stpik_check_io_.configure_host(this, task_mutex_, state_, model_, backend_, solver_,
+    task_manager_, predictive_ready);
+  disturbance_io_.configure(this, true, task_mutex_, state_, model_, backend_, solver_,
+    task_manager_, predictive_ready);
   manual_task_io_.configure(this, task_manager_->tasks(), task_mutex_,
     [this](const std::string & task, std::string & message) {return task_manager_->allow_mutation(task, message);});
   manual_task_io_.set_active(true);
@@ -667,6 +670,7 @@ void RuntimeNode::configure_services()
       std::scoped_lock lock(task_mutex_);
       cartesian_execution_io_.stop_locked("Task priority runtime reset");
       task_manager_->reset();
+      disturbance_io_.reset_simulation();
       response->success = true;
       response->message = "Solver state reset";
   });
@@ -772,7 +776,9 @@ void RuntimeNode::navigator_callback(const sura_msgs::msg::Navigator::SharedPtr 
   const Eigen::Vector3d rpy(msg->rpy.x, msg->rpy.y, msg->rpy.z);
   state_.navigation_valid = position.allFinite() && rpy.allFinite();
   if (!state_.navigation_valid) {return;}
-  state_.base_position = position; state_.base_rpy = rpy;
+  if (!disturbance_io_.owns_simulated_state()) {
+    state_.base_position = position; state_.base_rpy = rpy;
+  }
   navigator_received_ns_ = now().nanoseconds();
 }
 
@@ -792,7 +798,9 @@ void RuntimeNode::joint_state_callback(const sensor_msgs::msg::JointState::Share
     if (index < msg->velocity.size()) {velocity(i) = msg->velocity[index];}
   }
   if (!velocity.allFinite()) {state_.joints_valid = false; return;}
-  state_.joint_positions = std::move(position); state_.joint_velocities = std::move(velocity);
+  if (!disturbance_io_.owns_simulated_state()) {
+    state_.joint_positions = std::move(position); state_.joint_velocities = std::move(velocity);
+  }
   state_.joints_valid = true; joints_received_ns_ = now().nanoseconds();
 }
 
@@ -809,6 +817,7 @@ void RuntimeNode::timer_callback()
     if (cartesian_coordinator_.status().running) {
       cartesian_coordinator_.cancel_to_measured(state_, "Whole-body state is stale or unavailable", false);
     }
+    disturbance_io_.stop_simulated_command();
     geometry_msgs::msg::TwistStamped base_zero;
     base_zero.header.stamp = now(); base_zero.header.frame_id = model_->world_frame();
     base_command_pub_->publish(base_zero);
@@ -824,7 +833,9 @@ void RuntimeNode::timer_callback()
     return;
   }
 
-  state_.ros_time_ns = now().nanoseconds();
+  const auto state_ns = now().nanoseconds();
+  disturbance_io_.simulate(state_, state_ns);
+  state_.ros_time_ns = state_ns;
   state_.ros_time_valid = true;
   backend_->update(state_);
   const auto & task_outputs = task_manager_->update_all_into(state_, *backend_);
@@ -872,7 +883,9 @@ void RuntimeNode::timer_callback()
     task_manager_->update_all_into(state_, *backend_);
     command = solver_.solve(task_outputs);
   }
+  disturbance_io_.command(state_, *task_manager_, command.generalized_velocity);
   task_manager_->finalize_command(command, this->now().nanoseconds());
+  disturbance_io_.remember_simulated_command(command.generalized_velocity);
   command.base_velocity = command.generalized_velocity.head(model_->base_dofs());
   command.left_arm_velocity = command.generalized_velocity.segment(model_->left_offset(), model_->left_arm_dofs());
   command.right_arm_velocity = command.generalized_velocity.segment(model_->right_offset(), model_->right_arm_dofs());

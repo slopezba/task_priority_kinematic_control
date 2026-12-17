@@ -147,6 +147,10 @@ struct StpikPlanningSeed
   StpikTrace trace;
 };
 
+// Spatial world angular rates and controller joint order, as in prediction.
+bool integrate_kinematic_state(
+  const WholeBodyModel &, const Eigen::VectorXd & velocity, double step, WholeBodyState &);
+
 class StpikCheck
 {
 public:

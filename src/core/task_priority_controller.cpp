@@ -1080,13 +1080,16 @@ void TaskPriorityController::configure_external_interfaces()
         get_state().id()==lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE &&
         state_.joints_valid && state_.navigation_valid && navigation_sample_.is_fresh(navigator_timeout_);
     });
-  stpik_check_io_.configure_host(get_node().get(), task_mutex_, state_, model_, backend_, solver_,
-    task_manager_, [this]() {
-      return trajectory_execution_ready_ && trajectory_action_slots_.empty() &&
-        !cartesian_coordinator_.owns_tasks() && !parameter_update_pending_.load() &&
-        get_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE &&
-        state_.joints_valid && state_.navigation_valid && navigation_sample_.is_fresh(navigator_timeout_);
-    });
+  const auto predictive_ready = [this]() {
+    return trajectory_execution_ready_ && trajectory_action_slots_.empty() &&
+      !cartesian_coordinator_.owns_tasks() && !parameter_update_pending_.load() &&
+      get_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE &&
+      state_.joints_valid && state_.navigation_valid && navigation_sample_.is_fresh(navigator_timeout_);
+  };
+  stpik_check_io_.configure_host(get_node().get(), task_mutex_, state_, model_, backend_,
+    solver_, task_manager_, predictive_ready);
+  disturbance_io_.configure(get_node().get(), false, task_mutex_, state_, model_, backend_,
+    solver_, task_manager_, predictive_ready);
   manual_task_io_.configure(get_node().get(), task_manager_->tasks(), task_mutex_,
     [this](const std::string & task, std::string & message) {return task_manager_->allow_mutation(task, message);});
   facing_reference_io_.configure(get_node().get(), task_manager_->tasks());
@@ -1701,6 +1704,7 @@ controller_interface::return_type TaskPriorityController::update(
       task_manager_->update_all_into(state_, *backend_);
       command = solver_.solve(task_outputs);
     }
+    disturbance_io_.command(state_, *task_manager_, command.generalized_velocity);
     task_manager_->finalize_command(command, time.nanoseconds());
     publish_hierarchy_state(time);
     publish_task_states(task_outputs);

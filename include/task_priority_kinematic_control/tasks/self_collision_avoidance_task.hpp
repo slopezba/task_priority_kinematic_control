@@ -80,6 +80,11 @@ public:
   void reset() override;
   bool set_gain_scalar(double gain, std::string & message) override;
   msg::TaskStatus build_status() const override;
+  bool disturbance_safe() const
+  {
+    return !last_.invalid_geometry && !last_.degenerate_pairs && !last_.stop_arms &&
+           last_.min_clearance >= safe_distance_;
+  }
   double minimum_clearance() const {return last_.min_clearance;}
   const std::vector<ManualCapsule> & capsules() const {return capsules_;}
   const std::vector<std::array<size_t, 2>> & checked_pairs() const {return pairs_;}

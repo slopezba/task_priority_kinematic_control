@@ -3,10 +3,25 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <stdexcept>
 #include <utility>
 
 namespace task_priority_kinematic_control
 {
+ProgressPolicy parseProgressPolicy(const std::string & name)
+{
+  if (name.empty() || name == "full") {return ProgressPolicy::Full;}
+  if (name == "monotone") {return ProgressPolicy::Monotone;}
+  if (name == "hold") {return ProgressPolicy::Hold;}
+  throw std::invalid_argument("Unknown progress_policy '" + name + "': expected full, monotone or hold");
+}
+
+bool applyProgressPolicy(ProgressPolicy policy, ProgressProfile & progress)
+{
+  if (policy == ProgressPolicy::Hold) {progress = {0.0, false};}
+  return policy != ProgressPolicy::Monotone || progress.speed >= 0.0;
+}
+
 double ProgressProfile::at(double start, double advance, double fraction, double retreat_floor) const
 {
   return std::clamp(start + speed * advance * fraction, std::min(retreat_floor, start), 1.0);
@@ -20,10 +35,16 @@ void NominalStrategy::generate(const Visit & visit, const Expired &) const
 
 void PhysicalProgressStrategy::generate(const Visit & visit, const Expired & expired) const
 {
+  if (policy_ == ProgressPolicy::Hold) {
+    if (!expired()) {visit({{0.0, false}, std::nullopt});}
+    return;
+  }
   for (double speed : {1.0, 0.5, 0.0, -0.5}) {
+    ProgressProfile progress{speed, false};
+    if (!applyProgressPolicy(policy_, progress)) {continue;}
     if (advance_ == 0 && speed != 1.0) {continue;}
     if (expired()) {break;}
-    visit({{speed, false}, std::nullopt});
+    visit({progress, std::nullopt});
   }
 }
 

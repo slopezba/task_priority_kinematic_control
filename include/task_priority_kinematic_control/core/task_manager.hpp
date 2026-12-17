@@ -50,6 +50,7 @@ public:
     const std::vector<TaskComputation> & computations, const WholeBodyModel & model,
     WholeBodyCommand & command, int64_t timestamp_ns);
   bool arm_motion_stopped() const;
+  bool collision_clearance_safe() const;
   const std::vector<TaskComputation> & computations() const {return computations_;}
 
   bool set_task_pose_feedforward_option(const std::string & task_id, const std::string & field,

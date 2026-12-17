@@ -1,6 +1,7 @@
 #include "task_priority_kinematic_control/core/local_prediction.hpp"
 #include "task_priority_kinematic_control/core/exploration_strategy.hpp"
 #include "task_priority_kinematic_control/core/progress_reference.hpp"
+#include "task_priority_kinematic_control/core/recovery_diagnostics.hpp"
 #include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
@@ -22,6 +23,14 @@ using Vector = Eigen::VectorXd;
 
 const std::vector<std::string> default_strategies{"nominal", "physical_progress", "axis"};
 
+void unsetDiagnostics(sm::msg::RecoveryDiagnostics & message)
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  message.e_h_norm = message.e_g_norm = message.e_t_norm = message.e_n_norm = nan;
+  message.operational_coupling = message.progress_predictor = message.d_rec = nan;
+  message.rho = message.r_g = message.sigma_min = nan;
+}
+
 geometry_msgs::msg::Pose poseMessage(const Eigen::Isometry3d & pose)
 {
   geometry_msgs::msg::Pose out;
@@ -36,10 +45,20 @@ geometry_msgs::msg::Pose poseMessage(const Eigen::Isometry3d & pose)
   return out;
 }
 
+struct RecoverySample
+{
+  Eigen::MatrixXd jacobian, basis;
+  Vector e_h;
+  WholeBodyState state;
+  double progress;
+  double r_g;
+};
+
 struct ExploredPath
 {
   sm::msg::LocalCandidatePath path;
   std::optional<StpikSnapshot> endpoint;
+  std::optional<RecoverySample> first_diagnostics, last_diagnostics;
   double progress = 0.0;
   double rate = 0.0;
 };
@@ -50,6 +69,7 @@ struct Trial
   StpikAction::Result report;
   std::string strategy;
   Eigen::MatrixXd initial_basis;
+  std::vector<RecoverySample> diagnostics;
   double exploration_cost = 0;
   double first_error = 0.0;
   size_t path_index = 0;
@@ -72,6 +92,7 @@ public:
     const StpikCheck::Canceled & canceled)
   : start_(std::move(snapshot)), goal_(std::move(request)), p_(goal_.prediction),
     budget_(p_.in_recovery ? p_.recovery_budget : p_.budget),
+    progress_policy_(parseProgressPolicy(p_.progress_policy)),
     options_(options), validation_options_(options), canceled_(canceled)
   {
     options_.dt = p_.dt;
@@ -167,10 +188,6 @@ public:
     if (const auto * frame = dynamic_cast<const FramePoseTask *>(selected->get())) {
       activation_ = frame->activation();
     }
-    scales_ = Vector::Constant(start.model->total_dofs(), p_.angle_scale);
-    for (size_t i = 0; i < start.model->base_dofs(); ++i) {
-      if (start.model->active_base_dofs()[i] < 3) {scales_(i) = p_.position_scale;}
-    }
     if (!p_.incumbent.progress.empty()) {
       if (p_.incumbent.progress.size() < 2 ||
         p_.incumbent.progress.size() != p_.incumbent.joints.points.size() ||
@@ -185,8 +202,8 @@ public:
     if (!joints.empty() && joints.size() != names_.size()) {
       throw std::invalid_argument("Joint metadata must use controller joint order");
     }
+    scales_ = recoveryScales(*start.model, joints, p_.position_scale, p_.angle_scale);
     for (size_t j = 0; j < joints.size(); ++j) {
-      if (joints[j].prismatic) {scales_(start.model->base_dofs() + j) = p_.position_scale;}
       if (joints[j].continuous) {continuous_.push_back(j);}
     }
     global.unwrapContinuous(continuous_);
@@ -250,7 +267,7 @@ public:
       [&](const ExplorationCandidate & candidate) {nominal_candidate = candidate;},
       budget_expired);
     const bool supervising = !p_.global_continuation.progress.empty();
-    const Segment continuation = supervising ? p_.global_continuation : reference(nominal_candidate.progress);
+    Segment continuation = supervising ? p_.global_continuation : reference(nominal_candidate.progress);
     if (supervising) {
       std::string error;
       if (continuation.progress.size() < 2 ||
@@ -263,6 +280,7 @@ public:
           [](double s) {return !(s >= 0.0 && s <= 1.0);}))
       {throw std::invalid_argument("Invalid timed nominal continuation: " + error);}
     }
+    constrainMonotone(continuation);
     const bool nominal_enabled =
       std::find(p_.strategies.begin(), p_.strategies.end(), "nominal") != p_.strategies.end();
     const bool inspect_only = !nominal_enabled && !supervising && !p_.in_recovery;
@@ -283,14 +301,30 @@ public:
       std::min(p_.rejoin_streak, p_.rejoin_periods - 1) + 1 : 0;
     const bool rejoining = hysteresis && rejoin_streak >= p_.rejoin_periods;
     visualize_ = recovery_required || p_.in_recovery || hysteresis;
+    recovery_progress_policy_ = progress_policy_ == ProgressPolicy::Hold && !visualize_ ?
+      ProgressPolicy::Full : progress_policy_;
     Trial best;
-    if (!hysteresis || rejoining || !nominal_feasible) {best = std::move(incumbent);}
+    if (recovery_progress_policy_ == ProgressPolicy::Hold) {
+      // The moving forecast is used for admission and rejoin. Only the held
+      // rollouts are recovery candidates.
+      explored_.clear();
+      trials_ = 0;
+      applyProgressPolicy(recovery_progress_policy_, nominal_candidate.progress);
+      continuation = reference(nominal_candidate.progress);
+      if (nominal_enabled || supervising) {
+        best = simulate(continuation, nominal_candidate, "nominal", RolloutMode::Nominal);
+      } else {
+        best = std::move(incumbent);
+      }
+    } else if (!hysteresis || rejoining || !nominal_feasible) {
+      best = std::move(incumbent);
+    }
     if (p_.explore && !rejoining && visualize_ && !expired() &&
       (!nominal_unavailable || p_.in_recovery || hysteresis))
     {
       if (!p_.adaptive && p_.strategies == default_strategies) {
         // Keep the original order and each guide's own initial basis for the default search.
-        PhysicalProgressStrategy(advance_).generate(
+        PhysicalProgressStrategy(advance_, recovery_progress_policy_).generate(
           [&](const ExplorationCandidate & candidate) {
             const Segment guide = reference(candidate.progress);
             auto shot = simulate(guide, candidate, "physical_progress", RolloutMode::Shoot);
@@ -304,14 +338,19 @@ public:
         explore(continuation, best);
       }
     }
-    if (hysteresis && !rejoining && nominal_feasible && !std::isfinite(best.cost)) {
+    if (recovery_progress_policy_ != ProgressPolicy::Hold &&
+      hysteresis && !rejoining && nominal_feasible && !std::isfinite(best.cost))
+    {
       best = std::move(incumbent);
     }
-    if (supervising && std::isfinite(best.cost) && best.strategy != "nominal" && !isCanceled()) {
+    if (supervising && std::isfinite(best.cost) &&
+      (best.strategy != "nominal" || recovery_progress_policy_ == ProgressPolicy::Hold) && !isCanceled())
+    {
       // Replay the selected, blended prefix with the controller's validation step.
       // Exploration has its own budget. This replay is bounded by the check timeout.
       auto validated = simulate(best.segment, {}, best.strategy, RolloutMode::Validate);
       best.report = std::move(validated.report);
+      best.diagnostics = std::move(validated.diagnostics);
       best.rejoined = validated.rejoined;
       if (!std::isfinite(validated.cost)) {
         best.cost = validated.cost;
@@ -359,6 +398,15 @@ public:
     out.rejoin_position_tolerance = options_.rejoin_position_tolerance;
     out.rejoin_orientation_tolerance = options_.rejoin_orientation_tolerance;
     if (visualize_ && facing_reference_ && out.outcome == out.SUCCESS) {selected_path_ = best.path_index;}
+    // Factor the diagnostic Jacobians after the timed search and validation.
+    if (decision_sample_) {
+      fillDiagnostics(*decision_sample_, out.decision_diagnostics);
+    } else {
+      unsetDiagnostics(out.decision_diagnostics);
+    }
+    for (size_t i = 0; i < best.diagnostics.size(); ++i) {
+      fillDiagnostics(best.diagnostics[i], out.trace[i]);
+    }
     return out;
   }
 
@@ -414,6 +462,13 @@ public:
       }
       out.explored_paths.push_back(std::move(candidate.path));
     }
+    for (size_t i = 0; i < explored_.size(); ++i) {
+      const auto & candidate = explored_[i];
+      if (candidate.first_diagnostics) {
+        fillDiagnostics(*candidate.first_diagnostics, out.explored_paths[i].first_diagnostics);
+        fillDiagnostics(*candidate.last_diagnostics, out.explored_paths[i].last_diagnostics);
+      }
+    }
   }
 
 private:
@@ -457,15 +512,17 @@ private:
       }
       const auto & name = p_.strategies[index];
       const ExplorationStrategy::Visit visit = [&](const ExplorationCandidate & candidate) {
-          if (candidate.progress.follow_incumbent) {
+          auto progress = candidate.progress;
+          if (!applyProgressPolicy(recovery_progress_policy_, progress)) {return;}
+          if (progress.follow_incumbent) {
             consider(simulate(continuation, candidate, name, RolloutMode::Shoot), candidate, best);
             return;
           }
-          const Segment guide = reference(candidate.progress);
+          const Segment guide = reference(progress);
           consider(simulate(guide, candidate, name, RolloutMode::Shoot), candidate, best);
         };
       if (name == "physical_progress") {
-        PhysicalProgressStrategy(advance_).generate(visit, time_up);
+        PhysicalProgressStrategy(advance_, recovery_progress_policy_).generate(visit, time_up);
       } else if (name == "axis") {
         AxisStrategy({1.0, true}, initial_basis_, p_.amplitude).generate(visit, time_up);
       } else if (name == "forward_posture" || name == "backward_posture") {
@@ -538,12 +595,93 @@ private:
     return projectionRatio(basis, tangent(global_->sample(progress, 0), state, false));
   }
 
+  void updateRecoveryMargin(
+    double & minimum, const PreventiveMargin & margin, Eigen::Index free_dofs) const
+  {
+    // Both numerator and gradient are normalized by the preventive band width.
+    // Use the local slope in scaled, unlocked configuration coordinates for L_i.
+    // Signed distance to activation in band widths: 1 - deficit.
+    const double activation_margin = 1.0 - margin.deficit;
+    if (margin.gradient.size() != scales_.size() || !std::isfinite(activation_margin)) {
+      return;
+    }
+    const double slope = margin.gradient.tail(free_dofs).cwiseProduct(
+      scales_.tail(free_dofs).transpose()).norm();
+    if (std::isfinite(slope) && slope > 0.0) {
+      minimum = std::min(minimum, activation_margin / slope);
+    }
+  }
+
+  RecoverySample captureRecoverySample(
+    double progress, const WholeBodyState & state, const std::vector<TaskComputation> & computations,
+    const HierarchySolver::Prefix & prefix, double margin) const
+  {
+    const Eigen::Index dofs = scales_.size() - prefix.locked_leading_dofs;
+    Eigen::Index capacity = 0;
+    for (size_t i = 0; i < cut_; ++i) {
+      if (computations[i].active) {capacity += computations[i].jacobian.rows();}
+    }
+    RecoverySample sample{
+      Eigen::MatrixXd(capacity, dofs), prefix.basis.bottomRows(dofs), Vector(capacity), state,
+      progress, std::isfinite(margin) ? margin : std::numeric_limits<double>::quiet_NaN()};
+    Eigen::Index count = 0;
+    for (size_t i = 0; i < cut_; ++i) {
+      const auto & task = computations[i];
+      if (!task.active) {continue;}
+      for (Eigen::Index row = 0; row < task.jacobian.rows(); ++row) {
+        if (task.structural_zero_rows && task.jacobian.row(row).isZero(0.0)) {continue;}
+        sample.jacobian.row(count) = task.jacobian.row(row).tail(dofs).cwiseProduct(
+          scales_.tail(dofs).transpose());
+        sample.e_h(count++) = row < task.error.size() ?
+          task.error(row) : std::numeric_limits<double>::quiet_NaN();
+      }
+    }
+    sample.jacobian.conservativeResize(count, Eigen::NoChange);
+    sample.e_h.conservativeResize(count);
+    return sample;
+  }
+
+  template<typename Message>
+  void fillDiagnostics(const RecoverySample & sample, Message & message) const
+  {
+    constexpr double step = 1e-5;
+    const double low = std::max(0.0, sample.progress - step);
+    const double high = std::min(1.0, sample.progress + step);
+    const auto before = global_->sample(low, 0.0);
+    const auto after = global_->sample(high, 0.0);
+    WholeBodyState nominal_before = sample.state;
+    nominal_before.base_position = before.pose.translation();
+    nominal_before.base_rpy = before.base.tail<3>();
+    nominal_before.joint_positions = before.joints;
+    const Eigen::Index dofs = sample.jacobian.cols();
+    const Vector derivative = tangent(after, nominal_before, false).tail(dofs) / (high - low);
+    const Vector e_g = tangent(global_->sample(sample.progress, 0.0), sample.state, false).tail(dofs);
+    const auto result = recoveryDiagnostics(sample.jacobian, sample.e_h, e_g, derivative, sample.basis);
+    message.e_h_norm = result.e_h_norm;
+    message.e_g_norm = result.e_g_norm;
+    message.e_t_norm = result.e_t_norm;
+    message.e_n_norm = result.e_n_norm;
+    message.operational_coupling = result.operational_coupling;
+    message.progress_predictor = result.progress_predictor;
+    message.d_rec = result.d_rec;
+    message.rho = result.rho;
+    message.r_g = sample.r_g;
+    message.sigma_min = result.sigma_min;
+  }
+
   void measureInitial(
     const WholeBodyState & state, const std::vector<std::shared_ptr<TaskBase>> & tasks,
     const std::vector<TaskComputation> & computations, const HierarchySolver::Prefix & prefix)
   {
     initial_basis_ = prefix.basis;
     initial_rank_ = prefix.rank;
+    double margin = std::numeric_limits<double>::infinity();
+    for (const auto & task : tasks) {
+      for (const auto & m : StpikTaskAccess::preventive_margins(*task, state)) {
+        updateRecoveryMargin(margin, m, scales_.size() - prefix.locked_leading_dofs);
+      }
+    }
+    decision_sample_ = captureRecoverySample(p_.start_progress, state, computations, prefix, margin);
     const auto collect = [&](double s) {
         if (isCanceled()) {throw std::runtime_error("Local prediction canceled");}
         rho_progress_.push_back(std::clamp(s, 0.0, 1.0));
@@ -594,10 +732,30 @@ private:
     return out;
   }
 
+  void constrainMonotone(Segment & segment) const
+  {
+    if (progress_policy_ != ProgressPolicy::Monotone) {return;}
+    const bool has_rates = segment.progress_rates.size() == segment.progress.size();
+    for (size_t i = 1; i < segment.progress.size(); ++i) {
+      segment.progress[i] = std::max(segment.progress[i], segment.progress[i - 1]);
+      if (!has_rates) {continue;}
+      const double dt = sm::baseTrajectorySeconds(segment.joints.points[i].time_from_start) -
+        sm::baseTrajectorySeconds(segment.joints.points[i - 1].time_from_start);
+      // Bound the Hermite tangents by the secant on both adjacent intervals.
+      const double limit = 1.5 * (segment.progress[i] - segment.progress[i - 1]) / dt;
+      for (size_t knot : {i - 1, i}) {
+        auto & rate = segment.progress_rates[knot];
+        rate = std::isfinite(rate) ? std::clamp(rate, 0.0, limit) : 0.0;
+      }
+    }
+  }
+
   Segment reference(const ProgressProfile & profile) const
   {
     const int count = std::max(2, static_cast<int>(std::ceil(p_.horizon / options_.dt)));
-    const double low = std::max(0.0, p_.maximum_progress - p_.retreat_window);
+    const double retreat_window = progress_policy_ == ProgressPolicy::Monotone ? 0.0 :
+      p_.retreat_window;
+    const double low = std::max(0.0, p_.maximum_progress - retreat_window);
     std::vector<double> times, progress;
     std::vector<sm::BaseCoordinates> base;
     std::vector<Vector> joints;
@@ -648,7 +806,9 @@ private:
       times.push_back(t); progress.push_back(s); joints.push_back(sample.joints);
       base.push_back(base.empty() ? sample.base : sm::baseCoordinates(sample.pose, base.back()));
     }
-    return knots(times, progress, base, joints);
+    auto segment = knots(times, progress, base, joints);
+    constrainMonotone(segment);
+    return segment;
   }
 
   Vector tangent(
@@ -878,7 +1038,8 @@ private:
   void recover(ExploredPath & candidate, const StpikCheck::Canceled & canceled)
   {
     auto & endpoint = *candidate.endpoint;
-    const double nominal_rate = advance_ / p_.horizon;
+    const double nominal_rate = recovery_progress_policy_ == ProgressPolicy::Hold ?
+      0.0 : advance_ / p_.horizon;
     const double rate = facing_reference_ && candidate.rate > 0.0 ?
       std::min(nominal_rate, candidate.rate) : nominal_rate;
     const double traversal = rate > 0 ? (1.0 - candidate.progress) / rate : 0.0;
@@ -1025,10 +1186,15 @@ private:
     std::vector<Vector> joints;
     ExploredPath explored;
     explored.path.strategy = strategy;
+    unsetDiagnostics(explored.path.first_diagnostics);
+    unsetDiagnostics(explored.path.last_diagnostics);
+    explored.path.mean_progress_rate_sign = std::numeric_limits<double>::quiet_NaN();
     size_t rejoin_sample = 1;
     sm::ToolPoses terminal_poses;
     double initial_tracking_error = 0.0, tracking_error = 0.0;
-    if (p_.force_recovery && strategy != "nominal") {
+    if (p_.force_recovery &&
+      (strategy != "nominal" || recovery_progress_policy_ == ProgressPolicy::Hold))
+    {
       rollout.recovering_tracking = [&](double time) {
           return time < p_.horizon - 1e-9 &&
             tracking_error <= initial_tracking_error + options_.numerical_tolerance;
@@ -1048,7 +1214,9 @@ private:
         WholeBodyCommand & cmd) {
         const auto phase = sm::segmentPhase(ref, time);
         auto nominal = global_->sample(phase.s, phase.rate);
-        if (strategy == "nominal" && !timed_nominal_.empty()) {
+        if (strategy == "nominal" && !timed_nominal_.empty() &&
+          recovery_progress_policy_ != ProgressPolicy::Hold)
+        {
           std::string error;
           if (!timed_nominal_.sample(time, nominal, error)) {throw std::runtime_error(error);}
         }
@@ -1095,14 +1263,16 @@ private:
         checkJointLimits(state, cmd);
         double clearance = std::numeric_limits<double>::infinity();
         double margin = 0.0;
+        double recovery_margin = std::numeric_limits<double>::infinity();
         std::vector<std::string> active_now;
         for (size_t i = 0; i < tasks.size(); ++i) {
           if (!tasks[i]->enabled()) {continue;}
           clearance = std::min(clearance, taskClearance(*tasks[i]));
-          if (weights_[3]) {
-            for (const auto & m : StpikTaskAccess::preventive_margins(*tasks[i], state)) {
+          for (const auto & m : StpikTaskAccess::preventive_margins(*tasks[i], state)) {
+            if (weights_[3]) {
               margin += std::pow(std::max(0.0, m.deficit), 2);
             }
+            updateRecoveryMargin(recovery_margin, m, scales_.size() - prefix.locked_leading_dofs);
           }
           PostureRegion region;
           if (i < cut_ &&
@@ -1134,6 +1304,8 @@ private:
         record.active_constraints = std::move(active_now); record.clearance = clearance;
         std::copy_n(tip_error.data(), 6, record.cartesian_error.begin());
         trace.push_back(std::move(record));
+        trial.diagnostics.push_back(captureRecoverySample(
+          phase.s, state, computations, prefix, recovery_margin));
         trial.exploration_cost += dt * weights_[5] * effort / p_.horizon;
         sum += dt * (weights_[0] * deviation.squaredNorm() + weights_[1] * terminal_cartesian +
           weights_[3] * (margin + clearanceCost(clearance)) + weights_[4] * smooth + weights_[5] * effort);
@@ -1203,6 +1375,7 @@ private:
           if (before * after > 0.0) {rates[i] = 2.0 * before * after / (before + after);}
         }
         if (!p_.streamed_prefix.progress.empty()) {blendSplice(trial.segment);}
+        constrainMonotone(trial.segment);
       }
       const double missed = std::min(1.0, p_.start_progress + advance_) - ref.progress.back();
       trial.cost = sum / p_.horizon + weights_[2] *
@@ -1211,6 +1384,16 @@ private:
     }
     if (validating || isCanceled()) {return trial;}
     explored.path.cost = trial.cost;
+    if (!trial.diagnostics.empty()) {
+      explored.first_diagnostics = trial.diagnostics.front();
+      explored.last_diagnostics = trial.diagnostics.back();
+      const auto & first = trial.report.trace.front();
+      const auto & last = trial.report.trace.back();
+      if (last.elapsed > first.elapsed) {
+        explored.path.mean_progress_rate_sign =
+          (last.progress > first.progress) - (last.progress < first.progress);
+      }
+    }
     explored.path.rho = std::numeric_limits<double>::quiet_NaN();
     if (!rho_.empty()) {
       const double target = std::clamp(ref.progress.front() + candidate.posture_offset, 0.0, 1.0);
@@ -1254,6 +1437,7 @@ private:
         sample.base_rates + pd * base_delta + dd * base_rate_delta, sm::BaseCoordinates::Zero(),
         joint.time_from_start);
       segment.base.points[i].accelerations.clear();
+      if (recovery_progress_policy_ != ProgressPolicy::Full) {continue;}
       segment.progress[i] += p * phase_delta + d * rate_delta;
       segment.progress_rates[i] += pd * phase_delta + dd * rate_delta;
       if (segment.progress[i] < 0.0 || segment.progress[i] > 1.0) {
@@ -1280,6 +1464,8 @@ private:
   const StpikAction::Goal goal_;
   const sm::msg::LocalPrediction & p_;
   const double budget_;
+  const ProgressPolicy progress_policy_;
+  ProgressPolicy recovery_progress_policy_ = ProgressPolicy::Full;
   std::array<double, 8> weights_{};
   StpikOptions options_;
   const StpikOptions validation_options_;
@@ -1307,6 +1493,7 @@ private:
   sm::BaseCoordinates activation_ = sm::BaseCoordinates::Ones();
   Eigen::MatrixXd initial_basis_, svd_directions_;
   size_t initial_rank_ = 0;
+  std::optional<RecoverySample> decision_sample_;
   std::vector<double> rho_, rho_progress_, singular_values_;
   std::string blocking_task_, blocking_reason_;
   std::vector<uint32_t> successes_;
@@ -1382,6 +1569,7 @@ StpikAction::Result predict_local_segment(
     return decision;
   } catch (const std::exception & e) {
     StpikAction::Result out;
+    unsetDiagnostics(out.decision_diagnostics);
     const bool stopped = canceled && canceled();
     out.outcome = stopped ? out.CANCELED : out.UNAVAILABLE;
     out.code = stopped ? "CANCELED" : "PREDICTION_UNAVAILABLE";

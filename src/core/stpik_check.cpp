@@ -96,8 +96,10 @@ void recordState(StpikAction::Result & out, const WholeBodyState & state)
   base.translation() = state.base_position; base.linear() = rotation(state);
   out.base_pose = poseMessage(base);
 }
+}  // namespace
+
 // Purely kinematic integration of the active base DOF and both arms.
-bool integrate(const WholeBodyModel & model, const Eigen::VectorXd & velocity, double step,
+bool integrate_kinematic_state(const WholeBodyModel & model, const Eigen::VectorXd & velocity, double step,
   WholeBodyState & state)
 {
   Vector6 base_velocity = Vector6::Zero();
@@ -118,6 +120,8 @@ bool integrate(const WholeBodyModel & model, const Eigen::VectorXd & velocity, d
   return state.joint_positions.allFinite() && state.base_position.allFinite() && state.base_rpy.allFinite();
 }
 
+namespace
+{
 // The final command, including clamping and task stops, must retain the
 // velocities already achieved by higher-priority rows.
 std::optional<size_t> changed_prefix_task(const std::vector<TaskComputation> & computations,
@@ -667,7 +671,7 @@ StpikAction::Result run_facing(
     const double next = boundary - (time + options.dt) < 1e-12 ? boundary : time + options.dt;
     const double step = next - time;
     if (!(step > 0.0)) {return fail("INVALID_TIME_STEP", "Simulation cannot advance time");}
-    if (!integrate(*snapshot.model, velocity, step, state))
+    if (!integrate_kinematic_state(*snapshot.model, velocity, step, state))
     {return fail("NONFINITE_STATE", "Integrated state is not finite");}
     time = next;
   }
@@ -1072,7 +1076,7 @@ StpikAction::Result StpikCheck::run(StpikSnapshot snapshot, const StpikAction::G
         boundary : time + options.dt;
       const double step = next - time;
       if (!(step > 0.0) || time + step <= time) {return fail("INVALID_TIME_STEP", "Simulation cannot advance time");}
-      if (!integrate(*snapshot.model, velocity, step, state)) {
+      if (!integrate_kinematic_state(*snapshot.model, velocity, step, state)) {
         return fail("NONFINITE_STATE", "Integrated state is not finite");
       }
       time = next;
