@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "task_priority_kinematic_control/core/stpik_check.hpp"
 #include "sura_manipulation_actions/msg/disturbance_anchor.hpp"
 #include "sura_manipulation_actions/msg/disturbance_result.hpp"
@@ -23,6 +25,10 @@ struct DisturbancePlan
   bool fixed_base = false;
   size_t prefix_size = 0;
   bool preserve_hierarchy = false;
+  double hierarchy_tolerance = disturbance_hierarchy_tolerance;
+  double tangent_tolerance = disturbance_norm_tolerance;
+  double normal_tolerance = disturbance_norm_tolerance;
+  bool norms_match(const DisturbanceResult &, const DisturbanceRequest &) const;
 };
 
 bool valid_disturbance_request(const DisturbanceRequest &, std::string & reason);
@@ -32,8 +38,10 @@ bool valid_disturbance_request(const DisturbanceRequest &, std::string & reason)
 class DisturbancePlanner
 {
 public:
-  DisturbancePlanner(StpikSnapshot, const DisturbanceAnchor &, const StpikOptions &);
+  DisturbancePlanner(StpikSnapshot, const DisturbanceAnchor &, const StpikOptions &,
+    double hierarchy_ratio = 0.3, double norm_ratio = 0.05);
   DisturbancePlan plan(const DisturbanceRequest &, bool live, const StpikCheck::Canceled & = {});
+  void rebase(DisturbancePlan &, const WholeBodyState &, const DisturbanceRequest &, bool live);
   void measure(const WholeBodyState &, DisturbanceResult &);
 
 private:
@@ -42,6 +50,7 @@ private:
     Eigen::MatrixXd jacobian, basis;
     Eigen::VectorXd error;
   };
+  std::optional<Sample> initial_sample_;
   Sample evaluate(const WholeBodyState &, bool check_safety);
   Eigen::VectorXd error_to_nominal(const WholeBodyState &) const;
   Eigen::VectorXd difference(const WholeBodyState & target, const WholeBodyState & from) const;
@@ -50,7 +59,9 @@ private:
   HierarchySolver::Prefix prefix_;
   std::vector<TaskComputation> computations_;
   std::vector<bool> continuous_;
-  WholeBodyState nominal_;
+  WholeBodyState nominal_, applied_start_;
+  double hierarchy_ratio_, norm_ratio_;
+  bool relative_to_current_ = false;
   Eigen::VectorXd lower_, upper_;
   std::vector<size_t> required_;
 };

@@ -420,6 +420,8 @@ public:
     if (duration == 0.0) {duration = options.knot_dt;}
     const int count = static_cast<int>(std::clamp(std::ceil(duration / options.knot_dt), 2.0, options.max_knots));
     for (int k = 0; k <= count; ++k) {times_.push_back(duration * k / count);}
+    // Preserve the exact endpoint for the geometric progress knots.
+    times_.back() = duration;
     if (!facing_) {
       cartesian_samples_.reserve(times_.size());
       for (const double time : times_) {cartesian_samples_.push_back(path_.sample(time));}

@@ -45,6 +45,9 @@ void DisturbanceIO::call(const Service::Request & request, Service::Response & r
   result_ = DisturbanceResult();
   result_.id = id_;
   result_.mode = request.mode;
+  result_.relative_to_current = request.relative_to_current;
+  result_.initial_tangent_norm = result_.initial_normal_norm = result_.initial_hierarchy_error_norm =
+    std::numeric_limits<double>::quiet_NaN();
   result_.trigger_progress = -1.0;
   result_.tangent_norm = result_.normal_norm = result_.hierarchy_error_norm =
     std::numeric_limits<double>::quiet_NaN();
@@ -96,10 +99,11 @@ void DisturbanceIO::capture()
     canceled_ = std::make_shared<std::atomic_bool>(false);
     worker_ = std::async(std::launch::async,
       [snapshot = std::move(snapshot), message, options, request = *request_,
-      token = canceled_, live = !kinematic_]() mutable {
+      token = canceled_, live = !kinematic_, hierarchy_ratio = hierarchy_ratio_, norm_ratio = norm_ratio_]() mutable {
         Prepared prepared;
         try {
-          prepared.planner = std::make_unique<DisturbancePlanner>(std::move(snapshot), message, options);
+          prepared.planner = std::make_unique<DisturbancePlanner>(std::move(snapshot), message, options,
+            hierarchy_ratio, norm_ratio);
           prepared.plan = prepared.planner->plan(request, live, [token] {return token->load();});
         } catch (const std::exception & exception) {prepared.reason = exception.what();}
         return prepared;
@@ -112,8 +116,9 @@ bool DisturbanceIO::start(Prepared & prepared)
   std::scoped_lock lock(*mutex_);
   if (!ready_() || end_ != End::None || backend_->get() != captured_backend_) {return false;}
   const auto & initial = prepared.plan.path.front();
-  // No plan may be applied from a different measured starting configuration.
-  if ((state_->joint_positions - initial.joint_positions).lpNorm<Eigen::Infinity>() > angle_tolerance ||
+  if (request_->relative_to_current) {
+    planner_->rebase(prepared.plan, *state_, *request_, !kinematic_);
+  } else if ((state_->joint_positions - initial.joint_positions).lpNorm<Eigen::Infinity>() > angle_tolerance ||
     (!prepared.plan.fixed_base && ((state_->base_position - initial.base_position).norm() > position_tolerance ||
     rotation_error(*state_, initial).norm() > angle_tolerance)))
   {return false;}
@@ -130,7 +135,9 @@ void DisturbanceIO::poll()
     if (request_) {
       planner_ = std::move(prepared.planner);
       if (!prepared.reason.empty()) {finish(prepared.reason, false, true); return;}
-      if (!start(prepared)) {finish("Measured state changed during preflight", false, true); return;}
+      try {
+        if (!start(prepared)) {finish("Measured state changed during preflight", false, true); return;}
+      } catch (const std::exception & exception) {finish(exception.what(), false, true); return;}
     }
   }
   if (!request_ || !anchor_) {return;}
@@ -180,9 +187,8 @@ void DisturbanceIO::finish(const std::string & reason, bool canceled, bool infea
     try {
       planner_->measure(measured, result_);
       if (!canceled && !infeasible &&
-        (std::abs(result_.tangent_norm - request_->tangent_norm) > disturbance_norm_tolerance ||
-        std::abs(result_.normal_norm - request_->normal_norm) > disturbance_norm_tolerance ||
-        (request_->mode == "in_manifold" && result_.hierarchy_error_norm > disturbance_hierarchy_tolerance)))
+        (!retired.norms_match(result_, *request_) ||
+        (retired.preserve_hierarchy && result_.hierarchy_error_norm > retired.hierarchy_tolerance)))
       {
         result_.infeasible = true;
         result_.reason = "Measured terminal norms or hierarchy error missed their tolerances";
@@ -196,6 +202,7 @@ void DisturbanceIO::finish(const std::string & reason, bool canceled, bool infea
     result_.joint_names = (*model_)->all_joint_names();
     result_.delta_joints.assign(result_.joint_names.size(), 0.0);
     result_.delta_base.fill(0.0);
+    result_.applied_tangent_norm = result_.applied_normal_norm = 0.0;
   }
   result_pub_->publish(result_);
 
@@ -268,7 +275,7 @@ void DisturbanceIO::command(const WholeBodyState & state,
       }
     }
     if (!std::isfinite(squared_error) ||
-      squared_error > disturbance_hierarchy_tolerance * disturbance_hierarchy_tolerance)
+      squared_error > plan_.hierarchy_tolerance * plan_.hierarchy_tolerance)
     {end_ = End::Hierarchy; return;}
   }
 

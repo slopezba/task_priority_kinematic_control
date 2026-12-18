@@ -5,6 +5,7 @@
 #include "sura_manipulation_actions/msg/disturbance_status.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <future>
 #include <functional>
 #include <mutex>
@@ -30,6 +31,17 @@ public:
       node->template declare_parameter<bool>("disturbance.enabled", false, descriptor);
     }
     const bool enabled = node->get_parameter("disturbance.enabled").as_bool();
+    if (!node->has_parameter("disturbance.hierarchy_ratio")) {
+      node->template declare_parameter<double>("disturbance.hierarchy_ratio", 0.3, descriptor);
+    }
+    if (!node->has_parameter("disturbance.norm_ratio")) {
+      node->template declare_parameter<double>("disturbance.norm_ratio", 0.05, descriptor);
+    }
+    const double hierarchy_ratio = node->get_parameter("disturbance.hierarchy_ratio").as_double();
+    const double norm_ratio = node->get_parameter("disturbance.norm_ratio").as_double();
+    if (!std::isfinite(hierarchy_ratio) || hierarchy_ratio < 0 || !std::isfinite(norm_ratio) || norm_ratio < 0) {
+      throw std::invalid_argument("Disturbance tolerance ratios must be finite and nonnegative");
+    }
     if (!node->has_parameter("disturbance.kinematic")) {
       node->template declare_parameter<bool>("disturbance.kinematic", false, descriptor);
     }
@@ -44,6 +56,8 @@ public:
     std::scoped_lock lock(mutex);
     enabled_ = enabled;
     kinematic_ = kinematic;
+    hierarchy_ratio_ = hierarchy_ratio;
+    norm_ratio_ = norm_ratio;
     mutex_ = &mutex;
     state_ = &state;
     model_ = &model;
@@ -111,6 +125,7 @@ private:
   bool start(Prepared &);
 
   bool enabled_ = false, kinematic_ = false;
+  double hierarchy_ratio_ = 0.3, norm_ratio_ = 0.05;
   std::mutex * mutex_ = nullptr;
   WholeBodyState * state_ = nullptr;
   std::shared_ptr<WholeBodyModel> * model_ = nullptr;

@@ -309,6 +309,116 @@ TEST_F(StpikTest, DisturbanceRejectsJointLimitAndCollisionAlongThePath)
   expect_rejection("COLLISION_CLEARANCE");
 }
 
+TEST_F(StpikTest, DisturbanceRelativeToNonzeroInitialError)
+{
+  auto anchor = disturbance_anchor(local_goal(false), true);
+  state.joint_positions << 0.0066, 0.0013;
+  anchor.nominal.positions[0] = 0.0028;
+  for (const auto & mode : {"in_manifold", "off_manifold", "combined"}) {
+    SCOPED_TRACE(mode);
+    DisturbanceRequest request;
+    request.mode = mode;
+    request.relative_to_current = true;
+    request.tangent_norm = request.mode == "off_manifold" ? 0.0 : 0.05;
+    request.normal_norm = request.mode == "in_manifold" ? 0.0 : 0.05;
+    request.duration = 1.0;
+    request.seed = 7;
+    DisturbancePlanner planner(snapshot(), anchor, options);
+    const auto plan = planner.plan(request, true);
+    DisturbanceResult result;
+    for (const auto & point : plan.path) {
+      planner.measure(point, result);
+      if (request.mode == "in_manifold") {
+        EXPECT_LE(result.hierarchy_error_norm, plan.hierarchy_tolerance);
+      }
+    }
+    EXPECT_TRUE(result.relative_to_current);
+    EXPECT_NEAR(result.initial_tangent_norm, 0.013, 1e-8);
+    EXPECT_NEAR(result.initial_normal_norm, 0.038, 1e-8);
+    EXPECT_NEAR(result.initial_hierarchy_error_norm, 0.0066, 1e-8);
+    EXPECT_NEAR(plan.hierarchy_tolerance, 0.0066 + 0.3 * 0.05, 1e-8);
+    EXPECT_NEAR(result.applied_tangent_norm, request.tangent_norm, plan.tangent_tolerance);
+    EXPECT_NEAR(result.applied_normal_norm, request.normal_norm, plan.normal_tolerance);
+    EXPECT_NEAR(plan.tangent_tolerance, std::max(0.002, 0.05 * request.tangent_norm), 1e-12);
+    EXPECT_NEAR(plan.normal_tolerance, std::max(0.002, 0.05 * request.normal_norm), 1e-12);
+
+    DisturbancePlanner repeated(snapshot(), anchor, options);
+    const auto second = repeated.plan(request, true);
+    DisturbanceResult again;
+    repeated.measure(second.path.back(), again);
+    EXPECT_EQ(result.delta_joints, again.delta_joints);
+    EXPECT_EQ(result.delta_base, again.delta_base);
+  }
+}
+
+TEST_F(StpikTest, DisturbanceRelativeRebasesMeasuredStart)
+{
+  const auto anchor = disturbance_anchor(local_goal(false));
+  DisturbanceRequest request;
+  request.mode = "combined";
+  request.relative_to_current = true;
+  request.tangent_norm = request.normal_norm = 0.05;
+  request.seed = 7;
+  DisturbancePlanner planner(snapshot(), anchor, options);
+  auto plan = planner.plan(request, true);
+  DisturbanceResult original, rebased;
+  planner.measure(plan.path.back(), original);
+  auto measured = state;
+  measured.joint_positions(0) += 0.001;
+  measured.base_position.x() += 0.001;
+  measured.base_rpy.z() += 0.002;
+  planner.rebase(plan, measured, request, true);
+  EXPECT_TRUE(plan.path.front().joint_positions.isApprox(measured.joint_positions));
+  EXPECT_TRUE(plan.path.front().base_position.isApprox(measured.base_position));
+  EXPECT_TRUE(plan.path.front().base_rpy.isApprox(measured.base_rpy));
+  planner.measure(plan.path.back(), rebased);
+  EXPECT_TRUE(plan.norms_match(rebased, request));
+  EXPECT_NEAR(rebased.applied_tangent_norm, original.applied_tangent_norm, 1e-10);
+  EXPECT_NEAR(rebased.applied_normal_norm, original.applied_normal_norm, 1e-10);
+  for (size_t i = 0; i < original.delta_base.size(); ++i) {
+    EXPECT_NEAR(rebased.delta_base[i], original.delta_base[i], 1e-10);
+  }
+  EXPECT_NEAR(rebased.delta_joints[0], original.delta_joints[0], 1e-10);
+  EXPECT_DOUBLE_EQ(rebased.initial_hierarchy_error_norm, original.initial_hierarchy_error_norm);
+  auto distant = measured;
+  distant.joint_positions(0) += 0.01;
+  EXPECT_THROW(planner.rebase(plan, distant, request, true), std::runtime_error);
+}
+
+TEST_F(StpikTest, DisturbanceRelativeRejectsInfeasibleRebaseAndJointLimits)
+{
+  const auto anchor = disturbance_anchor(local_goal(false), true);
+  auto limits = std::make_shared<JointLimitsTask>();
+  limits->configure("joint_limits", "JointLimitsTask", {
+    {"lower_limits", rclcpp::Parameter("lower_limits", std::vector<double>{-0.006, -1.0})},
+    {"upper_limits", rclcpp::Parameter("upper_limits", std::vector<double>{0.006, 1.0})},
+    {"alpha", rclcpp::Parameter("alpha", 0.0001)},
+    {"delta", rclcpp::Parameter("delta", 0.0002)}},
+    TaskContext{model, backend});
+  tasks.insert(tasks.begin(), limits);
+  DisturbanceRequest request;
+  request.mode = "off_manifold";
+  request.relative_to_current = true;
+  request.normal_norm = 0.05;
+  request.seed = 7;
+  DisturbancePlanner planner(snapshot(), anchor, options);
+  auto plan = planner.plan(request, true);
+  auto measured = state;
+  measured.joint_positions(0) = std::copysign(0.002, plan.path.back().joint_positions(0));
+  const auto expect_joint_limit = [](auto check) {
+      try {
+        check();
+        ADD_FAILURE() << "Unsafe relative disturbance was accepted";
+      } catch (const std::runtime_error & exception) {
+        EXPECT_NE(std::string(exception.what()).find("JOINT_LIMIT"), std::string::npos) << exception.what();
+      }
+    };
+  expect_joint_limit([&] {planner.rebase(plan, measured, request, true);});
+  EXPECT_TRUE(plan.path.front().joint_positions.isZero());
+  request.normal_norm = 0.1;
+  expect_joint_limit([&] {planner.plan(request, true);});
+}
+
 class DisturbanceRuntimeTest : public StpikTest
 {
 protected:

@@ -14,6 +14,7 @@
 #include "task_priority_kinematic_control/tasks/self_collision_avoidance_task.hpp"
 #include "task_priority_kinematic_control/tasks/stabilize_limits_task.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
+#include "sura_manipulation_actions/progress_nominal.hpp"
 #include "sura_manipulation_actions/facing_timing.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
 #include "sura_manipulation_actions/cartesian_tracking.hpp"
@@ -646,6 +647,24 @@ TEST_F(NominalPlannerTest, ZeroActivationStopsBeforeOtherSeeds)
   EXPECT_NE(phases.front().find("converged secondary"), std::string::npos);
   EXPECT_NE(phases.front().find("line search s"), std::string::npos);
   EXPECT_EQ(phases.back(), "Validating direct transcription candidate in STPIK");
+}
+
+TEST_F(NominalPlannerTest, GeometricNominalIncludesExactEndProgress)
+{
+  // The final time from duration * 51 / 51 rounds below this duration.
+  const auto goal = request(0.03, 5.0264);
+  NominalOptions options;
+  options.knot_dt = 0.1;
+  const auto plan = optimize_nominal_trajectory(snapshot(), goal, {}, options, {}, {}, nullptr, {},
+    std::numeric_limits<double>::infinity());
+  ASSERT_FALSE(plan.joints.points.empty()) << plan.kept_reason;
+  ASSERT_EQ(plan.progress.size(), 52u);
+  EXPECT_DOUBLE_EQ(plan.times.back(), goal.trajectory.duration);
+  EXPECT_EQ(plan.progress.back(), 1.0);
+  sura_manipulation_actions::ProgressNominal geometric;
+  std::string error;
+  ASSERT_TRUE(geometric.init(plan.joints, plan.base, plan.progress, error)) << error;
+  EXPECT_TRUE(geometric.sample(0.4, 0.0).joints.allFinite());
 }
 
 TEST_F(NominalPlannerTest, SmoothnessReducesKnotAcceleration)

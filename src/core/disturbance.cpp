@@ -49,15 +49,15 @@ double amplitude(const Vector & error, const Vector & ray, double norm, const ch
   return std::max(0.0, along + std::sqrt(std::max(0.0, discriminant)));
 }
 
-void check_norms(const DisturbanceResult & measured, const DisturbanceRequest & request)
-{
-  if (std::abs(measured.tangent_norm - request.tangent_norm) > disturbance_norm_tolerance ||
-    std::abs(measured.normal_norm - request.normal_norm) > disturbance_norm_tolerance)
-  {
-    throw std::runtime_error("Terminal recovery norms miss the requested values at the disturbed-state projector");
-  }
-}
 }  // namespace
+
+bool DisturbancePlan::norms_match(const DisturbanceResult & measured, const DisturbanceRequest & request) const
+{
+  const double tangent = request.relative_to_current ? measured.applied_tangent_norm : measured.tangent_norm;
+  const double normal = request.relative_to_current ? measured.applied_normal_norm : measured.normal_norm;
+  return std::abs(tangent - request.tangent_norm) <= tangent_tolerance &&
+    std::abs(normal - request.normal_norm) <= normal_tolerance;
+}
 
 bool valid_disturbance_request(const DisturbanceRequest & request, std::string & reason)
 {
@@ -80,8 +80,10 @@ bool valid_disturbance_request(const DisturbanceRequest & request, std::string &
 }
 
 DisturbancePlanner::DisturbancePlanner(
-  StpikSnapshot snapshot, const DisturbanceAnchor & anchor, const StpikOptions & options)
-: snapshot_(std::move(snapshot)), options_(options)
+  StpikSnapshot snapshot, const DisturbanceAnchor & anchor, const StpikOptions & options,
+  double hierarchy_ratio, double norm_ratio)
+: snapshot_(std::move(snapshot)), options_(options), applied_start_(snapshot_.initial_state),
+  hierarchy_ratio_(hierarchy_ratio), norm_ratio_(norm_ratio)
 {
   if (!snapshot_.unavailable_reason.empty()) {throw std::runtime_error(snapshot_.unavailable_reason);}
   if (!snapshot_.backend || !snapshot_.model || !std::isfinite(anchor.position_scale) ||
@@ -262,12 +264,23 @@ DisturbancePlan DisturbancePlanner::plan(
   }
   const bool integrate_tangent = request.mode == "in_manifold";
   const auto & start = snapshot_.initial_state;
-  const auto first = evaluate(start, true);
-  if (integrate_tangent && first.error.norm() > disturbance_hierarchy_tolerance) {
+  relative_to_current_ = request.relative_to_current;
+  applied_start_ = start;
+  initial_sample_ = evaluate(start, true);
+  const auto & first = *initial_sample_;
+  DisturbancePlan out;
+  if (request.relative_to_current) {
+    out.hierarchy_tolerance = std::max(disturbance_hierarchy_tolerance,
+      first.error.norm() + hierarchy_ratio_ * std::max(request.tangent_norm, request.normal_norm));
+    out.tangent_tolerance = std::max(disturbance_norm_tolerance, norm_ratio_ * request.tangent_norm);
+    out.normal_tolerance = std::max(disturbance_norm_tolerance, norm_ratio_ * request.normal_norm);
+  }
+  if (integrate_tangent && first.error.norm() > out.hierarchy_tolerance) {
     throw std::runtime_error("Initial hierarchy error is too large for in_manifold");
   }
   const Eigen::Index free = first.basis.rows();
-  const Vector e = error_to_nominal(start);
+  Vector e = Vector::Zero(free);
+  if (!request.relative_to_current) {e = error_to_nominal(start);}
   const Vector tangent_error = recoveryTangent(first.basis, e);
   const Vector normal_error = e - tangent_error;
   std::mt19937_64 rng(request.seed);
@@ -282,11 +295,10 @@ DisturbancePlan DisturbancePlanner::plan(
     amplitude(tangent_error, tangent, request.tangent_norm, "tangent") : 0.0;
   const double b = request.normal_norm > 0 ?
     amplitude(normal_error, normal, request.normal_norm, "normal") : 0.0;
-  if ((!request.tangent_norm && tangent_error.norm() > disturbance_norm_tolerance) ||
-    (!request.normal_norm && normal_error.norm() > disturbance_norm_tolerance))
+  if (!request.relative_to_current && ((!request.tangent_norm && tangent_error.norm() > disturbance_norm_tolerance) ||
+    (!request.normal_norm && normal_error.norm() > disturbance_norm_tolerance)))
   {throw std::runtime_error("Initial configuration already has error in the unrequested component");}
 
-  DisturbancePlan out;
   out.fixed_base = prefix_.locked_leading_dofs != 0;
   out.preserve_hierarchy = integrate_tangent;
   out.prefix_size = prefix_.before_task;
@@ -339,7 +351,7 @@ DisturbancePlan DisturbancePlanner::plan(
       }
       const auto sample = evaluate(state, true);
       if (integrate_tangent && (sample.basis.cols() != first.basis.cols() ||
-        sample.error.norm() > disturbance_hierarchy_tolerance))
+        sample.error.norm() > out.hierarchy_tolerance))
       {throw std::runtime_error("In-manifold integration changed the active rank or left the hierarchy tolerance");}
       if (live) {
         const auto travel = difference(state, out.path.back()).cwiseProduct(prefix_.scales).eval();
@@ -355,22 +367,91 @@ DisturbancePlan DisturbancePlanner::plan(
 
     DisturbanceResult measured;
     measure(state, measured);
-    if (integrate_tangent && std::abs(measured.tangent_norm - request.tangent_norm) > 1e-5 &&
-      measured.tangent_norm > 1e-10 && attempt < 5)
+    const double measured_tangent = request.relative_to_current ? measured.applied_tangent_norm : measured.tangent_norm;
+    if (integrate_tangent && std::abs(measured_tangent - request.tangent_norm) > 1e-5 &&
+      measured_tangent > 1e-10 && attempt < 5)
     {
-      a *= request.tangent_norm / measured.tangent_norm;
+      a *= request.tangent_norm / measured_tangent;
       continue;
     }
-    check_norms(measured, request);
+    if (!out.norms_match(measured, request)) {
+      throw std::runtime_error(request.relative_to_current ?
+        "Terminal displacement norms miss the requested values at the capture-state projector" :
+        "Terminal recovery norms miss the requested values at the disturbed-state projector");
+    }
     return out;
   }
   throw std::runtime_error("Could not scale the disturbance");
 }
 
+void DisturbancePlanner::rebase(DisturbancePlan & plan, const WholeBodyState & measured,
+  const DisturbanceRequest & request, bool live)
+{
+  const auto initial = plan.path.front();
+  const double size = std::hypot(request.tangent_norm, request.normal_norm);
+  if (!(difference(measured, initial).norm() <= 0.5 * size)) {
+    throw std::runtime_error("Measured state changed during preflight");
+  }
+  const Eigen::Matrix3d initial_rotation = pose_math::base_pose_from_state(initial).rotation();
+  const Eigen::Matrix3d measured_rotation = pose_math::base_pose_from_state(measured).rotation();
+  const auto rank = initial_sample_->basis.cols();
+  const auto check = [&](const WholeBodyState & point) {
+      const auto sample = evaluate(point, true);
+      if (plan.preserve_hierarchy && (sample.basis.cols() != rank ||
+        sample.error.norm() > plan.hierarchy_tolerance))
+      {throw std::runtime_error("Rebased path left the hierarchy tolerance or changed the active rank");}
+    };
+  auto rebased = plan.path;
+  for (size_t i = 0; i < rebased.size(); ++i) {
+    auto & point = rebased[i];
+    point.joint_positions = measured.joint_positions + (point.joint_positions - initial.joint_positions);
+    point.base_position = measured.base_position + (point.base_position - initial.base_position);
+    if (plan.fixed_base || i == 0) {
+      point.base_rpy = measured.base_rpy;
+    } else {
+      Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+      pose.linear() = pose_math::base_pose_from_state(point).rotation() *
+        initial_rotation.transpose() * measured_rotation;
+      point.base_rpy = sm::baseCoordinates(pose).tail<3>();
+    }
+    if (i) {
+      const auto & previous = rebased[i - 1];
+      auto midpoint = previous;
+      midpoint.joint_positions = 0.5 * (previous.joint_positions + point.joint_positions);
+      midpoint.base_position = 0.5 * (previous.base_position + point.base_position);
+      Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+      const Eigen::Quaterniond a(pose_math::base_pose_from_state(previous).rotation());
+      const Eigen::Quaterniond b(pose_math::base_pose_from_state(point).rotation());
+      pose.linear() = a.slerp(0.5, b).toRotationMatrix();
+      midpoint.base_rpy = sm::baseCoordinates(pose).tail<3>();
+      check(midpoint);
+      const Vector travel = difference(point, previous).cwiseProduct(prefix_.scales);
+      if (live && 2.0 * (plan.path.size() - 1) *
+        travel.cwiseQuotient(plan.velocity_limits).cwiseAbs().maxCoeff() > plan.duration + 1e-12)
+      {throw std::runtime_error("Rebased reference exceeds velocity limits");}
+    }
+    check(point);
+  }
+  plan.path = std::move(rebased);
+  applied_start_ = measured;
+}
+
 void DisturbancePlanner::measure(const WholeBodyState & state, DisturbanceResult & result)
 {
   result.joint_names = snapshot_.model->all_joint_names();
-  const Vector delta = difference(state, snapshot_.initial_state);
+  result.relative_to_current = relative_to_current_;
+  if (!initial_sample_) {initial_sample_ = evaluate(snapshot_.initial_state, false);}
+  const auto & initial = *initial_sample_;
+  const Vector initial_error = error_to_nominal(snapshot_.initial_state);
+  const Vector initial_tangent = recoveryTangent(initial.basis, initial_error);
+  result.initial_tangent_norm = initial_tangent.norm();
+  result.initial_normal_norm = (initial_error - initial_tangent).norm();
+  result.initial_hierarchy_error_norm = initial.error.norm();
+  const Vector delta = difference(state, applied_start_);
+  const Vector displacement = delta.tail(initial.basis.rows());
+  const Vector applied_tangent = recoveryTangent(initial.basis, displacement);
+  result.applied_tangent_norm = applied_tangent.norm();
+  result.applied_normal_norm = (displacement - applied_tangent).norm();
   result.delta_joints.resize(result.joint_names.size());
   result.delta_base.fill(0.0);
   const auto & axes = snapshot_.model->active_base_dofs();
