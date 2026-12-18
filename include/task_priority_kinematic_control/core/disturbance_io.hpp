@@ -14,6 +14,23 @@
 namespace task_priority_kinematic_control
 {
 
+// Tracks consecutive host-state samples in ROS time. The capture deadline uses wall time.
+class DisturbanceSettling
+{
+public:
+  void reset(const WholeBodyState &);
+  void observe(const WholeBodyState &, double speed_limit);
+  bool stationary() const {return stationary_;}
+  bool settled(double window) const {return still_seconds_ >= window;}
+  bool ready(double window, double timeout, double elapsed) const
+  {return settled(window) || elapsed >= timeout;}
+
+private:
+  WholeBodyState previous_;
+  double still_seconds_ = 0.0;
+  bool stationary_ = false;
+};
+
 class DisturbanceIO
 {
 public:
@@ -42,6 +59,21 @@ public:
     if (!std::isfinite(hierarchy_ratio) || hierarchy_ratio < 0 || !std::isfinite(norm_ratio) || norm_ratio < 0) {
       throw std::invalid_argument("Disturbance tolerance ratios must be finite and nonnegative");
     }
+    if (!node->has_parameter("disturbance.settle_window")) {
+      node->template declare_parameter<double>("disturbance.settle_window", 0.3, descriptor);
+    }
+    if (!node->has_parameter("disturbance.settle_speed")) {
+      node->template declare_parameter<double>("disturbance.settle_speed", 0.01, descriptor);
+    }
+    if (!node->has_parameter("disturbance.settle_timeout")) {
+      node->template declare_parameter<double>("disturbance.settle_timeout", 10.0, descriptor);
+    }
+    const double settle_window = node->get_parameter("disturbance.settle_window").as_double();
+    const double settle_speed = node->get_parameter("disturbance.settle_speed").as_double();
+    const double settle_timeout = node->get_parameter("disturbance.settle_timeout").as_double();
+    if (!std::isfinite(settle_window) || settle_window < 0 || !std::isfinite(settle_speed) || settle_speed < 0 ||
+      !std::isfinite(settle_timeout) || settle_timeout < 0)
+    {throw std::invalid_argument("Disturbance settling parameters must be finite and nonnegative");}
     if (!node->has_parameter("disturbance.kinematic")) {
       node->template declare_parameter<bool>("disturbance.kinematic", false, descriptor);
     }
@@ -58,6 +90,9 @@ public:
     kinematic_ = kinematic;
     hierarchy_ratio_ = hierarchy_ratio;
     norm_ratio_ = norm_ratio;
+    settle_window_ = settle_window;
+    settle_speed_ = settle_speed;
+    settle_timeout_ = settle_timeout;
     mutex_ = &mutex;
     state_ = &state;
     model_ = &model;
@@ -82,6 +117,7 @@ public:
       [this](DisturbanceAnchor::ConstSharedPtr anchor) {receive(*anchor);});
     timer_ = node->create_wall_timer(std::chrono::milliseconds(10), [this] {poll();});
     simulated_command_ = Eigen::VectorXd::Zero(model->total_dofs());
+    residual_ = Eigen::VectorXd::Zero(model->total_dofs());
   }
 
   // Called under the host's existing state mutex. Uses only pre-sized data
@@ -109,7 +145,7 @@ public:
 
 private:
   using Clock = std::chrono::steady_clock;
-  enum class End { None, Reached, Unsafe, Hierarchy, Timeout, Unavailable, Changed };
+  enum class End { None, Reached, Released, Unsafe, Hierarchy, Timeout, Unavailable, Changed };
   struct Prepared
   {
     std::unique_ptr<DisturbancePlanner> planner;
@@ -126,6 +162,7 @@ private:
 
   bool enabled_ = false, kinematic_ = false;
   double hierarchy_ratio_ = 0.3, norm_ratio_ = 0.05;
+  double settle_window_ = 0.3, settle_speed_ = 0.01, settle_timeout_ = 10.0;
   std::mutex * mutex_ = nullptr;
   WholeBodyState * state_ = nullptr;
   std::shared_ptr<WholeBodyModel> * model_ = nullptr;
@@ -139,7 +176,7 @@ private:
   uint64_t id_ = 0;
   std::optional<Service::Request> request_;
   std::optional<DisturbanceAnchor> anchor_;
-  Clock::time_point last_anchor_, capture_at_;
+  Clock::time_point last_anchor_, capture_at_, settle_started_;
   DisturbanceResult result_;
   std::shared_ptr<std::atomic_bool> canceled_;
   std::future<Prepared> worker_;
@@ -147,11 +184,12 @@ private:
   const KinematicsBackend * captured_backend_ = nullptr;
 
   // Access to application state is serialized by the host mutex.
-  bool holding_ = false, simulated_ = false, moved_ = false;
+  bool holding_ = false, simulated_ = false, moved_ = false, settling_ = false;
+  DisturbanceSettling motion_;
   int64_t start_ns_ = 0;
   DisturbancePlan plan_;
   End end_ = End::None;
-  Eigen::VectorXd simulated_command_;
+  Eigen::VectorXd simulated_command_, residual_;
 
   rclcpp::Publisher<Status>::SharedPtr status_pub_;
   rclcpp::Publisher<DisturbanceResult>::SharedPtr result_pub_;

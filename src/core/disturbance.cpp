@@ -59,6 +59,20 @@ bool DisturbancePlan::norms_match(const DisturbanceResult & measured, const Dist
     std::abs(normal - request.normal_norm) <= normal_tolerance;
 }
 
+bool DisturbancePlan::release_feasible(const DisturbanceResult & measured, const DisturbanceRequest & request) const
+{
+  return (relative_to_current || norms_match(measured, request)) &&
+    (!preserve_hierarchy || measured.hierarchy_error_norm <= hierarchy_tolerance);
+}
+
+DisturbanceCompletion DisturbancePlan::relative_completion(double elapsed, double residual, bool stationary) const
+{
+  if (elapsed < duration) {return DisturbanceCompletion::Tracking;}
+  if (stationary && residual <= reference_tolerance) {return DisturbanceCompletion::Reached;}
+  if (elapsed >= duration + disturbance_settle_time) {return DisturbanceCompletion::Released;}
+  return DisturbanceCompletion::Tracking;
+}
+
 bool valid_disturbance_request(const DisturbanceRequest & request, std::string & reason)
 {
   const auto & mode = request.mode;
@@ -83,6 +97,7 @@ DisturbancePlanner::DisturbancePlanner(
   StpikSnapshot snapshot, const DisturbanceAnchor & anchor, const StpikOptions & options,
   double hierarchy_ratio, double norm_ratio)
 : snapshot_(std::move(snapshot)), options_(options), applied_start_(snapshot_.initial_state),
+  application_start_(snapshot_.initial_state),
   hierarchy_ratio_(hierarchy_ratio), norm_ratio_(norm_ratio)
 {
   if (!snapshot_.unavailable_reason.empty()) {throw std::runtime_error(snapshot_.unavailable_reason);}
@@ -237,17 +252,24 @@ DisturbancePlanner::Sample DisturbancePlanner::evaluate(const WholeBodyState & s
 Eigen::VectorXd DisturbancePlanner::difference(
   const WholeBodyState & target, const WholeBodyState & from) const
 {
+  Vector delta(prefix_.scales.size());
+  difference(target, from, delta);
+  return delta;
+}
+
+void DisturbancePlanner::difference(const WholeBodyState & target, const WholeBodyState & from,
+  Eigen::Ref<Eigen::VectorXd> delta) const
+{
   const auto base = sm::cartesianTrackingError(pose_math::base_pose_from_state(target),
     pose_math::base_pose_from_state(from), Eigen::Matrix3d::Identity());
   const auto & axes = snapshot_.model->active_base_dofs();
-  Vector delta(prefix_.scales.size());
   for (size_t i = 0; i < axes.size(); ++i) {delta(i) = base(axes[i]);}
   delta.head(prefix_.locked_leading_dofs).setZero();
   delta.tail(from.joint_positions.size()) = target.joint_positions - from.joint_positions;
   for (size_t i = 0; i < continuous_.size(); ++i) {
     if (continuous_[i]) {delta(axes.size() + i) = std::remainder(delta(axes.size() + i), two_pi);}
   }
-  return delta.cwiseQuotient(prefix_.scales);
+  delta.array() /= prefix_.scales.array();
 }
 
 Eigen::VectorXd DisturbancePlanner::error_to_nominal(const WholeBodyState & state) const
@@ -265,11 +287,15 @@ DisturbancePlan DisturbancePlanner::plan(
   const bool integrate_tangent = request.mode == "in_manifold";
   const auto & start = snapshot_.initial_state;
   relative_to_current_ = request.relative_to_current;
-  applied_start_ = start;
+  applied_start_ = application_start_ = start;
+  planned_end_.reset();
   initial_sample_ = evaluate(start, true);
   const auto & first = *initial_sample_;
+  application_basis_ = first.basis;
   DisturbancePlan out;
+  out.relative_to_current = request.relative_to_current;
   if (request.relative_to_current) {
+    out.reference_tolerance = norm_ratio_ * std::max(request.tangent_norm, request.normal_norm);
     out.hierarchy_tolerance = std::max(disturbance_hierarchy_tolerance,
       first.error.norm() + hierarchy_ratio_ * std::max(request.tangent_norm, request.normal_norm));
     out.tangent_tolerance = std::max(disturbance_norm_tolerance, norm_ratio_ * request.tangent_norm);
@@ -367,6 +393,8 @@ DisturbancePlan DisturbancePlanner::plan(
 
     DisturbanceResult measured;
     measure(state, measured);
+    measured.applied_tangent_norm = measured.achieved_tangent_norm;
+    measured.applied_normal_norm = measured.achieved_normal_norm;
     const double measured_tangent = request.relative_to_current ? measured.applied_tangent_norm : measured.tangent_norm;
     if (integrate_tangent && std::abs(measured_tangent - request.tangent_norm) > 1e-5 &&
       measured_tangent > 1e-10 && attempt < 5)
@@ -379,6 +407,7 @@ DisturbancePlan DisturbancePlanner::plan(
         "Terminal displacement norms miss the requested values at the capture-state projector" :
         "Terminal recovery norms miss the requested values at the disturbed-state projector");
     }
+    planned_end_ = state;
     return out;
   }
   throw std::runtime_error("Could not scale the disturbance");
@@ -388,18 +417,20 @@ void DisturbancePlanner::rebase(DisturbancePlan & plan, const WholeBodyState & m
   const DisturbanceRequest & request, bool live)
 {
   const auto initial = plan.path.front();
-  const double size = std::hypot(request.tangent_norm, request.normal_norm);
-  if (!(difference(measured, initial).norm() <= 0.5 * size)) {
+  const double size = std::max(request.tangent_norm, request.normal_norm);
+  if (!(difference(measured, initial).norm() <= 2.0 * size)) {
     throw std::runtime_error("Measured state changed during preflight");
   }
   const Eigen::Matrix3d initial_rotation = pose_math::base_pose_from_state(initial).rotation();
   const Eigen::Matrix3d measured_rotation = pose_math::base_pose_from_state(measured).rotation();
   const auto rank = initial_sample_->basis.cols();
-  const auto check = [&](const WholeBodyState & point) {
-      const auto sample = evaluate(point, true);
+  Eigen::MatrixXd start_basis;
+  const auto check = [&](const WholeBodyState & point, bool start = false) {
+      auto sample = evaluate(point, true);
       if (plan.preserve_hierarchy && (sample.basis.cols() != rank ||
         sample.error.norm() > plan.hierarchy_tolerance))
       {throw std::runtime_error("Rebased path left the hierarchy tolerance or changed the active rank");}
+      if (start) {start_basis = std::move(sample.basis);}
     };
   auto rebased = plan.path;
   for (size_t i = 0; i < rebased.size(); ++i) {
@@ -430,10 +461,12 @@ void DisturbancePlanner::rebase(DisturbancePlan & plan, const WholeBodyState & m
         travel.cwiseQuotient(plan.velocity_limits).cwiseAbs().maxCoeff() > plan.duration + 1e-12)
       {throw std::runtime_error("Rebased reference exceeds velocity limits");}
     }
-    check(point);
+    check(point, i == 0);
   }
   plan.path = std::move(rebased);
-  applied_start_ = measured;
+  applied_start_ = application_start_ = measured;
+  application_basis_ = std::move(start_basis);
+  planned_end_ = plan.path.back();
 }
 
 void DisturbancePlanner::measure(const WholeBodyState & state, DisturbanceResult & result)
@@ -448,10 +481,20 @@ void DisturbancePlanner::measure(const WholeBodyState & state, DisturbanceResult
   result.initial_normal_norm = (initial_error - initial_tangent).norm();
   result.initial_hierarchy_error_norm = initial.error.norm();
   const Vector delta = difference(state, applied_start_);
-  const Vector displacement = delta.tail(initial.basis.rows());
-  const Vector applied_tangent = recoveryTangent(initial.basis, displacement);
-  result.applied_tangent_norm = applied_tangent.norm();
-  result.applied_normal_norm = (displacement - applied_tangent).norm();
+  const auto & basis = application_basis_.rows() == initial.basis.rows() ? application_basis_ : initial.basis;
+  const Vector achieved = difference(state, application_start_).tail(basis.rows());
+  const Vector achieved_tangent = recoveryTangent(basis, achieved);
+  result.achieved_tangent_norm = achieved_tangent.norm();
+  result.achieved_normal_norm = (achieved - achieved_tangent).norm();
+  result.applied_tangent_norm = result.applied_normal_norm = 0.0;
+  result.release_residual_norm = std::numeric_limits<double>::quiet_NaN();
+  if (planned_end_) {
+    const Vector displacement = difference(*planned_end_, applied_start_).tail(initial.basis.rows());
+    const Vector applied_tangent = recoveryTangent(initial.basis, displacement);
+    result.applied_tangent_norm = applied_tangent.norm();
+    result.applied_normal_norm = (displacement - applied_tangent).norm();
+    result.release_residual_norm = difference(*planned_end_, state).norm();
+  }
   result.delta_joints.resize(result.joint_names.size());
   result.delta_base.fill(0.0);
   const auto & axes = snapshot_.model->active_base_dofs();

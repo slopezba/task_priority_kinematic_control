@@ -12,7 +12,6 @@ namespace sm = sura_manipulation_actions;
 namespace
 {
 constexpr double reference_gain = 8.0;
-constexpr double settle_time = 3.0;
 constexpr double position_tolerance = 0.00005;
 constexpr double angle_tolerance = 0.0002;
 
@@ -23,6 +22,30 @@ Eigen::Vector3d rotation_error(const WholeBodyState & desired, const WholeBodySt
     Eigen::Quaterniond(pose_math::base_pose_from_state(measured).linear()));
 }
 }  // namespace
+
+void DisturbanceSettling::reset(const WholeBodyState & state)
+{
+  previous_ = state;
+  stationary_ = false;
+  still_seconds_ = 0.0;
+}
+
+void DisturbanceSettling::observe(const WholeBodyState & state, double speed_limit)
+{
+  if (state.joint_positions.size() != previous_.joint_positions.size()) {
+    reset(state);
+    return;
+  }
+  const double dt = (state.ros_time_ns - previous_.ros_time_ns) * 1e-9;
+  if (dt == 0.0) {return;}
+  const double joint_motion = state.joint_positions.size() ?
+    (state.joint_positions - previous_.joint_positions).lpNorm<Eigen::Infinity>() : 0.0;
+  stationary_ = dt > 0.0 && joint_motion <= speed_limit * dt &&
+    (state.base_position - previous_.base_position).norm() <= speed_limit * dt &&
+    rotation_error(state, previous_).norm() <= speed_limit * dt;
+  still_seconds_ = stationary_ ? still_seconds_ + dt : 0.0;
+  previous_ = state;
+}
 
 void DisturbanceIO::call(const Service::Request & request, Service::Response & response)
 {
@@ -48,6 +71,7 @@ void DisturbanceIO::call(const Service::Request & request, Service::Response & r
   result_.relative_to_current = request.relative_to_current;
   result_.initial_tangent_norm = result_.initial_normal_norm = result_.initial_hierarchy_error_norm =
     std::numeric_limits<double>::quiet_NaN();
+  result_.release_residual_norm = std::numeric_limits<double>::quiet_NaN();
   result_.trigger_progress = -1.0;
   result_.tangent_norm = result_.normal_norm = result_.hierarchy_error_norm =
     std::numeric_limits<double>::quiet_NaN();
@@ -57,6 +81,7 @@ void DisturbanceIO::call(const Service::Request & request, Service::Response & r
   Status status;
   status.id = id_;
   status.trigger_progress = request.trigger_progress;
+  status.settle_timeout = request.relative_to_current ? settle_timeout_ : 0.0;
   status_pub_->publish(status);
 }
 
@@ -122,6 +147,8 @@ bool DisturbanceIO::start(Prepared & prepared)
     (!prepared.plan.fixed_base && ((state_->base_position - initial.base_position).norm() > position_tolerance ||
     rotation_error(*state_, initial).norm() > angle_tolerance)))
   {return false;}
+  if (!request_->relative_to_current) {planner_->record_absolute_start(*state_);}
+  else {motion_.reset(*state_);}
   start_ns_ = state_->ros_time_ns;
   plan_ = std::move(prepared.plan);
   simulated_command_.setZero();
@@ -146,6 +173,30 @@ void DisturbanceIO::poll()
   }
 
   if (!worker_.valid() && !planner_ && Clock::now() >= capture_at_) {
+    if (request_->relative_to_current) {
+      bool can_capture = false;
+      bool available;
+      {
+        std::scoped_lock lock(*mutex_);
+        available = ready_() && state_->ros_time_valid && end_ == End::None;
+        if (available) {
+          if (!settling_) {
+            // Stop the command while the executor keeps sending the frozen anchor.
+            holding_ = settling_ = true;
+            settle_started_ = Clock::now();
+            motion_.reset(*state_);
+          }
+          result_.settle_wait_seconds = std::chrono::duration<double>(Clock::now() - settle_started_).count();
+          can_capture = motion_.ready(settle_window_, settle_timeout_, result_.settle_wait_seconds);
+          if (can_capture) {
+            result_.settled_before_capture = motion_.settled(settle_window_);
+            settling_ = false;
+          }
+        }
+      }
+      if (!available) {finish("Controller state became stale or changed before capture", false, true); return;}
+      if (!can_capture) {return;}
+    }
     capture();
     return;
   }
@@ -156,6 +207,7 @@ void DisturbanceIO::poll()
   }
   switch (end) {
     case End::Reached: finish("Disturbance applied", false, false); break;
+    case End::Released: finish("Disturbance released after reference tracking timeout", false, false); break;
     case End::Unsafe: finish("Measured state violated a safety boundary", false, true); break;
     case End::Hierarchy: finish("Measured state left the in-manifold hierarchy tolerance", false, true); break;
     case End::Timeout: finish("Measured state did not reach the disturbed reference", false, true); break;
@@ -177,7 +229,8 @@ void DisturbanceIO::finish(const std::string & reason, bool canceled, bool infea
     measured = *state_;
     retired = std::move(plan_);
     plan_ = {};
-    holding_ = moved_ = false;
+    result_.reference_reached = end_ == End::Reached && !canceled && !infeasible;
+    holding_ = moved_ = settling_ = false;
     end_ = End::None;
   }
   result_.reason = reason;
@@ -186,15 +239,13 @@ void DisturbanceIO::finish(const std::string & reason, bool canceled, bool infea
   if (planner_) {
     try {
       planner_->measure(measured, result_);
-      if (!canceled && !infeasible &&
-        (!retired.norms_match(result_, *request_) ||
-        (retired.preserve_hierarchy && result_.hierarchy_error_norm > retired.hierarchy_tolerance)))
+      if (!canceled && !infeasible && !retired.release_feasible(result_, *request_))
       {
         result_.infeasible = true;
         result_.reason = "Measured terminal norms or hierarchy error missed their tolerances";
       }
     } catch (const std::exception & exception) {
-      result_.infeasible = !canceled;
+      result_.infeasible = infeasible || (!canceled && !request_->relative_to_current);
       result_.reason += std::string(". Diagnostics unavailable: ") + exception.what();
     }
   }
@@ -202,7 +253,8 @@ void DisturbanceIO::finish(const std::string & reason, bool canceled, bool infea
     result_.joint_names = (*model_)->all_joint_names();
     result_.delta_joints.assign(result_.joint_names.size(), 0.0);
     result_.delta_base.fill(0.0);
-    result_.applied_tangent_norm = result_.applied_normal_norm = 0.0;
+    result_.achieved_tangent_norm = result_.achieved_normal_norm = 0.0;
+    result_.release_residual_norm = std::numeric_limits<double>::quiet_NaN();
   }
   result_pub_->publish(result_);
 
@@ -247,7 +299,7 @@ void DisturbanceIO::simulate(WholeBodyState & state, int64_t now_ns)
     state.base_rpy = sm::baseCoordinates(pose).tail<3>();
   }
   simulated_ = moved_ = true;
-  if (fraction == 1.0) {end_ = End::Reached;}
+  if (fraction == 1.0 && !plan_.relative_to_current) {end_ = End::Reached;}
 }
 
 void DisturbanceIO::command(const WholeBodyState & state,
@@ -255,7 +307,10 @@ void DisturbanceIO::command(const WholeBodyState & state,
 {
   if (!holding_) {return;}
   velocity.setZero();
-  if (kinematic_ || plan_.path.empty() || end_ != End::None) {return;}
+  if (end_ != End::None) {return;}
+  if (settling_ || plan_.relative_to_current) {motion_.observe(state, settle_speed_);}
+  if (plan_.path.empty()) {return;}
+  if (kinematic_ && !plan_.relative_to_current) {return;}
   if (backend_->get() != captured_backend_) {end_ = End::Changed; return;}
   if (manager.arm_motion_stopped() || !manager.collision_clearance_safe() || (state.joint_positions.array() < plan_.lower.array()).any() ||
     (state.joint_positions.array() > plan_.upper.array()).any())
@@ -281,7 +336,17 @@ void DisturbanceIO::command(const WholeBodyState & state,
 
   const double elapsed = (state.ros_time_ns - start_ns_) * 1e-9;
   if (elapsed < 0) {end_ = End::Changed; return;}
-  if (elapsed > plan_.duration + settle_time) {end_ = End::Timeout; return;}
+  if (plan_.relative_to_current) {
+    if (elapsed >= plan_.duration) {
+      planner_->difference(plan_.path.back(), state, residual_);
+      const auto completion = plan_.relative_completion(elapsed, residual_.norm(), motion_.stationary());
+      if (completion != DisturbanceCompletion::Tracking) {
+        end_ = completion == DisturbanceCompletion::Reached ? End::Reached : End::Released;
+        return;
+      }
+    }
+    if (kinematic_) {return;}
+  } else if (elapsed > plan_.duration + disturbance_settle_time) {end_ = End::Timeout; return;}
   const double point = std::min(1.0, elapsed / plan_.duration) * (plan_.path.size() - 1);
   const auto i = std::min(static_cast<size_t>(point), plan_.path.size() - 2);
   const double u = point - i;
@@ -309,7 +374,7 @@ void DisturbanceIO::command(const WholeBodyState & state,
       }
     }
   }
-  if (elapsed >= plan_.duration && velocity.tail(joints).lpNorm<Eigen::Infinity>() <= reference_gain * angle_tolerance &&
+  if (!plan_.relative_to_current && elapsed >= plan_.duration && velocity.tail(joints).lpNorm<Eigen::Infinity>() <= reference_gain * angle_tolerance &&
     position_error <= position_tolerance && angle_error <= angle_tolerance)
   {
     velocity.setZero();

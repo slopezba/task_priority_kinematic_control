@@ -364,7 +364,7 @@ TEST_F(StpikTest, DisturbanceRelativeRebasesMeasuredStart)
   DisturbanceResult original, rebased;
   planner.measure(plan.path.back(), original);
   auto measured = state;
-  measured.joint_positions(0) += 0.001;
+  measured.joint_positions(0) += 0.006;
   measured.base_position.x() += 0.001;
   measured.base_rpy.z() += 0.002;
   planner.rebase(plan, measured, request, true);
@@ -381,7 +381,7 @@ TEST_F(StpikTest, DisturbanceRelativeRebasesMeasuredStart)
   EXPECT_NEAR(rebased.delta_joints[0], original.delta_joints[0], 1e-10);
   EXPECT_DOUBLE_EQ(rebased.initial_hierarchy_error_norm, original.initial_hierarchy_error_norm);
   auto distant = measured;
-  distant.joint_positions(0) += 0.01;
+  distant.joint_positions(0) += 0.011;
   EXPECT_THROW(planner.rebase(plan, distant, request, true), std::runtime_error);
 }
 
@@ -419,6 +419,80 @@ TEST_F(StpikTest, DisturbanceRelativeRejectsInfeasibleRebaseAndJointLimits)
   expect_joint_limit([&] {planner.plan(request, true);});
 }
 
+TEST_F(StpikTest, DisturbanceWaitsForConsecutiveStationarySamples)
+{
+  DisturbanceSettling settling;
+  settling.reset(state);
+  const auto step = [&] {
+      state.ros_time_ns += 100000000;
+      settling.observe(state, 0.01);
+    };
+  state.joint_positions(0) += 0.002;
+  step();
+  EXPECT_FALSE(settling.stationary());
+  step();
+  step();
+  EXPECT_FALSE(settling.ready(0.3, 10.0, 0.3));
+  state.base_position.x() += 0.002;
+  step();
+  EXPECT_FALSE(settling.stationary());
+  state.base_rpy.z() += 0.002;
+  step();
+  EXPECT_FALSE(settling.stationary());
+  step();
+  step();
+  EXPECT_FALSE(settling.settled(0.3));
+  step();
+  EXPECT_TRUE(settling.settled(0.3));
+  EXPECT_TRUE(settling.ready(0.3, 10.0, 0.8));
+
+  settling.reset(state);
+  for (int i = 0; i < 100; ++i) {
+    state.joint_positions(1) += 0.002;
+    step();
+  }
+  EXPECT_FALSE(settling.settled(0.3));
+  EXPECT_FALSE(settling.ready(0.3, 10.0, 9.9));
+  EXPECT_TRUE(settling.ready(0.3, 10.0, 10.0));
+}
+
+TEST_F(StpikTest, DisturbanceRelativeReleaseAcceptsPartialDisplacement)
+{
+  const auto anchor = disturbance_anchor(local_goal(false), true);
+  DisturbanceRequest request;
+  request.mode = "off_manifold";
+  request.relative_to_current = true;
+  request.normal_norm = 0.05;
+  request.seed = 7;
+  DisturbancePlanner planner(snapshot(), anchor, options);
+  auto plan = planner.plan(request, true);
+  auto measured = state;
+  measured.joint_positions(1) += 0.001;
+  planner.rebase(plan, measured, request, true);
+  auto partial = measured;
+  partial.joint_positions += 0.4 * (plan.path.back().joint_positions - measured.joint_positions);
+  DisturbanceResult result;
+  planner.measure(partial, result);
+  EXPECT_NEAR(result.applied_normal_norm, 0.05, 1e-10);
+  EXPECT_NEAR(result.achieved_normal_norm, 0.02, 1e-10);
+  EXPECT_NEAR(result.achieved_tangent_norm, 0.0, 1e-10);
+  EXPECT_NEAR(result.release_residual_norm, 0.03, 1e-10);
+  EXPECT_DOUBLE_EQ(plan.reference_tolerance, 0.05 * 0.05);
+  EXPECT_EQ(plan.relative_completion(plan.duration, result.release_residual_norm, true),
+    DisturbanceCompletion::Tracking);
+  EXPECT_EQ(plan.relative_completion(plan.duration, 0.0, false), DisturbanceCompletion::Tracking);
+  EXPECT_EQ(plan.relative_completion(plan.duration, 0.001, true), DisturbanceCompletion::Reached);
+  EXPECT_EQ(plan.relative_completion(plan.duration + disturbance_settle_time, result.release_residual_norm, false),
+    DisturbanceCompletion::Released);
+  EXPECT_TRUE(plan.release_feasible(result, request));
+
+  request.relative_to_current = false;
+  DisturbancePlanner absolute(snapshot(), anchor, options);
+  const auto strict = absolute.plan(request, true);
+  absolute.measure(partial, result);
+  EXPECT_FALSE(strict.release_feasible(result, request));
+}
+
 class DisturbanceRuntimeTest : public StpikTest
 {
 protected:
@@ -426,7 +500,7 @@ protected:
   static void SetUpTestSuite() {rclcpp::init(0, nullptr);}
   static void TearDownTestSuite() {rclcpp::shutdown();}
 
-  void exercise(bool enabled)
+  void exercise(bool enabled, bool relative = false)
   {
     using namespace std::chrono_literals;
     using Service = sura_manipulation_actions::srv::InjectDisturbance;
@@ -451,7 +525,7 @@ protected:
       rclcpp::Parameter("rate_hz", 200.0)});
     if (enabled) {
       node_options.append_parameter_override("disturbance.enabled", true);
-      node_options.append_parameter_override("disturbance.kinematic", true);
+      node_options.append_parameter_override("disturbance.kinematic", !relative);
     }
     auto runtime = std::make_shared<RuntimeNode>(node_options);
     auto peer = std::make_shared<rclcpp::Node>("disturbance_test");
@@ -465,6 +539,13 @@ protected:
     request->trigger_progress = 0.4;
     request->tangent_norm = 0.15;
     request->seed = 7;
+    if (relative) {
+      request->mode = "off_manifold";
+      request->relative_to_current = true;
+      request->tangent_norm = 0.0;
+      request->normal_norm = 0.005;
+      request->duration = 0.0;
+    }
 
     ASSERT_TRUE(client->wait_for_service(2s));
     auto armed = client->async_send_request(request);
@@ -480,7 +561,7 @@ protected:
     auto joints = peer->create_publisher<sensor_msgs::msg::JointState>("/j3/joints", 10);
     auto publisher = peer->create_publisher<DisturbanceAnchor>(
       "/task_priority/check_cartesian_trajectory/disturbance/anchor", 1);
-    auto anchor = disturbance_anchor(goal(0.0, 0.0));
+    auto anchor = disturbance_anchor(goal(0.0, 0.0), relative);
     anchor.id = response->id;
     anchor.progress = 0.39;
     sensor_msgs::msg::JointState observed;
@@ -515,13 +596,23 @@ protected:
     ASSERT_FALSE(result);
     anchor.progress = 0.4;
     const auto triggered = std::chrono::steady_clock::now();
-    while (!result && std::chrono::steady_clock::now() - triggered < 5s) {executor.spin_once(10ms);}
+    while (!result && std::chrono::steady_clock::now() - triggered < (relative ? 8s : 5s)) {executor.spin_once(10ms);}
     ASSERT_TRUE(result);
     EXPECT_EQ(result->id, response->id);
     EXPECT_FALSE(result->infeasible) << result->reason;
     EXPECT_DOUBLE_EQ(result->trigger_progress, 0.4);
-    EXPECT_NEAR(result->tangent_norm, 0.15, 1e-5);
-    EXPECT_GE(std::chrono::steady_clock::now() - triggered, 290ms);
+    if (relative) {
+      // The feedback stream deliberately holds the measured state away from the reference.
+      EXPECT_TRUE(result->settled_before_capture);
+      EXPECT_GE(result->settle_wait_seconds, 0.29);
+      EXPECT_FALSE(result->reference_reached);
+      EXPECT_NEAR(result->applied_normal_norm, request->normal_norm, 1e-8);
+      EXPECT_NEAR(result->achieved_normal_norm, 0.0, 1e-8);
+      EXPECT_NEAR(result->release_residual_norm, request->normal_norm, 1e-8);
+    } else {
+      EXPECT_NEAR(result->tangent_norm, 0.15, 1e-5);
+      EXPECT_GE(std::chrono::steady_clock::now() - triggered, 290ms);
+    }
     const auto after_trigger = std::chrono::steady_clock::now() + 300ms;
     while (std::chrono::steady_clock::now() < after_trigger) {executor.spin_once(10ms);}
     EXPECT_EQ(results, 1u);
@@ -540,6 +631,7 @@ protected:
 
 TEST_F(DisturbanceRuntimeTest, DisabledServiceRejectsRequest) {exercise(false);}
 TEST_F(DisturbanceRuntimeTest, FiresOnceAtProgressAndLatchesResult) {exercise(true);}
+TEST_F(DisturbanceRuntimeTest, RelativeTimeoutReleasesWithoutInfeasibility) {exercise(true, true);}
 
 // Facing fixture: both tools on the world X axis; the left prismatic joint changes the distance.
 class FacingStpikTest : public StpikTest
