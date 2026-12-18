@@ -21,6 +21,7 @@
 #include <fstream>
 #include <algorithm>
 #include <iterator>
+#include <iostream>
 #include <limits>
 #include "task_priority_kinematic_control/core/stpik_check_io.hpp"
 #include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
@@ -28,6 +29,117 @@
 
 namespace task_priority_kinematic_control
 {
+// Drive the real admission and command callbacks with a controlled worker and
+// readiness source, without requiring a DDS participant or live controller.
+struct DisturbanceIOTestAccess
+{
+  static void exercise(StpikSnapshot snapshot, const DisturbanceAnchor & anchor,
+    const StpikOptions & options, WholeBodyState & state, std::shared_ptr<WholeBodyModel> & model,
+    KinematicsBackendPtr & backend, bool unsafe)
+  {
+    DisturbanceIO io;
+    std::mutex mutex;
+    bool ready = true;
+    io.mutex_ = &mutex;
+    io.state_ = &state;
+    io.model_ = &model;
+    io.backend_ = &backend;
+    io.ready_ = [&ready] {return ready;};
+    io.readiness_failures_ = [&ready] {
+        return disturbance_readiness_failures({{ready, "navigation_sample_.is_fresh(navigator_timeout_)"}});
+      };
+    io.kinematic_ = true;
+    io.simulated_command_ = io.residual_ = Eigen::VectorXd::Zero(model->total_dofs());
+    DisturbanceRequest request;
+    request.mode = "in_manifold";
+    request.relative_to_current = true;
+    request.tangent_norm = 0.05;
+    request.duration = 1.0;
+    request.seed = 7;
+    io.request_ = request;
+    io.anchor_ = anchor;
+    io.holding_ = true;
+    io.captured_backend_ = backend.get();
+    io.last_anchor_ = DisturbanceIO::Clock::now();
+    // Model a worker that has been running for longer than the 2 s anchor watchdog.
+    io.planning_started_ = io.last_anchor_ - std::chrono::seconds(3);
+    io.last_anchor_ = io.planning_started_;
+    io.receive(anchor);  // The predictive executor continues the frozen anchor stream.
+    std::promise<DisturbanceIO::Prepared> worker;
+    io.worker_ = worker.get_future();
+
+    ready = false;
+    io.poll();
+    ASSERT_TRUE(io.request_);
+    EXPECT_TRUE(io.plan_.path.empty());
+    EXPECT_FALSE(io.applying_);
+
+    DisturbanceIO::Prepared prepared;
+    const auto started = DisturbanceIO::Clock::now();
+    prepared.planner = std::make_unique<DisturbancePlanner>(std::move(snapshot), anchor, options);
+    prepared.plan = prepared.planner->plan(request, true);
+    prepared.plan_seconds = std::chrono::duration<double>(DisturbanceIO::Clock::now() - started).count();
+    const double plan_seconds = prepared.plan_seconds;
+    ::testing::Test::RecordProperty("plan_seconds", std::to_string(plan_seconds));
+    std::cout << "DISTURBANCE_PLAN_SECONDS " << plan_seconds << " (" << prepared.plan.path.size()
+              << " path samples)" << std::endl;
+    worker.set_value(std::move(prepared));
+    // Even a ready worker must wait for live readiness to recover.
+    io.poll();
+    ASSERT_TRUE(io.request_);
+    ASSERT_TRUE(io.prepared_);
+    EXPECT_DOUBLE_EQ(io.result_.plan_seconds, plan_seconds);
+    ready = true;
+    const auto rebase_started = DisturbanceIO::Clock::now();
+    io.poll();
+    const double rebase_seconds = std::chrono::duration<double>(DisturbanceIO::Clock::now() - rebase_started).count();
+    ::testing::Test::RecordProperty("rebase_seconds", std::to_string(rebase_seconds));
+    std::cout << "DISTURBANCE_REBASE_SECONDS " << rebase_seconds << std::endl;
+    ASSERT_TRUE(io.request_);
+    ASSERT_FALSE(io.plan_.path.empty());
+    EXPECT_FALSE(io.applying_);
+
+    // Revalidation may temporarily stale the cached navigation sample. The
+    // reference clock must start with the first fresh update after rebase.
+    ready = false;
+    io.poll();
+    ASSERT_TRUE(io.request_);
+    io.simulate(state, state.ros_time_ns + 100000000);
+    EXPECT_FALSE(io.applying_);
+    ready = true;
+    state.ros_time_ns += 200000000;
+    io.simulate(state, state.ros_time_ns);
+    ASSERT_TRUE(io.applying_);
+    EXPECT_EQ(io.start_ns_, state.ros_time_ns);
+    EXPECT_TRUE(io.moved_);
+    if (unsafe) {
+      TaskManager manager(nullptr, rclcpp::get_logger("disturbance_io_test"));
+      state.joint_positions(0) = io.plan_.upper(0) + 0.01;
+      Eigen::VectorXd velocity = Eigen::VectorXd::Ones(model->total_dofs());
+      io.command(state, manager, velocity);
+      EXPECT_TRUE(velocity.isZero());
+      EXPECT_EQ(io.end_, DisturbanceIO::End::Unsafe);
+    } else {
+      ready = false;
+    }
+    io.poll();
+    EXPECT_FALSE(io.request_);
+    EXPECT_TRUE(io.result_.infeasible);
+    EXPECT_NE(io.result_.reason.find(unsafe ? "safety boundary" : "navigation_sample_.is_fresh"), std::string::npos)
+      << io.result_.reason;
+    if (!unsafe) {
+      io.request_ = request;
+      io.anchor_ = anchor;
+      io.capture_at_ = io.last_anchor_ = DisturbanceIO::Clock::now();
+      io.poll();
+      EXPECT_FALSE(io.request_);
+      EXPECT_TRUE(io.result_.infeasible);
+      EXPECT_NE(io.result_.reason.find("before capture: navigation_sample_.is_fresh"), std::string::npos)
+        << io.result_.reason;
+    }
+  }
+};
+
 namespace
 {
 using Params = std::map<std::string, rclcpp::Parameter>;
@@ -491,6 +603,24 @@ TEST_F(StpikTest, DisturbanceRelativeReleaseAcceptsPartialDisplacement)
   const auto strict = absolute.plan(request, true);
   absolute.measure(partial, result);
   EXPECT_FALSE(strict.release_feasible(result, request));
+}
+
+TEST_F(StpikTest, DisturbanceRelativeAdmissionWaitsForFreshStateAndStillRejectsUnsafeState)
+{
+  const auto anchor = disturbance_anchor(local_goal(false));
+  DisturbanceIOTestAccess::exercise(snapshot(), anchor, options, state, model, backend, true);
+}
+
+TEST_F(StpikTest, DisturbanceRelativeAdmissionStillRejectsUnavailableStateAfterStart)
+{
+  const auto anchor = disturbance_anchor(local_goal(false));
+  DisturbanceIOTestAccess::exercise(snapshot(), anchor, options, state, model, backend, false);
+}
+
+TEST(DisturbanceReadiness, NamesAllFailedConditions)
+{
+  EXPECT_EQ(disturbance_readiness_failures({{true, "ready"}, {false, "navigation"}, {false, "joints"}}),
+    "navigation, joints");
 }
 
 class DisturbanceRuntimeTest : public StpikTest

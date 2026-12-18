@@ -441,7 +441,18 @@ void RuntimeNode::configure_subscribers()
   stpik_check_io_.configure_host(this, task_mutex_, state_, model_, backend_, solver_,
     task_manager_, predictive_ready);
   disturbance_io_.configure(this, true, task_mutex_, state_, model_, backend_, solver_,
-    task_manager_, predictive_ready);
+    task_manager_, predictive_ready, [this]() {
+      const int64_t now_ns = now().nanoseconds();
+      const int64_t nav_age = now_ns - navigator_received_ns_;
+      const int64_t joint_age = now_ns - joints_received_ns_;
+      return disturbance_readiness_failures({
+        {trajectory_action_slots_.empty(), "trajectory_action_slots_.empty()"},
+        {!cartesian_coordinator_.owns_tasks(), "!cartesian_coordinator_.owns_tasks()"},
+        {state_.navigation_valid, "state_.navigation_valid"},
+        {state_.joints_valid, "state_.joints_valid"},
+        {navigator_timeout_ <= 0 || (nav_age >= 0 && nav_age <= navigator_timeout_ * 1e9), "navigator_timeout_"},
+        {joint_state_timeout_ <= 0 || (joint_age >= 0 && joint_age <= joint_state_timeout_ * 1e9), "joint_state_timeout_"}});
+    });
   manual_task_io_.configure(this, task_manager_->tasks(), task_mutex_,
     [this](const std::string & task, std::string & message) {return task_manager_->allow_mutation(task, message);});
   manual_task_io_.set_active(true);

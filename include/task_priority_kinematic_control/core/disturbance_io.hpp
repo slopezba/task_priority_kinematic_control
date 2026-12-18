@@ -7,12 +7,17 @@
 #include <atomic>
 #include <cmath>
 #include <future>
+#include <initializer_list>
+#include <utility>
 #include <functional>
 #include <mutex>
 #include <optional>
 
 namespace task_priority_kinematic_control
 {
+
+// Used only for failure reporting, outside the control loop.
+std::string disturbance_readiness_failures(std::initializer_list<std::pair<bool, const char *>> conditions);
 
 // Tracks consecutive host-state samples in ROS time. The capture deadline uses wall time.
 class DisturbanceSettling
@@ -40,7 +45,8 @@ public:
   template<class NodeT>
   void configure(NodeT * node, bool isolated, std::mutex & mutex, WholeBodyState & state,
     std::shared_ptr<WholeBodyModel> & model, KinematicsBackendPtr & backend,
-    HierarchySolver & solver, std::unique_ptr<TaskManager> & manager, std::function<bool()> ready)
+    HierarchySolver & solver, std::unique_ptr<TaskManager> & manager, std::function<bool()> ready,
+    std::function<std::string()> readiness_failures = {})
   {
     rcl_interfaces::msg::ParameterDescriptor descriptor;
     descriptor.read_only = true;
@@ -100,6 +106,7 @@ public:
     solver_ = &solver;
     manager_ = &manager;
     ready_ = std::move(ready);
+    readiness_failures_ = std::move(readiness_failures);
     options_ = [node]() {return StpikCheckIO::read_options(node);};
     service_ = node->template create_service<Service>("~/inject_disturbance",
       [this](const Service::Request::SharedPtr request, Service::Response::SharedPtr response) {
@@ -144,13 +151,15 @@ public:
   }
 
 private:
+  friend struct DisturbanceIOTestAccess;
   using Clock = std::chrono::steady_clock;
-  enum class End { None, Reached, Released, Unsafe, Hierarchy, Timeout, Unavailable, Changed };
+  enum class End { None, Reached, Released, Unsafe, Hierarchy, Timeout, Unavailable, Changed, Drift };
   struct Prepared
   {
     std::unique_ptr<DisturbancePlanner> planner;
     DisturbancePlan plan;
     std::string reason;
+    double plan_seconds = 0.0;
   };
 
   void call(const Service::Request &, Service::Response &);
@@ -158,7 +167,9 @@ private:
   void poll();
   void capture();
   void finish(const std::string & reason, bool canceled, bool infeasible);
-  bool start(Prepared &);
+  bool start(Prepared &, std::string & reason);
+  std::string unavailable_conditions() const;
+  bool begin_application(const WholeBodyState &, int64_t now_ns);
 
   bool enabled_ = false, kinematic_ = false;
   double hierarchy_ratio_ = 0.3, norm_ratio_ = 0.05;
@@ -170,23 +181,27 @@ private:
   HierarchySolver * solver_ = nullptr;
   std::unique_ptr<TaskManager> * manager_ = nullptr;
   std::function<bool()> ready_;
+  std::function<std::string()> readiness_failures_;
   std::function<StpikOptions()> options_;
 
   // ROS callbacks are serialized by the default mutually exclusive group.
   uint64_t id_ = 0;
   std::optional<Service::Request> request_;
   std::optional<DisturbanceAnchor> anchor_;
-  Clock::time_point last_anchor_, capture_at_, settle_started_;
+  Clock::time_point last_anchor_, capture_at_, settle_started_, planning_started_, admission_deadline_;
   DisturbanceResult result_;
   std::shared_ptr<std::atomic_bool> canceled_;
   std::future<Prepared> worker_;
+  std::optional<Prepared> prepared_;
   std::unique_ptr<DisturbancePlanner> planner_;
   const KinematicsBackend * captured_backend_ = nullptr;
 
   // Access to application state is serialized by the host mutex.
   bool holding_ = false, simulated_ = false, moved_ = false, settling_ = false;
+  bool applying_ = false;
   DisturbanceSettling motion_;
   int64_t start_ns_ = 0;
+  double start_drift_limit_ = 0.0;
   DisturbancePlan plan_;
   End end_ = End::None;
   Eigen::VectorXd simulated_command_, residual_;
