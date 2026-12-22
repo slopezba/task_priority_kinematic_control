@@ -1004,7 +1004,7 @@ void TaskPriorityController::configure_external_interfaces()
       std::shared_ptr<std_srvs::srv::Trigger::Response> response)
     {
       std::scoped_lock lock(task_mutex_);
-      cartesian_execution_io_.stop_locked("Task priority stopped by operator");
+      if (backend_) {reservation_.release(state_, *backend_);}
       task_manager_->disable_all_tasks();
       reset_commands();
       publish_zero_controller_output(get_node()->now());
@@ -1016,21 +1016,19 @@ void TaskPriorityController::configure_external_interfaces()
     model_->world_frame(), model_->base_frame(), &task_mutex_,
     [this](const std::string & task, std::string & message) {return task_manager_->allow_mutation(task, message);});
   task_target_subs_.clear();
-  cartesian_execution_io_.configure(get_node().get(), cartesian_coordinator_, *task_manager_, model_,
-    task_mutex_, state_, backend_, [this]() {
-      return trajectory_execution_ready_ && trajectory_action_slots_.empty() &&
-        get_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE &&
-        state_.navigation_valid && navigation_sample_.is_fresh(navigator_timeout_);
+  reservation_.configure(*task_manager_, model_);
+  task_manager_->set_mutation_guard([this](const std::string &, std::string & message) {
+      return reservation_.allow_mutation(message);
     });
   posture_action_ = std::make_unique<PostureAction>(get_node(),task_mutex_,state_,model_,backend_,solver_,
-    *task_manager_,cartesian_coordinator_,stpik_check_io_,[this] {
+    *task_manager_,reservation_,stpik_check_io_,[this] {
       return trajectory_execution_ready_ && trajectory_action_slots_.empty() && !parameter_update_pending_.load() &&
         get_state().id()==lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE &&
         state_.joints_valid && state_.navigation_valid && navigation_sample_.is_fresh(navigator_timeout_);
     });
   const auto predictive_ready = [this]() {
     return trajectory_execution_ready_ && trajectory_action_slots_.empty() &&
-      !cartesian_coordinator_.owns_tasks() && !parameter_update_pending_.load() &&
+      !reservation_.active() && !parameter_update_pending_.load() &&
       get_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE &&
       state_.joints_valid && state_.navigation_valid && navigation_sample_.is_fresh(navigator_timeout_);
   };
@@ -1041,7 +1039,7 @@ void TaskPriorityController::configure_external_interfaces()
       return disturbance_readiness_failures({
         {trajectory_execution_ready_, "trajectory_execution_ready_"},
         {trajectory_action_slots_.empty(), "trajectory_action_slots_.empty()"},
-        {!cartesian_coordinator_.owns_tasks(), "!cartesian_coordinator_.owns_tasks()"},
+        {!reservation_.active(), "!reservation_.active()"},
         {!parameter_update_pending_.load(), "!parameter_update_pending_"},
         {get_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE, "lifecycle active"},
         {state_.joints_valid, "state_.joints_valid"},
@@ -1061,7 +1059,6 @@ void TaskPriorityController::configure_external_interfaces()
     task_state_pubs_[task_id] = get_node()->create_publisher<msg::TaskState>(
       "task_priority/tasks/" + task_id + "/state", rclcpp::SystemDefaultsQoS());
 
-    if (std::dynamic_pointer_cast<BasePoseTrajectoryTask>(task)) {continue;}
     if (!std::dynamic_pointer_cast<PoseTaskCommon>(task) && task->build_status().target_type != "pose") {
       if (std::dynamic_pointer_cast<JointNominalTask>(task)) {
         const auto joint_target_callback = [this, task_id](const Float64MultiArray::SharedPtr msg)
@@ -1117,7 +1114,7 @@ void TaskPriorityController::configure_external_interfaces()
             std::scoped_lock lock(task_mutex_);
             if (!trajectory_execution_ready_ ||
               get_state().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE ||
-              cartesian_coordinator_.reserved(task_id) || !trajectory_task_enabled_locked(task_id) || trajectory_action_slots_.count(task_id))
+              reservation_.active() || !trajectory_task_enabled_locked(task_id) || trajectory_action_slots_.count(task_id))
             {
               RCLCPP_WARN(get_node()->get_logger(),
                 "Rejected trajectory topic for task '%s': inactive, disabled or owned by an action",
@@ -1144,7 +1141,7 @@ void TaskPriorityController::configure_external_interfaces()
             std::scoped_lock lock(task_mutex_);
             if (!trajectory_execution_ready_ ||
               get_state().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE ||
-              cartesian_coordinator_.reserved(task_id) || !trajectory_task_enabled_locked(task_id) || trajectory_action_slots_.count(task_id))
+              reservation_.active() || !trajectory_task_enabled_locked(task_id) || trajectory_action_slots_.count(task_id))
             {
               return rclcpp_action::GoalResponse::REJECT;
             }
@@ -1536,7 +1533,7 @@ void TaskPriorityController::stop_task_trajectory_goals(const std::string & reas
   {
     std::scoped_lock lock(task_mutex_);
     trajectory_execution_ready_ = false;
-    cartesian_execution_io_.stop_locked(reason);
+    if (backend_) {reservation_.release(state_, *backend_);}
     if (task_manager_) {
       for (const auto & task : task_manager_->tasks()) {
         std::string message;
@@ -1584,9 +1581,6 @@ controller_interface::return_type TaskPriorityController::update(
   // fresh message after the controller manager captured this cycle's ROS time.
   if (!navigation_sample_.is_fresh(navigator_timeout_)) {
     state_.navigation_valid = false;
-    if (cartesian_coordinator_.status().running) {
-      cartesian_coordinator_.cancel_to_measured(state_, "Navigation state is stale or unavailable", false);
-    }
     reset_commands();
     return controller_interface::return_type::OK;
   }
@@ -1597,9 +1591,6 @@ controller_interface::return_type TaskPriorityController::update(
   const Eigen::Vector3d base_rpy(navigator_msg->rpy.x, navigator_msg->rpy.y, navigator_msg->rpy.z);
   if (!base_position.allFinite() || !base_rpy.allFinite()) {
     state_.navigation_valid = false;
-    if (cartesian_coordinator_.status().running) {
-      cartesian_coordinator_.cancel_to_measured(state_, "Navigation state is nonfinite", false);
-    }
     reset_commands();
     return controller_interface::return_type::OK;
   }
@@ -1633,9 +1624,6 @@ controller_interface::return_type TaskPriorityController::update(
         all_joints[i].c_str());
       state_.joints_valid = false;
       state_.joint_positions = last_valid_joint_positions;
-      if (cartesian_coordinator_.status().running) {
-        cartesian_coordinator_.cancel_to_measured(state_, "Joint state is nonfinite", false);
-      }
       reset_commands();
       return controller_interface::return_type::OK;
     }
@@ -1650,18 +1638,7 @@ controller_interface::return_type TaskPriorityController::update(
     state_.ros_time_valid = true;
     backend_->update(state_);
     const auto & task_outputs = task_manager_->update_all_into(state_, *backend_);
-    if (cartesian_coordinator_.status().running && task_manager_->arm_motion_stopped()) {
-      cartesian_coordinator_.cancel_to_measured(state_, "A safety task stopped arm motion", false);
-      task_manager_->update_all_into(state_, *backend_);
-    }
-    if (cartesian_coordinator_.update(state_, *backend_)) {
-      task_manager_->update_all_into(state_, *backend_);
-    }
     command = solver_.solve(task_outputs);
-    if (cartesian_coordinator_.observe_command(command, state_, *backend_)) {
-      task_manager_->update_all_into(state_, *backend_);
-      command = solver_.solve(task_outputs);
-    }
     disturbance_io_.command(state_, *task_manager_, command.generalized_velocity);
     task_manager_->finalize_command(command, time.nanoseconds());
     publish_hierarchy_state(time);

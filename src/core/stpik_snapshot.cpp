@@ -17,7 +17,6 @@
 #include "task_priority_kinematic_control/tasks/stabilize_limits_task.hpp"
 #include "task_priority_kinematic_control/tasks/self_collision_avoidance_task.hpp"
 #include "task_priority_kinematic_control/tasks/joint_trajectory_task.hpp"
-#include "task_priority_kinematic_control/tasks/base_pose_trajectory_task.hpp"
 
 #include "task_priority_kinematic_control/geometry/capsule_geometry.hpp"
 #include "task_priority_kinematic_control/geometry/plane_geometry.hpp"
@@ -217,10 +216,6 @@ std::shared_ptr<TaskBase> StpikTaskAccess::copy(const TaskBase & task, std::stri
     out->last_ros_time_ns_ = source.last_ros_time_ns_;
     out->use_ros_time_ = source.use_ros_time_;
     out->ros_cycle_seen_ = source.ros_cycle_seen_;
-    out->configured_goal_tolerance_ = source.configured_goal_tolerance_;
-    out->configured_trajectory_timeout_ = source.configured_trajectory_timeout_;
-    out->configured_interpolation_method_ = source.configured_interpolation_method_;
-    out->configured_hold_last_point_ = source.configured_hold_last_point_;
     out->current_target_ = source.current_target_;
     out->last_error_ = source.last_error_;
     out->final_error_norm_ = source.final_error_norm_;
@@ -229,35 +224,6 @@ std::shared_ptr<TaskBase> StpikTaskAccess::copy(const TaskBase & task, std::stri
     out->canceled_ = source.canceled_;
     out->timed_out_ = source.timed_out_;
     out->status_message_ = source.status_message_;
-    return out;
-  }
-  if (typeid(task) == typeid(BasePoseTrajectoryTask)) {
-    const auto & source = static_cast<const BasePoseTrajectoryTask &>(task);
-    std::scoped_lock lock(source.mutex_);
-    if (source.enabled_ && source.installed_ && !source.holding_ && !source.succeeded_ && !source.failed_) {
-      error = "ACTIVE_TASK_BUSY: " + source.id_; return {};
-    }
-    auto out = std::make_shared<BasePoseTrajectoryTask>();
-    static_cast<TaskBaseCommon &>(*out) = static_cast<const TaskBaseCommon &>(source);
-    out->trajectory_ = source.trajectory_;
-    out->knots_ = source.knots_;
-    out->gains_ = source.gains_;
-    out->tolerance_ = source.tolerance_;
-    out->target_ = source.target_;
-    out->last_error_ = source.last_error_;
-    out->max_velocity_ = source.max_velocity_;
-    out->max_acceleration_ = source.max_acceleration_;
-    out->previous_command_ = source.previous_command_;
-    out->command_time_ns_ = source.command_time_ns_;
-    out->start_ns_ = source.start_ns_;
-    out->previous_ns_ = source.previous_ns_;
-    out->timeout_ = source.timeout_;
-    out->installed_ = source.installed_;
-    out->succeeded_ = source.succeeded_;
-    out->failed_ = source.failed_;
-    out->holding_ = source.holding_;
-    out->ros_cycle_seen_ = source.ros_cycle_seen_;
-    out->message_ = source.message_;
     return out;
   }
   if (task.enabled()) {error = "UNSUPPORTED_ACTIVE_TASK: " + task.id() + " (" + task.plugin_name() + ")";}
@@ -494,22 +460,6 @@ std::string StpikTaskAccess::key(const TaskBase & task, bool streamed)
       append(out, sample.position); append(out, sample.velocity); append(out, sample.acceleration);
       append(out, sample.has_velocity); append(out, sample.time_from_start);
     }
-  }
-  if (typeid(task) == typeid(BasePoseTrajectoryTask)) {
-    const auto & source = static_cast<const BasePoseTrajectoryTask &>(task);
-    std::scoped_lock lock(source.mutex_);
-    append(out, source.gains_);
-    append(out, source.tolerance_);
-    append(out, source.target_);
-    append(out, source.max_velocity_);
-    append(out, source.max_acceleration_);
-    append(out, source.start_ns_);
-    append(out, source.timeout_);
-    append(out, source.installed_);
-    append(out, source.succeeded_);
-    append(out, source.failed_);
-    append(out, source.holding_);
-    append(out, source.previous_command_);
   }
   return out.str();
 }

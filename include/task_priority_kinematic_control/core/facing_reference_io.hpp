@@ -116,17 +116,13 @@ public:
       const auto * sample = entry.receiver->mailbox.consume();
       if (!sample) {continue;}
       const auto task = entry.task.lock();
-      // A stale message must not ask the mutation guard to release a coordinated hold.
       if (!task || !task->accepts_facing_reference(sample->received)) {continue;}
       std::string reason;
       if (!manager.allow_mutation(entry.receiver->task_id, reason)) {
         entry.receiver->warn(reason);
         continue;
       }
-      // Releasing a coordinated hold can itself reset and re-enable the task.
-      if (task->accepts_facing_reference(sample->received)) {
-        task->apply_facing_reference(sample->command, sample->received);
-      }
+      task->apply_facing_reference(sample->command, sample->received);
     }
   }
 

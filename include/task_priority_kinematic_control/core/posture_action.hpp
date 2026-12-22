@@ -1,7 +1,7 @@
 #pragma once
 #include "task_priority_kinematic_control/core/initial_posture.hpp"
 #include "task_priority_kinematic_control/core/nominal_trajectory.hpp"
-#include "task_priority_kinematic_control/core/cartesian_trajectory_coordinator.hpp"
+#include "task_priority_kinematic_control/core/task_reservation.hpp"
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <atomic>
@@ -19,7 +19,7 @@ public:
   PostureAction(
     rclcpp_lifecycle::LifecycleNode::SharedPtr, std::mutex &, WholeBodyState &,
     std::shared_ptr<WholeBodyModel> &, KinematicsBackendPtr &, HierarchySolver &,
-    TaskManager &, CartesianTrajectoryCoordinator &, StpikCheckIO &, std::function<bool()> ready);
+    TaskManager &, TaskReservation &, StpikCheckIO &, std::function<bool()> ready);
   ~PostureAction();
   void interrupt() {cancel_ = true;}
 
@@ -36,7 +36,7 @@ private:
   KinematicsBackendPtr & backend_;
   HierarchySolver & solver_;
   TaskManager & manager_;
-  CartesianTrajectoryCoordinator & coordinator_;
+  TaskReservation & reservation_;
   StpikCheckIO & checker_;
   std::function<bool()> ready_;
   std::atomic_bool busy_{false}, cancel_{false};

@@ -76,7 +76,6 @@ task_priority_controller:
       - left_pose
       - right_pose
       - joint_limits
-      - base_pose_trajectory
       - left_joint_trajectory
       - right_joint_trajectory
       - left_arm_nominal
@@ -273,13 +272,6 @@ task_priority_controller:
     tasks.base_yaw.group: base
     tasks.base_yaw.target_yaw: 0.0
     tasks.base_yaw.gain_scalar: 0.5
-
-    # Coordinated Cartesian execution owns these tasks only while tracking/holding.
-    tasks.base_pose_trajectory.plugin: task_priority_kinematic_control/BasePoseTrajectoryTask
-    tasks.base_pose_trajectory.enabled: false
-    tasks.base_pose_trajectory.priority: 8.0
-    tasks.base_pose_trajectory.group: base
-    tasks.base_pose_trajectory.gain: [1.0, 1.0, 1.0, 0.7, 0.7, 0.7]
 
     tasks.left_joint_trajectory.plugin: task_priority_kinematic_control/JointTrajectoryTask
     tasks.left_joint_trajectory.enabled: false

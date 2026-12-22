@@ -368,20 +368,11 @@ void RuntimeNode::configure_subscribers()
     std::bind(&RuntimeNode::joint_state_callback, this, std::placeholders::_1));
 
   task_target_subs_.clear();
-  cartesian_execution_io_.configure(this, cartesian_coordinator_, *task_manager_, model_,
-    task_mutex_, state_, backend_, [this]() {
-      const int64_t now_ns = now().nanoseconds();
-      const int64_t navigation_age = now_ns - navigator_received_ns_;
-      const int64_t joints_age = now_ns - joints_received_ns_;
-      return trajectory_action_slots_.empty() && state_.navigation_valid && state_.joints_valid &&
-        (navigator_timeout_ <= 0 || (navigation_age >= 0 && navigation_age <= navigator_timeout_*1e9)) &&
-        (joint_state_timeout_ <= 0 || (joints_age >= 0 && joints_age <= joint_state_timeout_*1e9));
-    });
   const auto predictive_ready = [this]() {
     const int64_t now_ns = now().nanoseconds();
     const int64_t nav_age = now_ns - navigator_received_ns_;
     const int64_t joint_age = now_ns - joints_received_ns_;
-    return trajectory_action_slots_.empty() && !cartesian_coordinator_.owns_tasks() &&
+    return trajectory_action_slots_.empty() &&
       state_.navigation_valid && state_.joints_valid &&
       (navigator_timeout_ <= 0 || (nav_age >= 0 && nav_age <= navigator_timeout_ * 1e9)) &&
       (joint_state_timeout_ <= 0 || (joint_age >= 0 && joint_age <= joint_state_timeout_ * 1e9));
@@ -395,7 +386,6 @@ void RuntimeNode::configure_subscribers()
       const int64_t joint_age = now_ns - joints_received_ns_;
       return disturbance_readiness_failures({
         {trajectory_action_slots_.empty(), "trajectory_action_slots_.empty()"},
-        {!cartesian_coordinator_.owns_tasks(), "!cartesian_coordinator_.owns_tasks()"},
         {state_.navigation_valid, "state_.navigation_valid"},
         {state_.joints_valid, "state_.joints_valid"},
         {navigator_timeout_ <= 0 || (nav_age >= 0 && nav_age <= navigator_timeout_ * 1e9), "navigator_timeout_"},
@@ -411,9 +401,6 @@ void RuntimeNode::configure_subscribers()
   task_joint_trajectory_subs_.clear();
   task_joint_trajectory_action_servers_.clear();
   for (const auto & task : task_manager_->tasks()) {
-    // Trajectory tasks expose their own typed interface; do not classify them
-    // by a substring that can mistake base trajectory tasks for pose targets.
-    if (std::dynamic_pointer_cast<BasePoseTrajectoryTask>(task)) {continue;}
     if (!std::dynamic_pointer_cast<PoseTaskCommon>(task) && task->build_status().target_type != "pose") {
       if (std::dynamic_pointer_cast<JointNominalTask>(task)) {
         const auto task_id = task->id();
@@ -469,7 +456,7 @@ void RuntimeNode::configure_subscribers()
 
             std::string message;
             std::scoped_lock lock(task_mutex_);
-            if (cartesian_coordinator_.reserved(task_id) || !trajectory_task_enabled(task_id) || trajectory_action_slots_.count(task_id)) {
+            if (!trajectory_task_enabled(task_id) || trajectory_action_slots_.count(task_id)) {
               RCLCPP_WARN(this->get_logger(),
                 "Rejected trajectory topic for task '%s': disabled or owned by an action",
                 task_id.c_str());
@@ -492,7 +479,7 @@ void RuntimeNode::configure_subscribers()
           std::shared_ptr<const control_msgs::action::FollowJointTrajectory::Goal>)
           {
             std::scoped_lock lock(task_mutex_);
-            if (cartesian_coordinator_.reserved(task_id) || !trajectory_task_enabled(task_id) || trajectory_action_slots_.count(task_id)) {
+            if (!trajectory_task_enabled(task_id) || trajectory_action_slots_.count(task_id)) {
               return rclcpp_action::GoalResponse::REJECT;
             }
             trajectory_action_slots_.emplace(task_id, TrajectoryActionSlot{uuid, nullptr});
@@ -627,7 +614,6 @@ void RuntimeNode::configure_services()
       const std::shared_ptr<std_srvs::srv::Trigger::Request>,
       std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
       std::scoped_lock lock(task_mutex_);
-      cartesian_execution_io_.stop_locked("Task priority runtime reset");
       task_manager_->reset();
       disturbance_io_.reset_simulation();
       response->success = true;
@@ -773,9 +759,6 @@ void RuntimeNode::timer_callback()
   const bool navigation_fresh = navigator_timeout_ <= 0 || (navigation_age >= 0 && navigation_age <= navigator_timeout_*1e9);
   const bool joints_fresh = joint_state_timeout_ <= 0 || (joints_age >= 0 && joints_age <= joint_state_timeout_*1e9);
   if (!state_.navigation_valid || !state_.joints_valid || !navigation_fresh || !joints_fresh) {
-    if (cartesian_coordinator_.status().running) {
-      cartesian_coordinator_.cancel_to_measured(state_, "Whole-body state is stale or unavailable", false);
-    }
     disturbance_io_.stop_simulated_command();
     geometry_msgs::msg::TwistStamped base_zero;
     base_zero.header.stamp = now(); base_zero.header.frame_id = model_->world_frame();
@@ -798,13 +781,6 @@ void RuntimeNode::timer_callback()
   state_.ros_time_valid = true;
   backend_->update(state_);
   const auto & task_outputs = task_manager_->update_all_into(state_, *backend_);
-  if (cartesian_coordinator_.status().running && task_manager_->arm_motion_stopped()) {
-    cartesian_coordinator_.cancel_to_measured(state_, "A safety task stopped arm motion", false);
-    task_manager_->update_all_into(state_, *backend_);
-  }
-  if (cartesian_coordinator_.update(state_, *backend_)) {
-    task_manager_->update_all_into(state_, *backend_);
-  }
   pose_task_io_.publish_targets(task_manager_->tasks(), task_outputs, now(), model_->world_frame());
   const auto tasks = task_manager_->tasks();
   for (size_t i = 0; i < tasks.size() && i < task_outputs.size(); ++i) {
@@ -838,10 +814,6 @@ void RuntimeNode::timer_callback()
     task_state_pubs_.at(tasks[i]->id())->publish(message);
   }
   WholeBodyCommand command = solver_.solve(task_outputs);
-  if (cartesian_coordinator_.observe_command(command, state_, *backend_)) {
-    task_manager_->update_all_into(state_, *backend_);
-    command = solver_.solve(task_outputs);
-  }
   disturbance_io_.command(state_, *task_manager_, command.generalized_velocity);
   task_manager_->finalize_command(command, this->now().nanoseconds());
   disturbance_io_.remember_simulated_command(command.generalized_velocity);

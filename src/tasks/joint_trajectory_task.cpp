@@ -57,10 +57,6 @@ void JointTrajectoryTask::configure(
       goal_tolerance_(static_cast<Eigen::Index>(i)) = tolerance[i];
     }
   }
-  configured_goal_tolerance_ = goal_tolerance_;
-  configured_trajectory_timeout_ = trajectory_timeout_;
-  configured_interpolation_method_ = interpolation_method_;
-  configured_hold_last_point_ = hold_last_point_;
 }
 
 TaskComputation JointTrajectoryTask::update(
@@ -382,41 +378,6 @@ bool JointTrajectoryTask::validate_and_map_trajectory(
     samples.push_back(sample);
   }
   return true;
-}
-
-bool JointTrajectoryTask::validate_trajectory(
-  const trajectory_msgs::msg::JointTrajectory & trajectory, std::string & message) const
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<Sample> samples;
-  return validate_and_map_trajectory(trajectory, samples, message);
-}
-
-bool JointTrajectoryTask::sample_trajectory(double elapsed, Eigen::VectorXd & position) const
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (samples_.empty()) {return false;}
-  position = sample_at_locked(elapsed).position;
-  return true;
-}
-
-void JointTrajectoryTask::set_execution_tolerances(
-  const std::vector<double> & tolerance, double timeout)
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  goal_tolerance_ = Eigen::Map<const Eigen::VectorXd>(tolerance.data(), tolerance.size());
-  trajectory_timeout_ = timeout;
-  interpolation_method_ = "quintic";
-  hold_last_point_ = true;
-}
-
-void JointTrajectoryTask::restore_execution_defaults()
-{
-  std::lock_guard<std::mutex> lock(mutex_);
-  goal_tolerance_ = configured_goal_tolerance_;
-  trajectory_timeout_ = configured_trajectory_timeout_;
-  interpolation_method_ = configured_interpolation_method_;
-  hold_last_point_ = configured_hold_last_point_;
 }
 
 JointTrajectoryTask::Sample JointTrajectoryTask::sample_at_locked(double elapsed) const

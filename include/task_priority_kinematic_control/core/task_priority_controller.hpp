@@ -5,7 +5,7 @@
 #include "task_priority_kinematic_control/core/disturbance_io.hpp"
 
 #include "task_priority_kinematic_control/core/pose_task_io.hpp"
-#include "task_priority_kinematic_control/core/cartesian_execution_io.hpp"
+#include "task_priority_kinematic_control/core/task_reservation.hpp"
 #include "task_priority_kinematic_control/core/facing_reference_io.hpp"
 #include "task_priority_kinematic_control/core/manual_task_io.hpp"
 #include "task_priority_kinematic_control/core/navigation_sample.hpp"
@@ -165,8 +165,7 @@ private:
   PoseTaskIO pose_task_io_;
   FacingReferenceIO facing_reference_io_;
   ManualTaskIO manual_task_io_;
-  CartesianTrajectoryCoordinator cartesian_coordinator_;
-  CartesianExecutionIO cartesian_execution_io_;
+  TaskReservation reservation_;
   std::unique_ptr<CapsuleObserver> capsule_observer_;
 
   std::unique_ptr<pluginlib::ClassLoader<KinematicsBackend>> backend_loader_;

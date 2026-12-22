@@ -10,10 +10,10 @@ namespace task_priority_kinematic_control
 PostureAction::PostureAction(
   rclcpp_lifecycle::LifecycleNode::SharedPtr node, std::mutex & mutex,
   WholeBodyState & state, std::shared_ptr<WholeBodyModel> & model, KinematicsBackendPtr & backend,
-  HierarchySolver & solver, TaskManager & manager, CartesianTrajectoryCoordinator & coordinator,
+  HierarchySolver & solver, TaskManager & manager, TaskReservation & reservation,
   StpikCheckIO & checker, std::function<bool()> ready)
 : node_(node), mutex_(mutex), state_(state), model_(model), backend_(backend), solver_(solver),
-  manager_(manager), coordinator_(coordinator), checker_(checker), ready_(std::move(ready))
+  manager_(manager), reservation_(reservation), checker_(checker), ready_(std::move(ready))
 {
   for (const auto & pair:std::vector<std::pair<std::string, double>>{
       {"radius", 0.15}, {"duration", 6}, {"settle", 4},
@@ -222,7 +222,7 @@ void PostureAction::run(const std::shared_ptr<Handle> & h,
       };
     const auto capture = [&] {
         std::scoped_lock lock(mutex_);
-        if (!ready_() || coordinator_.owns_tasks()) {
+        if (!ready_() || reservation_.active()) {
           throw std::runtime_error("Controller unavailable or reserved");
         }
         return StpikTaskAccess::capture(state_, model_, backend_, solver_, manager_.tasks(), {}, request_time);
@@ -406,7 +406,7 @@ void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled
   }
   std::unique_lock<std::mutex> lock(mutex_);
   std::string error;
-  if (canceled() || !ready_() || coordinator_.owns_tasks() ||
+  if (canceled() || !ready_() || reservation_.active() ||
     !StpikTaskAccess::compatible(p.snapshot, state_, *model_, backend_.get(), solver_,
       manager_.tasks(), p.simulation, error))
   {throw std::runtime_error("Controller changed after posture preflight: " + error);}
@@ -414,7 +414,7 @@ void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled
   if (p.move && !needs_transition && !posture_reached(state_, p.target, p.options)) {
     throw std::runtime_error("Posture changed after validation of the continuation");
   }
-  if (needs_transition && !coordinator_.reserve_posture(p.request.task_id)) {
+  if (needs_transition && !reservation_.reserve_posture(p.request.task_id)) {
     throw std::runtime_error("Controller busy");
   }
   result.preflight_rejected = false;
@@ -449,7 +449,7 @@ void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled
     const auto start = state_;
     int64_t previous = start.ros_time_ns;
     while (true) {
-      if (canceled() || !ready_() || !coordinator_.posture_reserved() ||
+      if (canceled() || !ready_() || !reservation_.active() ||
         manager_.arm_motion_stopped())
       {
         throw std::runtime_error("Posture movement interrupted");
@@ -490,10 +490,10 @@ void PostureAction::apply(PosturePlan & p, const StpikCheck::Canceled & canceled
     }
   } catch (...) {
     measure();
-    if (coordinator_.posture_reserved()) {coordinator_.release(state_, *backend_, error);}
+    reservation_.release(state_, *backend_);
     throw;
   }
   measure();
-  coordinator_.release(state_, *backend_, error, true);
+  reservation_.release(state_, *backend_, true);
 }
 }

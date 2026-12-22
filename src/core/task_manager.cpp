@@ -40,11 +40,13 @@ void TaskManager::configure(const TaskContext & context)
       continue;
     }
     const std::string plugin_name = plugin_it->second.as_string();
-    if (plugin_name == "task_priority_kinematic_control/EndEffectorsRelativePoseTask" ||
-      plugin_name == "task_priority_kinematic_control/EndEffectorPlanRelativePoseTask")
+    for (const char * removed : {"EndEffectorsRelativePoseTask", "EndEffectorPlanRelativePoseTask",
+        "BasePoseTrajectoryTask"})
     {
-      throw std::runtime_error("Task '" + task_id + "' uses the removed plugin '" + plugin_name +
-              "': delete it from task_ids and use the facing tasks instead");
+      if (plugin_name == std::string("task_priority_kinematic_control/") + removed) {
+        throw std::runtime_error("Task '" + task_id + "' uses the removed plugin '" + plugin_name +
+                "'; delete it from task_ids");
+      }
     }
     auto task = loader_.createSharedInstance(plugin_name);
     try {
