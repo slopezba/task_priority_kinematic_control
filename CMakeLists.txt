@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.8)
 project(task_priority_kinematic_control)
 
+# Without a build type CMake adds no optimization flags, and unoptimized Eigen is
+# close to two orders of magnitude slower in the control cycle.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
