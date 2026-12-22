@@ -42,7 +42,6 @@ template<class T> void append(std::ostream & out, const std::vector<T> & xs)
 template<class T, size_t N> void append(std::ostream & out, const std::array<T, N> & xs)
 {for (const auto & x : xs) {append(out, x);}}
 void append(std::ostream & out, const Eigen::Quaterniond & q) {out << q.coeffs().transpose() << ';';}
-void append(std::ostream & out, const Eigen::Isometry3d & p) {out << p.matrix() << ';';}
 void append(std::ostream & out, const std::chrono::steady_clock::time_point & t)
 {out << t.time_since_epoch().count() << ';';}
 void append(std::ostream & out, const geometry_msgs::msg::Pose & p)

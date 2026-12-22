@@ -1,4 +1,5 @@
 #include "task_priority_kinematic_control/core/runtime_node.hpp"
+#include "task_priority_kinematic_control/tasks/joint_trajectory_task.hpp"
 #include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 
 #include <rcl_interfaces/msg/set_parameters_result.hpp>
@@ -134,7 +135,6 @@ RuntimeNode::RuntimeNode(const rclcpp::NodeOptions & options)
 
 void RuntimeNode::declare_parameters()
 {
-  CartesianExecutionIO::declare_parameters(this);
   declare_if_missing<std::string>(*this, "backend_plugin", "task_priority_kinematic_control/KDLKinematicsBackend");
   declare_if_missing<std::string>(*this, "robot_description", "");
   declare_if_missing<std::string>(*this, "robot_description_source_node", "/robot_state_publisher");

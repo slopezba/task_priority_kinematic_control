@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "pluginlib/class_list_macros.hpp"
+#include "task_priority_kinematic_control/tasks/joint_trajectory_task.hpp"
 #include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 
@@ -296,7 +297,6 @@ controller_interface::CallbackReturn TaskPriorityController::on_init()
     auto_declare_if_missing(this, "base_command_topic", std::string("/cirtesub/controller/body_velocity/setpoint"));
     auto_declare_if_missing(this, "navigator_timeout", 0.0);
     auto_declare_if_missing(this, "task_ids", std::vector<std::string>{});
-    CartesianExecutionIO::declare_parameters(get_node().get());
     StpikCheckIO::declare_parameters(get_node().get());
     declare_task_parameters();
   } catch (const std::exception & ex) {
