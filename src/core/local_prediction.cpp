@@ -10,6 +10,7 @@
 #include <Eigen/SVD>
 #include <array>
 #include <optional>
+#include <map>
 #include <set>
 
 namespace task_priority_kinematic_control
@@ -1180,6 +1181,8 @@ private:
     Vector previous;
     size_t rank = 0;
     std::set<std::string> active;
+    // Distance outside each region that the rollout may still have, by task index.
+    std::map<size_t, double> region_allowance;
     std::vector<sm::msg::PredictionSample> trace;
     std::vector<double> times, phases;
     std::vector<sm::BaseCoordinates> base;
@@ -1278,11 +1281,14 @@ private:
           if (i < cut_ &&
             StpikTaskAccess::posture_region(*tasks[i], region) && !region.always_active)
           {
-            const bool outside = region.radial ? region.error.norm() >
-              region.limit(0) + options_.numerical_tolerance :
-              (region.error.cwiseAbs().array() >
-              region.limit.array() + options_.numerical_tolerance).any();
-            if (outside) {throw std::runtime_error("Priority region exceeded: " + tasks[i]->id());}
+            const double excess = std::max(0.0, region.radial ? region.error.norm() - region.limit(0) :
+              (region.error.cwiseAbs() - region.limit).maxCoeff());
+            if (time == 0.0) {region_allowance[i] = p_.allow_region_recovery ? excess : 0.0;}
+            double & allowance = region_allowance[i];
+            if (excess > allowance + options_.numerical_tolerance) {
+              throw std::runtime_error("Priority region exceeded: " + tasks[i]->id());
+            }
+            if (excess == 0.0) {allowance = 0.0;}
           }
           if (computations[i].active && computations[i].structural_zero_rows &&
             !computations[i].jacobian.isZero())

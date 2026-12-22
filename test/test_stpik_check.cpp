@@ -1890,6 +1890,32 @@ TEST_F(StpikTest, LocalActivatedRestrictionAndNoLocalSolution)
   EXPECT_TRUE(local.segment.progress.empty());
 }
 
+TEST_F(StpikTest, LocalRecoveryFromOutsideAPriorityRegionIsOptIn)
+{
+  auto hold = std::make_shared<FramePositionNormLimitsTask>();
+  hold->configure("hold", "FramePositionNormLimitsTask", {
+    {"frame_id", rclcpp::Parameter("frame_id", "right")},
+    {"threshold", rclcpp::Parameter("threshold", std::vector<double>{0.05})}}, TaskContext{model, backend});
+  backend->update(state);
+  hold->update(state, *backend);
+  tasks.insert(tasks.begin(), hold);
+  state.joint_positions(1) = 0.08;
+  backend->update(state);
+  hold->update(state, *backend);
+  auto request = local_goal(false);
+  request.prediction.in_recovery = true;
+  for (const bool explore : {false, true}) {
+    request.prediction.explore = explore;
+    request.prediction.allow_region_recovery = false;
+    const auto strict = predict_local_segment(snapshot(), request, options);
+    EXPECT_EQ(strict.code, "NO_LOCAL_CONTINUATION");
+    EXPECT_NE(strict.message.find("Priority region exceeded: hold"), std::string::npos) << strict.message;
+    request.prediction.allow_region_recovery = true;
+    const auto recovering = predict_local_segment(snapshot(), request, options);
+    EXPECT_EQ(recovering.outcome, recovering.SUCCESS) << recovering.message;
+  }
+}
+
 TEST_F(StpikTest, LocalRecoveryRejectsTheControllerModelJointPositionBound)
 {
   auto request = local_goal(false);
