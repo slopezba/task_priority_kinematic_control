@@ -231,7 +231,7 @@ TEST_F(StabilizeLimitsTest, RejectsMalformedConfigurationAndPoseTargets)
 {
   const std::vector<rclcpp::Parameter> invalid = {
     rclcpp::Parameter("lower_limits", std::vector<double>{0}),
-    rclcpp::Parameter("upper_limits", std::vector<double>{0,0}),
+    rclcpp::Parameter("upper_limits", std::vector<double>{radians(-20), radians(-20)}),
     rclcpp::Parameter("upper_limits", std::vector<double>{radians(20), radians(90)}),
     rclcpp::Parameter("lower_limits", std::vector<double>{std::numeric_limits<double>::quiet_NaN(), radians(-20)}),
     rclcpp::Parameter("alpha", -0.1),

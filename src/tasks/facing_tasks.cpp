@@ -112,6 +112,7 @@ void FacingPointingTask::compute(
   }
 
   zero_rows(out, 4, cols);
+  if (angle_jacobian_.cols() != cols) {angle_jacobian_.setZero(2, cols);}
   angles_valid_ = true;
   angles_ << rows.left_angle, rows.right_angle;
   bool any = false;
