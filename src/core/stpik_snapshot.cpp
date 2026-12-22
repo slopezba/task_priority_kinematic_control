@@ -8,7 +8,6 @@
 #include "task_priority_kinematic_control/tasks/end_effector_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/end_effector_position_task.hpp"
 #include "task_priority_kinematic_control/tasks/end_effector_orientation_task.hpp"
-#include "task_priority_kinematic_control/tasks/end_effectors_relative_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/end_effectors_facing_task.hpp"
 #include "task_priority_kinematic_control/tasks/facing_tasks.hpp"
 #include "task_priority_kinematic_control/tasks/joint_nominal_task.hpp"
@@ -97,11 +96,6 @@ std::shared_ptr<TaskBase> StpikTaskAccess::copy(const TaskBase & task, std::stri
   if (typeid(task) == typeid(EndEffectorOrientationTask)) {
     const auto & source = static_cast<const EndEffectorOrientationTask &>(task);
     auto out = std::make_shared<EndEffectorOrientationTask>(source);
-    return out;
-  }
-  if (typeid(task) == typeid(EndEffectorsRelativePoseTask)) {
-    const auto & source = static_cast<const EndEffectorsRelativePoseTask &>(task);
-    auto out = std::make_shared<EndEffectorsRelativePoseTask>(source);
     return out;
   }
   if (typeid(task) == typeid(EndEffectorsFacingTask)) {
@@ -395,15 +389,6 @@ std::string StpikTaskAccess::key(const TaskBase & task, bool streamed)
     append(out, source.frame_id_);
     append(out, source.gains_);
     append(out, source.default_goal_);
-  }
-  if (typeid(task) == typeid(EndEffectorsRelativePoseTask)) {
-    const auto & source = static_cast<const EndEffectorsRelativePoseTask &>(task);
-    append(out, source.reference_frame_);
-    append(out, source.controlled_frame_);
-    append(out, source.gains_);
-    append(out, source.activation_);
-    append(out, source.target_relative_pose_);
-    append(out, source.has_target_relative_pose_);
   }
   if (const auto * facing = dynamic_cast<const FacingTaskCommon *>(&task)) {
     facing->append_state(out, streamed);
@@ -792,9 +777,6 @@ Eigen::VectorXd StpikTaskAccess::equality_gains(const TaskBase & task)
   if (const auto * pose = dynamic_cast<const EndEffectorPoseTask *>(&task)) {return pose->gains_;}
   if (const auto * position = dynamic_cast<const EndEffectorPositionTask *>(&task)) {return position->gains_;}
   if (const auto * orientation = dynamic_cast<const EndEffectorOrientationTask *>(&task)) {return orientation->gains_;}
-  if (const auto * relative = dynamic_cast<const EndEffectorsRelativePoseTask *>(&task)) {
-    return active_rows(relative->gains_, relative->activation_);
-  }
   if (const auto * pointing = dynamic_cast<const FacingPointingTask *>(&task)) {return pointing->gains_;}
   if (const auto * yaw = dynamic_cast<const BaseYawTask *>(&task)) {
     return Eigen::VectorXd::Constant(1, yaw->gain_);

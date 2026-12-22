@@ -760,7 +760,7 @@ usan +Z en la dirección de inserción y X a través de la tira. Con ambos offse
 `left_pointing_axis: [0, 0, -1]` para que la ranura mire hacia la punta, y
 `right_pointing_axis: [0, 0, 1]` para que la punta apunte hacia la ranura.
 
-Los offsets no afectan a las tareas de límites, de manipulabilidad o de pose relativa entre brazos, a los
+Los offsets no afectan a las tareas de límites, de manipulabilidad, a los
 backends `controller`/`task` del planificador (MoveIt) ni al coordinador `FollowCartesianTrajectory`, que siguen
 usando el frame del tool.
 

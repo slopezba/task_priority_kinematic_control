@@ -30,12 +30,6 @@
     <description>Track full pose of an end-effector.</description>
   </class>
   <class
-    name="task_priority_kinematic_control/EndEffectorsRelativePoseTask"
-    type="task_priority_kinematic_control::EndEffectorsRelativePoseTask"
-    base_class_type="task_priority_kinematic_control::TaskBase">
-    <description>Track the relative pose between two end-effectors.</description>
-  </class>
-  <class
     name="task_priority_kinematic_control/EndEffectorsFacingTask"
     type="task_priority_kinematic_control::EndEffectorsFacingTask"
     base_class_type="task_priority_kinematic_control::TaskBase">
@@ -58,12 +52,6 @@
     type="task_priority_kinematic_control::FacingDistanceTask"
     base_class_type="task_priority_kinematic_control::TaskBase">
     <description>Facing: signed or euclidean distance between the end-effectors (equality, or set-based maximum).</description>
-  </class>
-  <class
-    name="task_priority_kinematic_control/EndEffectorPlanRelativePoseTask"
-    type="task_priority_kinematic_control::EndEffectorPlanRelativePoseTask"
-    base_class_type="task_priority_kinematic_control::TaskBase">
-    <description>Plan to a good relative-pose self-motion region, then servo the relative pose.</description>
   </class>
   <class
     name="task_priority_kinematic_control/FramePoseTask"

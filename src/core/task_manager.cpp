@@ -40,6 +40,12 @@ void TaskManager::configure(const TaskContext & context)
       continue;
     }
     const std::string plugin_name = plugin_it->second.as_string();
+    if (plugin_name == "task_priority_kinematic_control/EndEffectorsRelativePoseTask" ||
+      plugin_name == "task_priority_kinematic_control/EndEffectorPlanRelativePoseTask")
+    {
+      throw std::runtime_error("Task '" + task_id + "' uses the removed plugin '" + plugin_name +
+              "': delete it from task_ids and use the facing tasks instead");
+    }
     auto task = loader_.createSharedInstance(plugin_name);
     try {
       task->configure(task_id, plugin_name, params, context);
