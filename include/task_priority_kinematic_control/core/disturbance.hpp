@@ -33,6 +33,8 @@ struct DisturbancePlan
   double hierarchy_tolerance = disturbance_hierarchy_tolerance;
   double tangent_tolerance = disturbance_norm_tolerance;
   double normal_tolerance = disturbance_norm_tolerance;
+  // The request with a tool displacement resolved to its normal norm.
+  DisturbanceRequest request;
   bool norms_match(const DisturbanceResult &, const DisturbanceRequest &) const;
   bool release_feasible(const DisturbanceResult &, const DisturbanceRequest &) const;
   DisturbanceCompletion relative_completion(double elapsed, double residual, bool stationary) const;
@@ -77,6 +79,10 @@ private:
   bool relative_to_current_ = false;
   Eigen::VectorXd lower_, upper_;
   std::vector<size_t> required_;
+  // Tool of the Cartesian task, empty for facing.
+  std::string tool_frame_;
+  const TaskBase * tool_task_ = nullptr;
+  Eigen::Vector3d tool_position(const WholeBodyState &) const;
 };
 
 }  // namespace task_priority_kinematic_control

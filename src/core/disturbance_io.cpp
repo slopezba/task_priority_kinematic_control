@@ -92,6 +92,7 @@ void DisturbanceIO::call(const Service::Request & request, Service::Response & r
   result_.id = id_;
   result_.mode = request.mode;
   result_.relative_to_current = request.relative_to_current;
+  result_.requested_tool_displacement = request.tool_displacement;
   result_.initial_tangent_norm = result_.initial_normal_norm = result_.initial_hierarchy_error_norm =
     std::numeric_limits<double>::quiet_NaN();
   result_.release_residual_norm = std::numeric_limits<double>::quiet_NaN();
@@ -211,6 +212,8 @@ void DisturbanceIO::poll()
       result_.plan_seconds = prepared.plan_seconds;
       planner_ = std::move(prepared.planner);
       if (!prepared.reason.empty()) {finish(prepared.reason, false, true); return;}
+      // The norm that realises a requested tool displacement sets the later tolerances.
+      request_->normal_norm = prepared.plan.request.normal_norm;
       prepared_ = std::move(prepared);
       admission_deadline_ = Clock::now() + admission_timeout;
     }
@@ -339,6 +342,7 @@ void DisturbanceIO::finish(const std::string & reason, bool canceled, bool infea
     result_.delta_joints.assign(result_.joint_names.size(), 0.0);
     result_.delta_base.fill(0.0);
     result_.achieved_tangent_norm = result_.achieved_normal_norm = 0.0;
+    result_.achieved_tool_displacement = 0.0;
     result_.release_residual_norm = std::numeric_limits<double>::quiet_NaN();
   }
   if (result_pub_) {result_pub_->publish(result_);}

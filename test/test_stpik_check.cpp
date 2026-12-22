@@ -393,6 +393,39 @@ TEST_F(StpikTest, DisturbanceNormalAndCombinedReachRequestedNorms)
   }
 }
 
+TEST_F(StpikTest, DisturbanceReachesTheRequestedToolDisplacement)
+{
+  const auto anchor = disturbance_anchor(local_goal(false));
+  for (const double distance : {0.01, 0.03, 0.06}) {
+    SCOPED_TRACE(distance);
+    DisturbanceRequest request;
+    request.mode = "off_manifold";
+    request.relative_to_current = true;
+    request.tool_displacement = distance;
+    request.seed = 7;
+    std::string reason;
+    ASSERT_TRUE(valid_disturbance_request(request, reason)) << reason;
+    DisturbancePlanner planner(snapshot(), anchor, options);
+    const auto plan = planner.plan(request, true);
+    DisturbanceResult result;
+    planner.measure(plan.path.back(), result);
+    EXPECT_GT(plan.request.normal_norm, 0.0);
+    EXPECT_NEAR(result.applied_tool_displacement, distance, 1e-6);
+    EXPECT_NEAR(result.achieved_tool_displacement, distance, 1e-6);
+    EXPECT_NEAR(result.applied_normal_norm, plan.request.normal_norm, plan.normal_tolerance);
+  }
+  DisturbanceRequest invalid;
+  std::string reason;
+  invalid.mode = "in_manifold";
+  invalid.relative_to_current = true;
+  invalid.duration = 1.0;
+  invalid.tool_displacement = 0.1;
+  EXPECT_FALSE(valid_disturbance_request(invalid, reason));
+  invalid.mode = "off_manifold";
+  invalid.normal_norm = 0.1;
+  EXPECT_FALSE(valid_disturbance_request(invalid, reason));
+}
+
 TEST_F(StpikTest, DisturbanceRejectsJointLimitAndCollisionAlongThePath)
 {
   const auto anchor = disturbance_anchor(local_goal(false), true);

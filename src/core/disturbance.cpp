@@ -2,6 +2,7 @@
 
 #include "task_priority_kinematic_control/core/recovery_diagnostics.hpp"
 #include "task_priority_kinematic_control/tasks/facing_task_common.hpp"
+#include "task_priority_kinematic_control/tasks/frame_pose_task.hpp"
 #include "task_priority_kinematic_control/tasks/pose_task_common.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 #include "sura_manipulation_actions/base_trajectory_sampling.hpp"
@@ -20,6 +21,7 @@ namespace
 constexpr double integration_step = 0.01;
 constexpr double two_pi = 6.2831853071795864769;
 constexpr double max_duration = 20.0;
+constexpr double max_tool_norm = 3.0;
 using Vector = Eigen::VectorXd;
 
 // Independently seeded coordinates with a specified mapping from the engine
@@ -83,8 +85,17 @@ bool valid_disturbance_request(const DisturbanceRequest & request, std::string &
   if (!std::isfinite(request.trigger_progress) || request.trigger_progress > 1.0 ||
     !std::isfinite(request.tangent_norm) || request.tangent_norm < 0 ||
     !std::isfinite(request.normal_norm) || request.normal_norm < 0 ||
+    !std::isfinite(request.tool_displacement) || request.tool_displacement < 0 ||
     !std::isfinite(request.duration) || request.duration < 0 || request.duration > max_duration)
   {reason = "Expected finite progress <= 1, nonnegative norms and duration in [0, 20] s"; return false;}
+  if (request.tool_displacement > 0) {
+    if (mode != "off_manifold" || !request.relative_to_current || request.normal_norm != 0 ||
+      request.tangent_norm != 0)
+    {
+      reason = "tool_displacement requires off_manifold, relative_to_current and zero norms"; return false;
+    }
+    return true;
+  }
   if ((mode == "in_manifold" && (request.tangent_norm <= 0 || request.normal_norm != 0 ||
       request.duration <= 0)) ||
     (mode == "off_manifold" && (request.normal_norm <= 0 || request.tangent_norm != 0)) ||
@@ -152,6 +163,10 @@ DisturbancePlanner::DisturbancePlanner(
           rclcpp::Parameter("auto_update_target_pose", false), reason) || !pose->set_pose_goal(target))
       {throw std::runtime_error("Frozen Cartesian target rejected");}
       pose->clear_feedforward();
+      if (const auto * frame = dynamic_cast<const FramePoseTask *>(pose)) {
+        tool_frame_ = frame->frame_id();
+        tool_task_ = pose;
+      }
       pose_found = true;
       required_.push_back(i);
     }
@@ -277,10 +292,16 @@ Eigen::VectorXd DisturbancePlanner::error_to_nominal(const WholeBodyState & stat
   return difference(nominal_, state).tail(prefix_.scales.size() - prefix_.locked_leading_dofs);
 }
 
+Eigen::Vector3d DisturbancePlanner::tool_position(const WholeBodyState & state) const
+{
+  return pose_math::compute_tip_state(*snapshot_.backend, state, tool_frame_, tool_task_).pose.translation();
+}
+
 DisturbancePlan DisturbancePlanner::plan(
-  const DisturbanceRequest & request, bool live, const StpikCheck::Canceled & canceled)
+  const DisturbanceRequest & requested, bool live, const StpikCheck::Canceled & canceled)
 {
   std::string reason;
+  DisturbanceRequest request = requested;
   if (!valid_disturbance_request(request, reason) || request.mode == "cancel") {
     throw std::invalid_argument(reason.empty() ? "No disturbance requested" : reason);
   }
@@ -292,7 +313,39 @@ DisturbancePlan DisturbancePlanner::plan(
   initial_sample_ = evaluate(start, true);
   const auto & first = *initial_sample_;
   application_basis_ = first.basis;
+  const Eigen::Index free = first.basis.rows();
+  if (request.tool_displacement > 0) {
+    if (tool_frame_.empty()) {throw std::runtime_error("tool_displacement requires a Cartesian pose task");}
+    std::mt19937_64 ray_rng(request.seed);
+    const Vector u = direction(ray_rng, free);
+    Vector ray = u - recoveryTangent(first.basis, u);
+    if (ray.norm() < 1e-10) {throw std::runtime_error("No seeded normal direction in the frozen hierarchy");}
+    ray.normalize();
+    const Eigen::Vector3d origin = tool_position(start);
+    Vector velocity = Vector::Zero(prefix_.scales.size());
+    const auto moved = [&](double norm) {
+        auto state = start;
+        velocity.tail(free) = norm * prefix_.scales.tail(free).cwiseProduct(ray);
+        if (!integrate_kinematic_state(*snapshot_.model, velocity, 1.0, state)) {
+          throw std::runtime_error("Nonfinite disturbed configuration");
+        }
+        return (tool_position(state) - origin).norm();
+      };
+    // Bracket the first crossing along the ray, then bisect it.
+    double low = 0.0, high = 0.05;
+    while (moved(high) < request.tool_displacement) {
+      low = high;
+      high += 0.05;
+      if (high > max_tool_norm) {throw std::runtime_error("Seeded ray cannot reach the requested tool displacement");}
+    }
+    for (int i = 0; i < 40; ++i) {
+      const double middle = 0.5 * (low + high);
+      (moved(middle) < request.tool_displacement ? low : high) = middle;
+    }
+    request.normal_norm = high;
+  }
   DisturbancePlan out;
+  out.request = request;
   out.relative_to_current = request.relative_to_current;
   if (request.relative_to_current) {
     out.reference_tolerance = norm_ratio_ * std::max(request.tangent_norm, request.normal_norm);
@@ -304,7 +357,6 @@ DisturbancePlan DisturbancePlanner::plan(
   if (integrate_tangent && first.error.norm() > out.hierarchy_tolerance) {
     throw std::runtime_error("Initial hierarchy error is too large for in_manifold");
   }
-  const Eigen::Index free = first.basis.rows();
   Vector e = Vector::Zero(free);
   if (!request.relative_to_current) {e = error_to_nominal(start);}
   const Vector tangent_error = recoveryTangent(first.basis, e);
@@ -487,6 +539,13 @@ void DisturbancePlanner::measure(const WholeBodyState & state, DisturbanceResult
   result.achieved_tangent_norm = achieved_tangent.norm();
   result.achieved_normal_norm = (achieved - achieved_tangent).norm();
   result.applied_tangent_norm = result.applied_normal_norm = 0.0;
+  result.applied_tool_displacement = 0.0;
+  if (!tool_frame_.empty()) {
+    result.achieved_tool_displacement = (tool_position(state) - tool_position(application_start_)).norm();
+    if (planned_end_) {
+      result.applied_tool_displacement = (tool_position(*planned_end_) - tool_position(applied_start_)).norm();
+    }
+  }
   result.release_residual_norm = std::numeric_limits<double>::quiet_NaN();
   if (planned_end_) {
     const Vector displacement = difference(*planned_end_, applied_start_).tail(initial.basis.rows());
