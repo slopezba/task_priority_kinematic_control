@@ -4,6 +4,7 @@
 
 #include <Eigen/Core>
 
+#include <array>
 #include <vector>
 #include <limits>
 #include <string>
@@ -43,21 +44,39 @@ public:
   WholeBodyCommand solve(const std::vector<TaskComputation> & tasks,
     Diagnostic * diagnostic = nullptr, double singular_value_tolerance = 1e-6,
     Prefix * prefix = nullptr) const;
+  // Same result, reusing the storage of command: no memory is requested once it is sized
+  // (up to kStackSize DoFs and task rows, with the dls method).
+  void solve_into(const std::vector<TaskComputation> & tasks, WholeBodyCommand & command,
+    Diagnostic * diagnostic = nullptr, double singular_value_tolerance = 1e-6,
+    Prefix * prefix = nullptr) const;
   SolverMethod method() const {return method_;}
   const Eigen::VectorXd & velocity_limits() const {return velocity_limits_;}
   std::string configuration_key() const;
   double last_condition_estimate() const;
 
+  static constexpr int kStackSize = 32;
+
 private:
+  // Size is the capacity of the stack workspace, or Eigen::Dynamic for larger problems.
+  template<int Size>
+  void solve_sized(const std::vector<TaskComputation> & tasks, WholeBodyCommand & out,
+    Diagnostic * diagnostic, double singular_value_tolerance, Prefix * prefix) const;
+  void diagnose(const TaskComputation & task, const Eigen::MatrixXd & augmented, size_t index,
+    double singular_value_tolerance, Diagnostic & diagnostic) const;
+  void remember_metric(const Eigen::Ref<const Eigen::MatrixXd> & metric, bool singular) const;
+  void evaluate_condition(const Eigen::Ref<const Eigen::MatrixXd> & metric) const;
+  // Weighted inverse of the pinv and svd methods; dls solves its system directly.
   Eigen::MatrixXd weighted_inverse(const Eigen::MatrixXd & jacobian) const;
-  Eigen::MatrixXd strict_pseudo_inverse(const Eigen::MatrixXd & matrix, double reference_norm) const;
-  Eigen::VectorXd apply_velocity_limits(const Eigen::VectorXd & command) const;
 
   size_t dofs_ = 0;
   SolverMethod method_ = SolverMethod::kDls;
   double damping_ = 0.05;
   Eigen::VectorXd weights_;
   Eigen::VectorXd velocity_limits_;
+  // Metric of the last solved task. Its condition is only evaluated when somebody asks.
+  mutable std::array<double, kStackSize * kStackSize> last_metric_{};
+  mutable Eigen::Index last_metric_size_ = 0;
+  mutable bool last_metric_singular_ = false;
   mutable double last_condition_estimate_ = 0.0;
 };
 

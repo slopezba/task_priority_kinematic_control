@@ -1,5 +1,6 @@
 #include "task_priority_kinematic_control/core/hierarchy_solver.hpp"
 
+#include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
 #include <Eigen/SVD>
 #include <Eigen/QR>
@@ -13,6 +14,40 @@
 namespace task_priority_kinematic_control
 {
 
+namespace
+{
+
+// Replaces the columns of matrix by an orthonormal basis of their span and returns its size.
+// Gram-Schmidt taking the largest remaining column first, which reveals the rank as an SVD
+// does at a fraction of its cost. A second pass keeps the basis orthogonal to rounding.
+template<class Matrix>
+Eigen::Index orthonormalize(Matrix & matrix, double tolerance)
+{
+  const Eigen::Index limit = std::min(matrix.rows(), matrix.cols());
+  for (Eigen::Index k = 0; k < limit; ++k) {
+    Eigen::Index pivot = k;
+    double largest = -1.0;
+    for (Eigen::Index col = k; col < matrix.cols(); ++col) {
+      const double norm = matrix.col(col).squaredNorm();
+      if (norm > largest) {largest = norm; pivot = col;}
+    }
+    if (!(std::sqrt(largest) > tolerance)) {return k;}
+    if (pivot != k) {matrix.col(k).swap(matrix.col(pivot));}
+    for (Eigen::Index previous = 0; previous < k; ++previous) {
+      matrix.col(k) -= matrix.col(previous).dot(matrix.col(k)) * matrix.col(previous);
+    }
+    const double norm = matrix.col(k).norm();
+    if (!(norm > tolerance)) {return k;}
+    matrix.col(k) /= norm;
+    for (Eigen::Index col = k + 1; col < matrix.cols(); ++col) {
+      matrix.col(col) -= matrix.col(k).dot(matrix.col(col)) * matrix.col(k);
+    }
+  }
+  return limit;
+}
+
+}  // namespace
+
 void HierarchySolver::configure(size_t dofs)
 {
   dofs_ = dofs;
@@ -24,7 +59,6 @@ void HierarchySolver::set_method(SolverMethod method) { method_ = method; }
 void HierarchySolver::set_damping(double damping) { damping_ = std::max(1e-6, damping); }
 void HierarchySolver::set_weights(const Eigen::VectorXd & weights) { weights_ = weights; }
 void HierarchySolver::set_velocity_limits(const Eigen::VectorXd & limits) { velocity_limits_ = limits; }
-double HierarchySolver::last_condition_estimate() const { return last_condition_estimate_; }
 
 std::string HierarchySolver::configuration_key() const
 {
@@ -38,117 +72,237 @@ WholeBodyCommand HierarchySolver::solve(const std::vector<TaskComputation> & tas
   Diagnostic * diagnostic, double singular_value_tolerance, Prefix * prefix) const
 {
   WholeBodyCommand out;
-  out.generalized_velocity = Eigen::VectorXd::Zero(dofs_);
-  Eigen::MatrixXd projector = Eigen::MatrixXd::Identity(dofs_, dofs_);
+  solve_into(tasks, out, diagnostic, singular_value_tolerance, prefix);
+  return out;
+}
+
+void HierarchySolver::solve_into(const std::vector<TaskComputation> & tasks, WholeBodyCommand & out,
+  Diagnostic * diagnostic, double singular_value_tolerance, Prefix * prefix) const
+{
+  Eigen::Index largest = static_cast<Eigen::Index>(dofs_);
+  for (const auto & task : tasks) {largest = std::max(largest, task.jacobian.rows());}
+  if (largest <= kStackSize) {
+    solve_sized<kStackSize>(tasks, out, diagnostic, singular_value_tolerance, prefix);
+  } else {
+    solve_sized<Eigen::Dynamic>(tasks, out, diagnostic, singular_value_tolerance, prefix);
+  }
+}
+
+// Classic projected hierarchy: for each task, with the projector N of the previous ones,
+//   J_N = J N,  dq += N J_N^# (v - J dq),  N -= N J_N^+ J_N
+// Everything works on the transpose of J_N, one column per task row, so that every product
+// runs over contiguous memory and the zeros of the task Jacobians cost nothing.
+// N is kept transposed for the same reason. It must not be read as if it were symmetric:
+// close to a singularity it is so only to about 1e-12, enough for a later task to take that
+// difference for a direction it can use.
+template<int Size>
+void HierarchySolver::solve_sized(const std::vector<TaskComputation> & tasks, WholeBodyCommand & out,
+  Diagnostic * diagnostic, double singular_value_tolerance, Prefix * prefix) const
+{
+  using Matrix = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::ColMajor, Size, Size>;
+  using Vector = Eigen::Matrix<double, Eigen::Dynamic, 1, Eigen::ColMajor, Size, 1>;
+  const auto dofs = static_cast<Eigen::Index>(dofs_);
+  auto & velocity = out.generalized_velocity;
+  velocity.setZero(dofs);
+  Matrix projector_t = Matrix::Identity(dofs, dofs);
 
   if (prefix && prefix->locked_leading_dofs) {
     if (prefix->locked_leading_dofs > dofs_) {throw std::invalid_argument("Invalid locked DOFs");}
-    projector.diagonal().head(prefix->locked_leading_dofs).setZero();
+    projector_t.diagonal().head(prefix->locked_leading_dofs).setZero();
   }
-
-  Eigen::MatrixXd projector_update(dofs_, dofs_);
   if (diagnostic) {
     *diagnostic = Diagnostic{};
     diagnostic->minimum_singular_values.assign(tasks.size(), std::numeric_limits<double>::infinity());
     diagnostic->rank_deficient.assign(tasks.size(), false);
   }
+  const auto fail = [diagnostic](size_t index, const char * message) {
+      if (diagnostic) {diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = message;}
+    };
   const auto capture_prefix = [&] {
-      prefix->particular = out.generalized_velocity;
-      if (!prefix->scales.size()) {prefix->projector = projector; return;}
-      if (prefix->scales.size() != projector.rows() || !prefix->scales.allFinite() ||
+      prefix->particular = velocity;
+      if (!prefix->scales.size()) {prefix->projector = projector_t.transpose(); return;}
+      if (prefix->scales.size() != projector_t.rows() || !prefix->scales.allFinite() ||
         (prefix->scales.array() <= 0).any()) {throw std::invalid_argument("Invalid tangent coordinate scales");}
-      Eigen::JacobiSVD<Eigen::MatrixXd> svd(projector, Eigen::ComputeFullU);
+      Eigen::JacobiSVD<Eigen::MatrixXd> svd(projector_t.transpose(), Eigen::ComputeFullU);
       const Eigen::Index free = (svd.singularValues().array() > 0.5).count();
       prefix->rank = dofs_ - prefix->locked_leading_dofs - free;
       const Eigen::MatrixXd scaled = prefix->scales.cwiseInverse().asDiagonal() * svd.matrixU().leftCols(free);
-      prefix->basis.resize(projector.rows(), free);
+      prefix->basis.resize(projector_t.rows(), free);
       if (free) {
-        prefix->basis = scaled.householderQr().householderQ() * Eigen::MatrixXd::Identity(projector.rows(), free);
+        prefix->basis = scaled.householderQr().householderQ() * Eigen::MatrixXd::Identity(projector_t.rows(), free);
       }
     };
-  size_t task_index = 0;
-  for (const auto & task : tasks) {
-    const size_t index = task_index++;
+
+  const bool damped = method_ == SolverMethod::kDls;
+  Vector inverse_weights = Vector::Ones(dofs);
+  if (weights_.size() == dofs) {inverse_weights = weights_.cwiseMax(1e-6).cwiseInverse();}
+  Matrix projected(dofs, 0), weighted(dofs, 0), metric, image;
+  Vector residual, delta(dofs);
+  // True once the previous tasks use every degree of freedom.
+  bool exhausted = false;
+
+  for (size_t index = 0; index < tasks.size(); ++index) {
+    const auto & task = tasks[index];
     if (prefix && index == prefix->before_task) {capture_prefix();}
-    if (!task.active || task.jacobian.cols() != static_cast<Eigen::Index>(dofs_) ||
-        task.desired_velocity.size() != task.jacobian.rows() || !task.jacobian.allFinite() ||
-        !task.desired_velocity.allFinite())
+    const Eigen::Index rows = task.jacobian.rows();
+    if (!task.active || task.jacobian.cols() != dofs || task.desired_velocity.size() != rows ||
+      !task.jacobian.allFinite() || !task.desired_velocity.allFinite())
     {
-      if (diagnostic && task.active) {
-        diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = "Invalid active task computation";
-      }
+      if (task.active) {fail(index, "Invalid active task computation");}
       continue;
     }
-    const Eigen::MatrixXd augmented = task.jacobian * projector;
-    if (augmented.rows() == 0 || augmented.cols() == 0 || !augmented.allFinite()) {
-      if (diagnostic && !augmented.allFinite()) {
-        diagnostic->valid = false; diagnostic->failing_task = index;
-        diagnostic->message = "Nonfinite projected Jacobian";
-      }
-      continue;
-    }
+    if (rows == 0 || dofs == 0) {continue;}
     if (diagnostic) {
-      std::vector<Eigen::Index> rows;
-      for (Eigen::Index row = 0; row < task.jacobian.rows(); ++row) {
-        if (!task.structural_zero_rows || task.jacobian.row(row).norm() > singular_value_tolerance) {
-          rows.push_back(row);
+      const Eigen::MatrixXd augmented = task.jacobian * projector_t.transpose();
+      if (!augmented.allFinite()) {fail(index, "Nonfinite projected Jacobian"); continue;}
+      diagnose(task, augmented, index, singular_value_tolerance, *diagnostic);
+    } else if (exhausted && damped) {
+      // The projector is zero up to rounding, so the damped increment is zero as well.
+      last_metric_size_ = 0;
+      last_condition_estimate_ = 0.0;
+      continue;
+    }
+
+    // Rows without any entry (inactive set-based constraints) neither move nor restrict the robot.
+    Eigen::Index count = 0;
+    projected.resize(dofs, rows);
+    residual.resize(rows);
+    for (Eigen::Index row = 0; row < rows; ++row) {
+      auto column = projected.col(count);
+      double moved = 0.0;
+      bool empty = true;
+      for (Eigen::Index dof = 0; dof < dofs; ++dof) {
+        const double entry = task.jacobian(row, dof);
+        if (entry == 0.0) {continue;}
+        moved += entry * velocity(dof);
+        if (empty) {column = entry * projector_t.col(dof);} else {column += entry * projector_t.col(dof);}
+        empty = false;
+      }
+      if (empty && damped) {continue;}
+      if (empty) {column.setZero();}
+      residual(count++) = task.desired_velocity(row) - moved;
+    }
+    if (count == 0) {
+      last_metric_size_ = 0;
+      last_condition_estimate_ = 0.0;
+      continue;
+    }
+    projected.conservativeResize(dofs, count);
+    residual.conservativeResize(count);
+
+    if (damped) {
+      weighted.resize(dofs, count);
+      for (Eigen::Index row = 0; row < count; ++row) {
+        weighted.col(row) = inverse_weights.cwiseProduct(projected.col(row));
+      }
+      metric.resize(count, count);
+      for (Eigen::Index col = 0; col < count; ++col) {
+        for (Eigen::Index row = col; row < count; ++row) {
+          metric(row, col) = projected.col(row).dot(weighted.col(col));
         }
       }
-      if (!rows.empty()) {
-        Eigen::MatrixXd required(rows.size(), augmented.cols());
-        for (size_t row = 0; row < rows.size(); ++row) {required.row(row) = augmented.row(rows[row]);}
-        if (weights_.size() == required.cols()) {
-          required = required * weights_.cwiseMax(1e-6).cwiseSqrt().cwiseInverse().asDiagonal();
-        }
-        Eigen::JacobiSVD<Eigen::MatrixXd> svd(required);
-        if (svd.info() != Eigen::Success || !svd.singularValues().allFinite()) {
-          diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = "Projected Jacobian SVD failed";
-        } else {
-          const double minimum = svd.singularValues().minCoeff();
-          diagnostic->minimum_singular_values[index] = minimum;
-          diagnostic->rank_deficient[index] = minimum < singular_value_tolerance ||
-            required.rows() > required.cols();
-        }
+      remember_metric(metric, count < rows);
+      metric.diagonal().array() += damping_ * damping_;
+      const Eigen::LLT<Eigen::Ref<Matrix>> factor(metric);
+      if (factor.info() != Eigen::Success) {fail(index, "Task inverse failed"); continue;}
+      factor.solveInPlace(residual);
+      delta.setZero();
+      for (Eigen::Index row = 0; row < count; ++row) {delta += residual(row) * weighted.col(row);}
+    } else {
+      const Eigen::MatrixXd inverse = weighted_inverse(projected.transpose());
+      if (!inverse.allFinite()) {fail(index, "Task inverse failed"); continue;}
+      delta = inverse * residual;
+    }
+    delta = projector_t.transpose().lazyProduct(delta).eval();
+    if (!delta.allFinite()) {fail(index, "Nonfinite solver increment"); continue;}
+    velocity += delta;
+    if (!velocity.allFinite()) {
+      fail(index, "Nonfinite solution");
+      velocity.setZero();
+      projector_t.setIdentity();
+      exhausted = false;
+      continue;
+    }
+
+    const double tolerance = static_cast<double>(std::max(rows, dofs)) *
+      std::numeric_limits<double>::epsilon() * task.jacobian.norm();
+    const Eigen::Index rank = orthonormalize(projected, tolerance);
+    image.noalias() = projector_t.transpose().lazyProduct(projected.leftCols(rank));
+    for (Eigen::Index col = 0; col < rank; ++col) {
+      for (Eigen::Index dof = 0; dof < dofs; ++dof) {
+        projector_t.col(dof) -= image(dof, col) * projected.col(col);
       }
     }
-    const Eigen::MatrixXd inverse = weighted_inverse(augmented);
-    if (inverse.rows() != static_cast<Eigen::Index>(dofs_) || inverse.cols() != augmented.rows() ||
-        !inverse.allFinite())
-    {
-      if (diagnostic) {diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = "Task inverse failed";}
-      continue;
+    if (!projector_t.allFinite()) {
+      fail(index, "Nonfinite nullspace");
+      projector_t.setIdentity();
     }
-    const Eigen::VectorXd residual = task.desired_velocity - task.jacobian * out.generalized_velocity;
-    const Eigen::VectorXd delta = projector * (inverse * residual);
-    if (!delta.allFinite()) {
-      if (diagnostic) {diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = "Nonfinite solver increment";}
-      continue;
-    }
-    out.generalized_velocity += delta;
-    if (!out.generalized_velocity.allFinite()) {
-      if (diagnostic) {diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = "Nonfinite solution";}
-      out.generalized_velocity.setZero();
-      projector.setIdentity();
-      continue;
-    }
-    const Eigen::MatrixXd strict_inverse = strict_pseudo_inverse(augmented, task.jacobian.norm());
-    if (strict_inverse.rows() != static_cast<Eigen::Index>(dofs_) ||
-        strict_inverse.cols() != augmented.rows() || !strict_inverse.allFinite())
-    {
-      if (diagnostic) {diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = "Nullspace inverse failed";}
-      continue;
-    }
-    projector_update.noalias() = (projector * strict_inverse) * augmented;
-    projector -= projector_update;
-    if (!projector.allFinite()) {
-      if (diagnostic) {diagnostic->valid = false; diagnostic->failing_task = index; diagnostic->message = "Nonfinite nullspace";}
-      projector.setIdentity();
-    }
+    exhausted = projector_t.cwiseAbs().maxCoeff() < 1e-10;
   }
 
   if (prefix && prefix->before_task == tasks.size()) {capture_prefix();}
-  out.generalized_velocity = apply_velocity_limits(out.generalized_velocity);
-  return out;
+  for (Eigen::Index i = 0; i < velocity.size() && i < velocity_limits_.size(); ++i) {
+    const double limit = std::max(1e-9, velocity_limits_(i));
+    velocity(i) = std::clamp(velocity(i), -limit, limit);
+  }
+}
+
+void HierarchySolver::diagnose(const TaskComputation & task, const Eigen::MatrixXd & augmented,
+  size_t index, double singular_value_tolerance, Diagnostic & diagnostic) const
+{
+  std::vector<Eigen::Index> rows;
+  for (Eigen::Index row = 0; row < task.jacobian.rows(); ++row) {
+    if (!task.structural_zero_rows || task.jacobian.row(row).norm() > singular_value_tolerance) {
+      rows.push_back(row);
+    }
+  }
+  if (rows.empty()) {return;}
+  Eigen::MatrixXd required(rows.size(), augmented.cols());
+  for (size_t row = 0; row < rows.size(); ++row) {required.row(row) = augmented.row(rows[row]);}
+  if (weights_.size() == required.cols()) {
+    required = required * weights_.cwiseMax(1e-6).cwiseSqrt().cwiseInverse().asDiagonal();
+  }
+  Eigen::JacobiSVD<Eigen::MatrixXd> svd(required);
+  if (svd.info() != Eigen::Success || !svd.singularValues().allFinite()) {
+    diagnostic.valid = false; diagnostic.failing_task = index; diagnostic.message = "Projected Jacobian SVD failed";
+    return;
+  }
+  const double minimum = svd.singularValues().minCoeff();
+  diagnostic.minimum_singular_values[index] = minimum;
+  diagnostic.rank_deficient[index] = minimum < singular_value_tolerance || required.rows() > required.cols();
+}
+
+void HierarchySolver::remember_metric(
+  const Eigen::Ref<const Eigen::MatrixXd> & metric, bool singular) const
+{
+  last_metric_singular_ = singular;
+  last_metric_size_ = metric.rows();
+  if (metric.rows() <= kStackSize) {
+    Eigen::Map<Eigen::MatrixXd>(last_metric_.data(), metric.rows(), metric.cols()) = metric;
+  } else {
+    evaluate_condition(metric);
+  }
+}
+
+void HierarchySolver::evaluate_condition(const Eigen::Ref<const Eigen::MatrixXd> & metric) const
+{
+  last_metric_size_ = 0;
+  last_condition_estimate_ = 0.0;
+  if (!metric.allFinite()) {return;}
+  const Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eigensolver(metric, Eigen::EigenvaluesOnly);
+  if (eigensolver.info() != Eigen::Success || !eigensolver.eigenvalues().allFinite()) {return;}
+  const Eigen::VectorXd eigenvalues = eigensolver.eigenvalues().cwiseAbs();
+  const double smin = last_metric_singular_ ? 1e-9 : std::max(1e-9, eigenvalues.minCoeff());
+  last_condition_estimate_ = eigenvalues.maxCoeff() / smin;
+}
+
+double HierarchySolver::last_condition_estimate() const
+{
+  if (last_metric_size_ > 0) {
+    evaluate_condition(Eigen::Map<const Eigen::MatrixXd>(
+        last_metric_.data(), last_metric_size_, last_metric_size_));
+  }
+  return last_condition_estimate_;
 }
 
 Eigen::MatrixXd HierarchySolver::weighted_inverse(const Eigen::MatrixXd & jacobian) const
@@ -169,67 +323,20 @@ Eigen::MatrixXd HierarchySolver::weighted_inverse(const Eigen::MatrixXd & jacobi
     return Eigen::MatrixXd::Zero(jacobian.cols(), jacobian.rows());
   }
 
-  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eigensolver(metric);
-  if (eigensolver.info() == Eigen::Success && eigensolver.eigenvalues().allFinite()) {
-    const Eigen::VectorXd eigenvalues = eigensolver.eigenvalues().cwiseAbs();
-    const double smax = eigenvalues.maxCoeff();
-    const double smin = std::max(1e-9, eigenvalues.minCoeff());
-    last_condition_estimate_ = std::isfinite(smax) ? smax / smin : 0.0;
-  } else {
-    last_condition_estimate_ = 0.0;
-  }
+  last_metric_singular_ = false;
+  evaluate_condition(metric);
 
-  switch (method_) {
-    case SolverMethod::kPinv:
-      return inv_w * jacobian.transpose() * metric.completeOrthogonalDecomposition().pseudoInverse();
-    case SolverMethod::kSvd: {
-      Eigen::JacobiSVD<Eigen::MatrixXd> jacobian_svd(
-        jacobian * inv_w.cwiseSqrt(), Eigen::ComputeThinU | Eigen::ComputeThinV);
-      Eigen::VectorXd inv_sigma = jacobian_svd.singularValues();
-      for (Eigen::Index i = 0; i < inv_sigma.size(); ++i) {
-        inv_sigma(i) = inv_sigma(i) > 1e-6 ? 1.0 / inv_sigma(i) : 0.0;
-      }
-      return inv_w.cwiseSqrt() * jacobian_svd.matrixV() * inv_sigma.asDiagonal() *
-             jacobian_svd.matrixU().transpose();
-    }
-    case SolverMethod::kDls:
-    default: {
-      const double damping_squared = damping_ * damping_;
-      return inv_w * jacobian.transpose() *
-             (metric + damping_squared * Eigen::MatrixXd::Identity(metric.rows(), metric.cols())).inverse();
-    }
+  if (method_ == SolverMethod::kPinv) {
+    return inv_w * jacobian.transpose() * metric.completeOrthogonalDecomposition().pseudoInverse();
   }
-}
-
-Eigen::MatrixXd HierarchySolver::strict_pseudo_inverse(const Eigen::MatrixXd & matrix, double reference_norm) const
-{
-  if (matrix.rows() == 0 || matrix.cols() == 0 || !matrix.allFinite()) {
-    return Eigen::MatrixXd::Zero(matrix.cols(), matrix.rows());
-  }
-
-  Eigen::JacobiSVD<Eigen::MatrixXd> svd(matrix, Eigen::ComputeThinU | Eigen::ComputeThinV);
-  if (svd.singularValues().size() == 0 || !svd.singularValues().allFinite()) {
-    return Eigen::MatrixXd::Zero(matrix.cols(), matrix.rows());
-  }
-
-  const double tolerance =
-    std::max(matrix.rows(), matrix.cols()) * std::numeric_limits<double>::epsilon() * reference_norm;
-  Eigen::VectorXd inv_sigma = svd.singularValues();
+  Eigen::JacobiSVD<Eigen::MatrixXd> jacobian_svd(
+    jacobian * inv_w.cwiseSqrt(), Eigen::ComputeThinU | Eigen::ComputeThinV);
+  Eigen::VectorXd inv_sigma = jacobian_svd.singularValues();
   for (Eigen::Index i = 0; i < inv_sigma.size(); ++i) {
-    inv_sigma(i) = inv_sigma(i) > tolerance ? 1.0 / inv_sigma(i) : 0.0;
+    inv_sigma(i) = inv_sigma(i) > 1e-6 ? 1.0 / inv_sigma(i) : 0.0;
   }
-
-  return svd.matrixV() * inv_sigma.asDiagonal() * svd.matrixU().transpose();
-}
-
-Eigen::VectorXd HierarchySolver::apply_velocity_limits(const Eigen::VectorXd & command) const
-{
-  Eigen::VectorXd limited = command;
-  for (Eigen::Index i = 0; i < limited.size() && i < velocity_limits_.size(); ++i) {
-    const double limit = std::max(1e-9, velocity_limits_(i));
-    limited(i) = std::clamp(limited(i), -limit, limit);
-  }
-  return limited;
+  return inv_w.cwiseSqrt() * jacobian_svd.matrixV() * inv_sigma.asDiagonal() *
+         jacobian_svd.matrixU().transpose();
 }
 
 }  // namespace task_priority_kinematic_control
