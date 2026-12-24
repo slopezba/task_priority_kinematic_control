@@ -35,18 +35,22 @@ void EndEffectorOrientationTask::configure(
   }
 }
 
-TaskComputation EndEffectorOrientationTask::update(
+void EndEffectorOrientationTask::update_into(
   const WholeBodyState &,
-  const KinematicsBackend & backend)
+  const KinematicsBackend & backend, TaskComputation & computation)
 {
-  TaskComputation computation;
+  computation.restart();
   computation.active = enabled_;
   if (!enabled_) {
     computation.status_message = "disabled";
-    return computation;
+    computation.clear_rows();
+    return;
   }
 
-  const FrameState frame = backend.get_frame_state(frame_id_);
+  auto & frame = frame_;
+  if (!backend.read_frame_state(frame_id_, frame)) {
+    throw std::runtime_error("Requested frame is not available: " + frame_id_);
+  }
   computation.has_frame_pose = true;
   computation.frame_id = frame_id_;
   computation.frame_pose = frame.pose;
@@ -63,7 +67,6 @@ TaskComputation EndEffectorOrientationTask::update(
   computation.desired_velocity = gains_.asDiagonal() * computation.error;
   computation.jacobian = frame.jacobian.bottomRows(3);
   computation.status_message = "tracking";
-  return computation;
 }
 
 bool EndEffectorOrientationTask::set_gain(const std::vector<double> & gain, std::string & message)

@@ -59,25 +59,29 @@ void JointTrajectoryTask::configure(
   }
 }
 
-TaskComputation JointTrajectoryTask::update(
+void JointTrajectoryTask::update_into(
   const WholeBodyState & state,
-  const KinematicsBackend &)
+  const KinematicsBackend &,
+  TaskComputation & computation)
 {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  TaskComputation computation;
+  computation.restart();
   computation.active = enabled_ && trajectory_active_ && state.joints_valid;
   if (!enabled_) {
     computation.status_message = "disabled";
-    return computation;
+    computation.clear_rows();
+    return;
   }
   if (!trajectory_active_) {
     computation.status_message = status_message_;
-    return computation;
+    computation.clear_rows();
+    return;
   }
   if (!state.joints_valid || state.joint_positions.size() == 0) {
     computation.status_message = "waiting_for_joints";
-    return computation;
+    computation.clear_rows();
+    return;
   }
 
   double elapsed = std::chrono::duration<double>(steady_now() - start_time_).count();
@@ -90,7 +94,8 @@ TaskComputation JointTrajectoryTask::update(
       status_message_ = "ROS time moved backwards";
       computation.active = false;
       computation.status_message = status_message_;
-      return computation;
+      computation.clear_rows();
+      return;
     }
     last_ros_time_ns_ = now_ns;
     ros_cycle_seen_ = true;
@@ -104,16 +109,19 @@ TaskComputation JointTrajectoryTask::update(
     succeeded_ = false;
     status_message_ = "trajectory_timeout";
     computation.status_message = status_message_;
-    return computation;
+    computation.clear_rows();
+    return;
   }
 
-  auto sample = sample_at_locked(elapsed);
+  auto & sample = sample_;
+  sample_at_locked(elapsed, sample);
   if (elapsed < 0.0) {sample.velocity.setZero(); sample.has_velocity = true;}
   current_target_ = sample.position;
 
-  computation.jacobian = Eigen::MatrixXd::Zero(joint_names_.size(), context_.model->total_dofs());
-  computation.error = Eigen::VectorXd::Zero(joint_names_.size());
-  computation.desired_velocity = Eigen::VectorXd::Zero(joint_names_.size());
+  const auto rows = static_cast<Eigen::Index>(joint_names_.size());
+  computation.jacobian.setZero(rows, static_cast<Eigen::Index>(context_.model->total_dofs()));
+  computation.error.setZero(rows);
+  computation.desired_velocity.setZero(rows);
   for (size_t row = 0; row < joint_names_.size(); ++row) {
     const int joint_idx = context_.model->joint_index(joint_names_[row]);
     if (joint_idx < 0 || joint_idx >= state.joint_positions.size()) {
@@ -148,7 +156,6 @@ TaskComputation JointTrajectoryTask::update(
     status_message_ = elapsed < 0.0 ? "waiting_for_start" : "tracking";
   }
   computation.status_message = status_message_;
-  return computation;
 }
 
 bool JointTrajectoryTask::set_joint_trajectory(
@@ -375,16 +382,17 @@ bool JointTrajectoryTask::validate_and_map_trajectory(
   return true;
 }
 
-JointTrajectoryTask::Sample JointTrajectoryTask::sample_at_locked(double elapsed) const
+void JointTrajectoryTask::sample_at_locked(double elapsed, Sample & sample) const
 {
   if (samples_.size() == 1 || elapsed <= samples_.front().time_from_start) {
-    return samples_.front();
+    sample = samples_.front();
+    return;
   }
   if (elapsed >= samples_.back().time_from_start) {
-    Sample sample = samples_.back();
+    sample = samples_.back();
     sample.velocity.setZero();
     sample.has_velocity = true;
-    return sample;
+    return;
   }
 
   for (size_t i = 1; i < samples_.size(); ++i) {
@@ -396,41 +404,42 @@ JointTrajectoryTask::Sample JointTrajectoryTask::sample_at_locked(double elapsed
     const double span = next.time_from_start - prev.time_from_start;
     const double alpha = span > 0.0 ? (elapsed - prev.time_from_start) / span : 1.0;
 
-    Sample sample;
-    sample.acceleration = Eigen::VectorXd::Zero(joint_names_.size());
+    const Eigen::Index joints = prev.position.size();
+    sample.acceleration.setZero(joints);
+    sample.has_velocity = true;
+    sample.time_from_start = elapsed;
     if (interpolation_method_ == "quintic") {
       // Normalized quintic Hermite polynomial matching q, dq and ddq at both ends.
-      const auto c0 = prev.position;
-      const Eigen::VectorXd c1 = span * prev.velocity;
-      const Eigen::VectorXd c2 = 0.5 * span * span * prev.acceleration;
-      const Eigen::VectorXd delta = next.position - c0 - c1 - c2;
-      const Eigen::VectorXd velocity_delta = span * next.velocity - c1 - 2.0 * c2;
-      const Eigen::VectorXd acceleration_delta =
-        span * span * next.acceleration - 2.0 * c2;
-      const Eigen::VectorXd c3 = 10.0 * delta - 4.0 * velocity_delta + 0.5 * acceleration_delta;
-      const Eigen::VectorXd c4 = -15.0 * delta + 7.0 * velocity_delta - acceleration_delta;
-      const Eigen::VectorXd c5 = 6.0 * delta - 3.0 * velocity_delta + 0.5 * acceleration_delta;
-      sample.position = c0 + alpha * (c1 + alpha * (c2 + alpha * (c3 + alpha * (c4 + alpha * c5))));
-      sample.velocity =
-        (c1 + alpha * (2.0 * c2 + alpha * (3.0 * c3 + alpha * (4.0 * c4 + alpha * 5.0 * c5)))) / span;
-      sample.acceleration =
-        (2.0 * c2 + alpha * (6.0 * c3 + alpha * (12.0 * c4 + alpha * 20.0 * c5))) / (span * span);
-      sample.has_velocity = true;
-      sample.time_from_start = elapsed;
-      return sample;
+      sample.position.resize(joints);
+      sample.velocity.resize(joints);
+      for (Eigen::Index j = 0; j < joints; ++j) {
+        const double c0 = prev.position(j);
+        const double c1 = span * prev.velocity(j);
+        const double c2 = 0.5 * span * span * prev.acceleration(j);
+        const double delta = next.position(j) - c0 - c1 - c2;
+        const double velocity_delta = span * next.velocity(j) - c1 - 2.0 * c2;
+        const double acceleration_delta = span * span * next.acceleration(j) - 2.0 * c2;
+        const double c3 = 10.0 * delta - 4.0 * velocity_delta + 0.5 * acceleration_delta;
+        const double c4 = -15.0 * delta + 7.0 * velocity_delta - acceleration_delta;
+        const double c5 = 6.0 * delta - 3.0 * velocity_delta + 0.5 * acceleration_delta;
+        sample.position(j) =
+          c0 + alpha * (c1 + alpha * (c2 + alpha * (c3 + alpha * (c4 + alpha * c5))));
+        sample.velocity(j) =
+          (c1 + alpha * (2.0 * c2 + alpha * (3.0 * c3 + alpha * (4.0 * c4 + alpha * 5.0 * c5)))) / span;
+        sample.acceleration(j) =
+          (2.0 * c2 + alpha * (6.0 * c3 + alpha * (12.0 * c4 + alpha * 20.0 * c5))) / (span * span);
+      }
+      return;
     }
     sample.position = prev.position + alpha * (next.position - prev.position);
     if (prev.has_velocity && next.has_velocity) {
       sample.velocity = prev.velocity + alpha * (next.velocity - prev.velocity);
-      sample.has_velocity = true;
     } else {
       sample.velocity = (next.position - prev.position) / span;
-      sample.has_velocity = true;
     }
-    sample.time_from_start = elapsed;
-    return sample;
+    return;
   }
-  return samples_.back();
+  sample = samples_.back();
 }
 
 double JointTrajectoryTask::trajectory_duration_locked() const

@@ -129,7 +129,8 @@ protected:
 
   std::array<double, 3> sample(const JointTrajectoryTask & task, double time)
   {
-    const auto value = task.sample_at_locked(time);
+    JointTrajectoryTask::Sample value;
+    task.sample_at_locked(time, value);
     return {value.position(0), value.velocity(0), value.acceleration(0)};
   }
 

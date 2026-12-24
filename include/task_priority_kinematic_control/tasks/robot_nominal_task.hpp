@@ -21,7 +21,10 @@ public:
     const std::string & id, const std::string & plugin_name,
     const std::map<std::string, rclcpp::Parameter> & parameters,
     const TaskContext & context) override;
-  TaskComputation update(const WholeBodyState & state, const KinematicsBackend & backend) override;
+  TaskComputation update(const WholeBodyState & state, const KinematicsBackend & backend) override
+  {TaskComputation out; update_into(state, backend, out); return out;}
+  void update_into(
+    const WholeBodyState & state, const KinematicsBackend & backend, TaskComputation & out) override;
 
   // base: ZYX coordinates; base_rates: their time derivatives; joints in model order.
   // mask: empty, or one flag per row (see RobotNominalReference.msg).
@@ -64,6 +67,7 @@ private:
   Eigen::VectorXd gains_;
   std::vector<bool> activation_;
   std::vector<bool> reference_mask_;
+  std::vector<size_t> active_rows_;  // Reused every cycle
   std::vector<std::string> transition_followers_;
   std::optional<FacingTaskCommon::ReferenceCommand> transition_hold_;
   Coordinates base_target_ = Coordinates::Zero();

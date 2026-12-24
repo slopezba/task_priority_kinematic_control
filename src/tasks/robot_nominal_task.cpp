@@ -76,39 +76,42 @@ bool RobotNominalTask::live() const
 
 bool RobotNominalTask::has_live_reference() const {return enabled_ && live();}
 
-TaskComputation RobotNominalTask::update(const WholeBodyState & state, const KinematicsBackend &)
+void RobotNominalTask::update_into(const WholeBodyState & state, const KinematicsBackend &,
+  TaskComputation & out)
 {
-  TaskComputation out;
-  if (!enabled_) {out.status_message = message_ = "disabled"; return out;}
+  out.restart();
+  if (!enabled_) {out.status_message = message_ = "disabled"; out.clear_rows(); return;}
   if (!live()) {
     if (has_reference_) {has_reference_ = false; message_ = "reference_expired";}
     else if (message_ != "reference_expired") {message_ = "idle";}
     out.status_message = message_;
-    return out;
+    out.clear_rows();
+    return;
   }
   if (!state.navigation_valid || !state.joints_valid || !state.base_position.allFinite() ||
     !state.base_rpy.allFinite() ||
     state.joint_positions.size() != static_cast<Eigen::Index>(joint_names_.size()))
-  {out.status_message = "waiting_for_state"; return out;}
+  {out.status_message = "waiting_for_state"; out.clear_rows(); return;}
   Coordinates current;
   current << state.base_position, state.base_rpy;
-  if (std::abs(std::cos(current(4))) < 1e-4) {out.status_message = "base RPY singularity"; return out;}
+  if (std::abs(std::cos(current(4))) < 1e-4) {out.status_message = "base RPY singularity"; out.clear_rows(); return;}
   const Eigen::Matrix3d inverse_map = sura_manipulation_actions::baseAngularVelocityMap(current).inverse();
   const auto & axes = context_.model->active_base_dofs();
-  std::vector<size_t> active;
+  auto & active = active_rows_;
+  active.clear();
   for (size_t row = 0; row < rows(); ++row) {
     if (!activation_[row] || (!reference_mask_.empty() && !reference_mask_[row])) {continue;}
     if (row < 6 && std::find(axes.begin(), axes.end(), static_cast<int>(row)) == axes.end()) {continue;}
     active.push_back(row);
   }
-  if (active.empty()) {out.status_message = "no_active_rows"; return out;}
+  if (active.empty()) {out.status_message = "no_active_rows"; out.clear_rows(); return;}
   const auto dofs = static_cast<Eigen::Index>(context_.model->total_dofs());
   const auto base_dofs = static_cast<Eigen::Index>(context_.model->base_dofs());
   const auto count = static_cast<Eigen::Index>(active.size());
-  out.jacobian = Eigen::MatrixXd::Zero(count, dofs);
-  out.error = Eigen::VectorXd::Zero(count);
-  out.feedforward = Eigen::VectorXd::Zero(count);
-  out.desired_velocity = Eigen::VectorXd::Zero(count);
+  out.jacobian.setZero(count, dofs);
+  out.error.resize(count);
+  out.feedforward.resize(count);
+  out.desired_velocity.resize(count);
   for (Eigen::Index r = 0; r < count; ++r) {
     const size_t row = active[static_cast<size_t>(r)];
     if (row < 6) {
@@ -137,7 +140,6 @@ TaskComputation RobotNominalTask::update(const WholeBodyState & state, const Kin
   out.frame_id = context_.model->base_frame();
   out.frame_pose = sura_manipulation_actions::basePose(current);
   out.status_message = message_ = "tracking";
-  return out;
 }
 
 bool RobotNominalTask::set_reference(const Coordinates & base, const Coordinates & base_rates,

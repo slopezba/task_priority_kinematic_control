@@ -27,28 +27,34 @@ void EndEffectorPositionTask::configure(
   }
 }
 
-TaskComputation EndEffectorPositionTask::update(
+void EndEffectorPositionTask::update_into(
   const WholeBodyState &,
-  const KinematicsBackend & backend)
+  const KinematicsBackend & backend, TaskComputation & computation)
 {
-  TaskComputation computation;
+  computation.restart();
   computation.active = enabled_;
   if (!enabled_) {
     computation.status_message = "disabled";
-    return computation;
+    computation.clear_rows();
+    return;
   }
 
-  FrameState frame = backend.get_frame_state(frame_id_);
+  auto & frame = frame_;
+  if (!backend.read_frame_state(frame_id_, frame)) {
+    throw std::runtime_error("Requested frame is not available: " + frame_id_);
+  }
   std::string offset_message;
   if (!apply_controlled_offset(frame, offset_message)) {
     computation.active = false;
     computation.status_message = offset_message;
-    return computation;
+    computation.clear_rows();
+    return;
   }
   if (!frame.pose.matrix().allFinite()) {
     computation.active = false;
     computation.status_message = "frame pose unavailable";
-    return computation;
+    computation.clear_rows();
+    return;
   }
   computation.has_frame_pose = true;
   computation.frame_id = frame_id_;
@@ -68,7 +74,6 @@ TaskComputation EndEffectorPositionTask::update(
     computation.feedforward.head<3>() + gains_.asDiagonal() * computation.error;
   computation.jacobian = frame.jacobian.topRows(3);
   computation.status_message = "tracking";
-  return computation;
 }
 
 bool EndEffectorPositionTask::set_gain(const std::vector<double> & gain, std::string & message)

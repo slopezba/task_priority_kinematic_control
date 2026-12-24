@@ -21,7 +21,10 @@ public:
 
   TaskComputation update(
     const WholeBodyState & state,
-    const KinematicsBackend & backend) override;
+    const KinematicsBackend & backend) override
+  {TaskComputation out; update_into(state, backend, out); return out;}
+  void update_into(
+    const WholeBodyState & state, const KinematicsBackend & backend, TaskComputation & out) override;
 
   bool set_joint_trajectory(
     const trajectory_msgs::msg::JointTrajectory & trajectory,
@@ -51,7 +54,7 @@ private:
     const trajectory_msgs::msg::JointTrajectory & trajectory,
     std::vector<Sample> & samples,
     std::string & message) const;
-  Sample sample_at_locked(double elapsed) const;
+  void sample_at_locked(double elapsed, Sample & sample) const;
   double trajectory_duration_locked() const;
   void clear_trajectory_locked(const std::string & status, bool canceled);
 
@@ -71,6 +74,7 @@ private:
   int64_t last_ros_time_ns_{0};
   bool use_ros_time_{false};
   bool ros_cycle_seen_{false};
+  Sample sample_;  // Reused every cycle
   Eigen::VectorXd current_target_;
   Eigen::VectorXd last_error_;
   double final_error_norm_{0.0};

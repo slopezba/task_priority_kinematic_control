@@ -17,12 +17,16 @@ public:
 
   TaskComputation update(
     const WholeBodyState & state,
-    const KinematicsBackend & backend) override;
+    const KinematicsBackend & backend) override
+  {TaskComputation out; update_into(state, backend, out); return out;}
+  void update_into(
+    const WholeBodyState & state, const KinematicsBackend & backend, TaskComputation & out) override;
 
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
 
 protected:
   std::string frame_id_;
+  FrameState frame_;  // Reused every cycle
   Eigen::Vector3d gains_ = Eigen::Vector3d::Ones();
   Eigen::Quaterniond default_goal_ = Eigen::Quaterniond::Identity();
 };
