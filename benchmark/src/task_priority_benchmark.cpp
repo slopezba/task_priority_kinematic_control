@@ -9,6 +9,7 @@
 //   --arms 1           only the left arm
 //   --null-space M     gram_schmidt, qr, svd or basis, in the versions that offer them
 //   --closed-loop      (library) the commands move the robot, which follows a tool path
+//   --record           (library) saves the tasks of every cycle, for null_space_study
 //   --check            (library) also checks that no task disturbs the ones above it
 //
 // It uses only interfaces that exist in every version, so versions can be compared.
@@ -68,7 +69,7 @@ struct Options
   std::string mode = "library", scenario = "pose", urdf, config, output;
   int cycles = 5000, warmup = 500, cpu = -1, fifo = 0;
   double rate = 0.0;  // Hz; 0 runs the cycles back to back
-  bool subscribers = false, closed_loop = false, check = false;
+  bool subscribers = false, closed_loop = false, check = false, record = false;
   int arms = 2;
   std::string null_space;
 };
@@ -82,6 +83,7 @@ Options parse(int argc, char ** argv)
     if (key == "--subscribers") {o.subscribers = true; continue;}
     if (key == "--closed-loop") {o.closed_loop = true; continue;}
     if (key == "--check") {o.check = true; continue;}
+    if (key == "--record") {o.record = true; continue;}
     if (i + 1 >= argc) {throw std::invalid_argument("missing value for " + key);}
     const std::string value = argv[++i];
     if (key == "--mode") {o.mode = value;}
@@ -393,6 +395,17 @@ int run_library(const Options & o, const std::string & urdf)
   configure_thread(o);
   const auto us = [](auto a, auto b) {return std::chrono::duration<double, std::micro>(b - a).count();};
   std::vector<double> disturbance;
+  std::ofstream recorded;
+  const auto save = [&](double value) {recorded.write(reinterpret_cast<const char *>(&value), sizeof(value));};
+  if (o.record) {
+    recorded.open(o.output + "_tasks.bin", std::ios::binary);
+    save(static_cast<double>(model->total_dofs()));
+    for (double x : vec("dof_weights")) {save(x);}
+    for (double x : vec("velocity_limits")) {save(x);}
+    std::ofstream names(o.output + "_tasks.csv");
+    names << "task,id\n";
+    for (size_t i = 0; i < manager.tasks().size(); ++i) {names << i << ',' << manager.tasks()[i]->id() << '\n';}
+  }
   record.start();
   for (; cycle < o.warmup + o.cycles; ++cycle) {
     const double t = step * cycle;
@@ -433,6 +446,19 @@ int run_library(const Options & o, const std::string & urdf)
     const auto t2 = SteadyClock::now(); const auto c2 = allocations;
     auto command = solver.solve(tasks);
     const auto t3 = SteadyClock::now(); const auto c3 = allocations;
+    if (o.record && cycle >= o.warmup) {
+      const auto active = [](const tp::TaskComputation & task) {return task.active && task.jacobian.rows() > 0;};
+      save(static_cast<double>(std::count_if(tasks.begin(), tasks.end(), active)));
+      for (size_t i = 0; i < tasks.size(); ++i) {
+        if (!active(tasks[i])) {continue;}
+        save(static_cast<double>(i));
+        save(static_cast<double>(tasks[i].jacobian.rows()));
+        for (Eigen::Index r = 0; r < tasks[i].jacobian.rows(); ++r) {
+          for (Eigen::Index c = 0; c < tasks[i].jacobian.cols(); ++c) {save(tasks[i].jacobian(r, c));}
+        }
+        for (double x : tasks[i].desired_velocity) {save(x);}
+      }
+    }
     manager.finalize_command(command, state.ros_time_ns);
     std::array<double, 4> errors{};
     for (size_t i = 0; i < tools.size(); ++i) {

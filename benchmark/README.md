@@ -68,3 +68,21 @@ En `controller`, `update` es la duración de `update()`, `wakeup` el retraso con
 despierta el ciclo y `response` la suma de los dos. Un plazo se pierde
 (`missed_deadline_percent`) cuando `response` supera el periodo. El máximo es el mayor valor
 observado, no una cota del peor caso.
+
+## El algoritmo por separado
+
+`null_space_study` mide solo `HierarchySolver`, sin robot ni ROS, y compara su resultado con las
+mismas ecuaciones en precisión cuádruple (`src/reference_hierarchy.hpp`).
+
+```bash
+# Se compila con el banco anterior. Necesita Boost (libboost-dev).
+source ~/ws_accelerated/install/setup.bash
+# Tiempo con más articulaciones, prioridades y filas: deja ~/escala_scale.csv
+~/ws_accelerated/build/task_priority_benchmark/null_space_study --mode scale --samples 800 --repetitions 5 --output ~/escala
+```
+
+Con la versión original se añade `--methods original`. Las tareas son aleatorias: la familia
+`robot` tiene la forma de las del controlador (un vehículo de 6 grados de libertad con varios
+brazos) y `published` los tamaños de Simetti y Casalino (2016). Los modos `replay`, `tolerance` y
+`singular` comparan cómo cuenta cada método los grados de libertad; los dos primeros leen las
+tareas que guarda `task_priority_benchmark --mode library --record`.
