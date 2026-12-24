@@ -1,0 +1,15 @@
+# Standalone on purpose: the same program is built against any version of
+# task_priority_kinematic_control (main, accelerated-code), whichever is sourced.
+cmake_minimum_required(VERSION 3.10)
+project(task_priority_benchmark CXX)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+find_package(ament_cmake REQUIRED)
+find_package(task_priority_kinematic_control REQUIRED)
+add_executable(task_priority_benchmark src/task_priority_benchmark.cpp)
+target_compile_features(task_priority_benchmark PUBLIC cxx_std_17)
+ament_target_dependencies(task_priority_benchmark task_priority_kinematic_control)
+install(TARGETS task_priority_benchmark DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY data scripts DESTINATION share/${PROJECT_NAME})
+ament_package()

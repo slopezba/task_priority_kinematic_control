@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>task_priority_benchmark</name>
+  <version>0.1.0</version>
+  <description>Timing, allocation and equivalence benchmark of the task priority controller.</description>
+  <maintainer email="barajas@uji.es">usuario</maintainer>
+  <license>TODO: License declaration</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>task_priority_kinematic_control</depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>
