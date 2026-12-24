@@ -231,11 +231,11 @@ FacingTaskCommon::Measurement FacingTaskCommon::measure(
   return out;
 }
 
-TaskComputation FacingTaskCommon::update(
-  const WholeBodyState &,
-  const KinematicsBackend & backend)
+void FacingTaskCommon::update_into(
+  const WholeBodyState &, const KinematicsBackend & backend, TaskComputation & computation)
 {
-  auto computation = compute_update(backend);
+  computation.restart();
+  compute_update(backend, computation);
   last_active_ = computation.active;
   last_status_message_ = computation.status_message;
   const auto copy = [](const Eigen::VectorXd & values, std::vector<double> & target) {
@@ -246,16 +246,16 @@ TaskComputation FacingTaskCommon::update(
   };
   copy(computation.error, last_error_);
   copy(computation.desired_velocity, last_command_);
-  return computation;
 }
 
-TaskComputation FacingTaskCommon::compute_update(const KinematicsBackend & backend)
+void FacingTaskCommon::compute_update(
+  const KinematicsBackend & backend, TaskComputation & computation)
 {
-  TaskComputation computation;
   computation.active = enabled_;
   if (!enabled_) {
     computation.status_message = "disabled";
-    return computation;
+    computation.clear_rows();
+    return;
   }
 
   auto & left = left_state_;
@@ -265,7 +265,8 @@ TaskComputation FacingTaskCommon::compute_update(const KinematicsBackend & backe
   {
     clear_latches();
     computation.active = false;
-    return computation;
+    computation.clear_rows();
+    return;
   }
   computation.has_frame_pose = true;
   computation.frame_id = right_frame_;
@@ -286,20 +287,17 @@ TaskComputation FacingTaskCommon::compute_update(const KinematicsBackend & backe
     }
   }
   if (awaiting_target_ && needs_target()) {
-    computation.active = false;
-    computation.status_message = "waiting for first target";
-    return computation;
+    inactive(computation, "waiting for first target");
+    return;
   }
 
   const Eigen::Index cols = left.jacobian.cols();
   if (right.jacobian.cols() != cols || left.jacobian.rows() < 6 || right.jacobian.rows() < 6) {
     clear_latches();
-    computation.active = false;
-    computation.status_message = "invalid jacobians";
-    return computation;
+    inactive(computation, "invalid jacobians");
+    return;
   }
   compute(left, right, computation);
-  return computation;
 }
 
 facing::Rows FacingTaskCommon::evaluate_rows(const FrameState & left, const FrameState & right)

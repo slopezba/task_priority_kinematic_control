@@ -2,7 +2,7 @@
 
 #include <pluginlib/class_list_macros.hpp>
 
-#include <sstream>
+#include <cstdio>
 
 namespace task_priority_kinematic_control
 {
@@ -52,49 +52,39 @@ void EndEffectorsFacingTask::compute(
   const double r = (right.pose.translation() - left.pose.translation()).norm();
   measured_distance_ = r;
   if (r < min_distance_ || r <= 0.0) {
-    computation.active = false;
-    computation.status_message = "ee too close";
+    inactive(computation, "ee too close");
     return;
   }
   auto rows_now = evaluate_rows(left, right);
   if (resolve_distance_capture(r)) {rows_now.error(5) = 0.0;}
-  const Eigen::Matrix<double, 6, 1> full_error = rows_now.error;
-  const Eigen::MatrixXd & full_jacobian = rows_now.jacobian;
+  const auto & full_error = rows_now.error;
+  const auto & full_jacobian = rows_now.jacobian;
   const Eigen::Matrix<double, 6, 1> ff = feedforward(rows_now.roll_valid);
 
-  std::vector<Eigen::Index> active_indices;
-  active_indices.reserve(6);
-  for (Eigen::Index i = 0; i < 6; ++i) {
-    if (activation_(i)) {
-      active_indices.push_back(i);
-    }
-  }
-  if (active_indices.empty()) {
-    computation.active = false;
-    computation.status_message = "no active axes";
+  const Eigen::Index rows = activation_.count();
+  if (rows == 0) {
+    inactive(computation, "no active axes");
     return;
   }
 
-  const auto rows = static_cast<Eigen::Index>(active_indices.size());
-  const Eigen::Index cols = left.jacobian.cols();
-  computation.error = Eigen::VectorXd::Zero(rows);
-  computation.feedforward = Eigen::VectorXd::Zero(rows);
-  computation.desired_velocity = Eigen::VectorXd::Zero(rows);
-  computation.jacobian = Eigen::MatrixXd::Zero(rows, cols);
-  for (Eigen::Index row = 0; row < rows; ++row) {
-    const Eigen::Index source_row = active_indices[static_cast<size_t>(row)];
+  computation.error.resize(rows);
+  computation.feedforward.resize(rows);
+  computation.desired_velocity.resize(rows);
+  computation.jacobian.resize(rows, left.jacobian.cols());
+  Eigen::Index row = 0;
+  for (Eigen::Index source_row = 0; source_row < 6; ++source_row) {
+    if (!activation_(source_row)) {continue;}
     computation.error(row) = full_error(source_row);
     computation.feedforward(row) = ff(source_row);
     computation.desired_velocity(row) = ff(source_row) + gains_(source_row) * full_error(source_row);
     computation.jacobian.row(row) = full_jacobian.row(source_row);
+    ++row;
   }
 
-  std::ostringstream status;
-  status.setf(std::ios::fixed);
-  status.precision(3);
-  status << "tracking roll=" << measured_roll_ << (rows_now.roll_valid ? "" : "(undefined)")
-         << " distance=" << r;
-  computation.status_message = status.str();
+  char status[96];
+  std::snprintf(status, sizeof(status), "tracking roll=%.3f%s distance=%.3f", measured_roll_,
+    rows_now.roll_valid ? "" : "(undefined)", r);
+  computation.status_message = status;
 }
 
 bool EndEffectorsFacingTask::set_gain(const std::vector<double> & gain, std::string & message)

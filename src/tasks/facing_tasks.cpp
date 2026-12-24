@@ -60,14 +60,19 @@ std::string fixed(double value)
   return length > 0 && length < static_cast<int>(sizeof(text)) ? std::string(text) : std::to_string(value);
 }
 
+std::string & append(std::string & text, const char * label, double value)
+{
+  return text.append(label).append(fixed(value));
+}
+
 // Sizes the rows of a set-based task: fixed, zero while inactive.
 void zero_rows(TaskComputation & out, Eigen::Index rows, Eigen::Index cols)
 {
   out.structural_zero_rows = true;
-  out.error = Eigen::VectorXd::Zero(rows);
-  out.feedforward = Eigen::VectorXd::Zero(rows);
-  out.desired_velocity = Eigen::VectorXd::Zero(rows);
-  out.jacobian = Eigen::MatrixXd::Zero(rows, cols);
+  out.error.setZero(rows);
+  out.feedforward.setZero(rows);
+  out.desired_velocity.setZero(rows);
+  out.jacobian.setZero(rows, cols);
 }
 
 }  // namespace
@@ -93,8 +98,7 @@ void FacingPointingTask::compute(
   const auto rows = evaluate_rows(left, right);
   if (!rows.valid) {
     clear_latches();
-    out.active = false;
-    out.status_message = "ee too close";
+    inactive(out, "ee too close");
     return;
   }
   const Eigen::Index cols = left.jacobian.cols();
@@ -104,8 +108,8 @@ void FacingPointingTask::compute(
     out.feedforward = ff.head<4>();
     out.desired_velocity = ff.head<4>() + gains_.cwiseProduct(rows.error.head<4>());
     out.jacobian = rows.jacobian.topRows(4);
-    out.status_message = "tracking left=" + fixed(rows.left_angle) + " right=" +
-      fixed(rows.right_angle) + " rad";
+    append(out.status_message, "tracking left=", rows.left_angle);
+    append(out.status_message, " right=", rows.right_angle).append(" rad");
     return;
   }
 
@@ -136,8 +140,9 @@ void FacingPointingTask::compute(
   side(left_band_, 0);
   side(right_band_, 1);
   out.active = any;
-  out.status_message = std::string(any ? "holding" : "inside_band") + " left=" +
-    fixed(rows.left_angle) + " right=" + fixed(rows.right_angle) + " rad";
+  out.status_message = any ? "holding" : "inside_band";
+  append(out.status_message, " left=", rows.left_angle);
+  append(out.status_message, " right=", rows.right_angle).append(" rad");
 }
 
 bool FacingPointingTask::set_gain(const std::vector<double> & gain, std::string & message)
@@ -186,8 +191,7 @@ void FacingRollTask::compute(
   const auto rows = evaluate_rows(left, right);
   if (!rows.valid) {
     clear_latches();
-    out.active = false;
-    out.status_message = "ee too close";
+    inactive(out, "ee too close");
     return;
   }
   // The roll is only meaningful while both axes point along the line.
@@ -201,18 +205,22 @@ void FacingRollTask::compute(
   if (!aligned_) {
     band_.clear();
     out.active = false;
-    out.status_message = "waiting for alignment (" + fixed(misalignment) + " rad)";
-    if (mode_ == FacingMode::SetBased) {zero_rows(out, 1, cols);}
+    append(out.status_message, "waiting for alignment (", misalignment).append(" rad)");
+    if (mode_ == FacingMode::SetBased) {
+      zero_rows(out, 1, cols);
+    } else {
+      out.clear_rows();
+    }
     return;
   }
   const double error = last_roll_error_ = rows.error(4);
   if (mode_ == FacingMode::Equality) {
     const double ff = feedforward(true)(4);
-    out.error = Eigen::VectorXd::Constant(1, error);
-    out.feedforward = Eigen::VectorXd::Constant(1, ff);
-    out.desired_velocity = Eigen::VectorXd::Constant(1, ff + gain_ * error);
+    out.error.setConstant(1, error);
+    out.feedforward.setConstant(1, ff);
+    out.desired_velocity.setConstant(1, ff + gain_ * error);
     out.jacobian = rows.jacobian.row(4);
-    out.status_message = "tracking roll=" + fixed(rows.roll);
+    append(out.status_message, "tracking roll=", rows.roll);
     return;
   }
 
@@ -225,8 +233,9 @@ void FacingRollTask::compute(
     out.desired_velocity(0) = clamp_abs(gain_ * out.error(0), max_velocity_);
     out.jacobian.row(0) = rows.jacobian.row(4);
   }
-  out.status_message = std::string(out.active ? "holding" : "inside_band") +
-    " roll=" + fixed(rows.roll) + " deviation=" + fixed(deviation);
+  out.status_message = out.active ? "holding" : "inside_band";
+  append(out.status_message, " roll=", rows.roll);
+  append(out.status_message, " deviation=", deviation);
 }
 
 bool FacingRollTask::set_gain(const std::vector<double> & gain, std::string & message)
@@ -280,16 +289,24 @@ bool FacingDistanceTask::value(
     out = delta.dot(axis);
     if (jacobians) {
       // d/dt (delta . a) = a^T (v_right - v_left) + (a x delta)^T omega_left.
-      *jacobian = axis.transpose() * (right.jacobian.topRows(3) - left.jacobian.topRows(3)) +
-        axis.cross(delta).transpose() * left.jacobian.middleRows(3, 3);
+      const Eigen::Vector3d lever = axis.cross(delta);
+      jacobian->resize(left.jacobian.cols());
+      for (Eigen::Index i = 0; i < jacobian->size(); ++i) {
+        (*jacobian)(i) = axis.dot(right.jacobian.col(i).head<3>() - left.jacobian.col(i).head<3>()) +
+          lever.dot(left.jacobian.col(i).segment<3>(3));
+      }
     }
     return std::isfinite(out);
   }
   out = delta.norm();
   if (out < min_distance_ || out <= 0.0) {return false;}
   if (jacobians) {
-    *jacobian = (delta / out).transpose() *
-      (right.jacobian.topRows(3) - left.jacobian.topRows(3));
+    const Eigen::Vector3d direction = delta / out;
+    jacobian->resize(left.jacobian.cols());
+    for (Eigen::Index i = 0; i < jacobian->size(); ++i) {
+      (*jacobian)(i) =
+        direction.dot(right.jacobian.col(i).head<3>() - left.jacobian.col(i).head<3>());
+    }
   }
   return true;
 }
@@ -298,12 +315,11 @@ void FacingDistanceTask::compute(
   const FrameState & left, const FrameState & right, TaskComputation & out)
 {
   double distance = 0.0;
-  Eigen::RowVectorXd row;
+  auto & row = row_;
   const Eigen::Index cols = left.jacobian.cols();
   if (!value(left, right, distance, &row)) {
     clear_latches();
-    out.active = false;
-    out.status_message = "ee too close";
+    inactive(out, "ee too close");
     if (mode_ == FacingMode::SetBased) {zero_rows(out, 1, cols);}
     return;
   }
@@ -311,11 +327,11 @@ void FacingDistanceTask::compute(
   if (mode_ == FacingMode::Equality) {
     const double error = resolve_distance_capture(distance) ? 0.0 : target_distance_ - distance;
     const double ff = feedforward(true)(5);
-    out.error = Eigen::VectorXd::Constant(1, error);
-    out.feedforward = Eigen::VectorXd::Constant(1, ff);
-    out.desired_velocity = Eigen::VectorXd::Constant(1, ff + gain_ * error);
+    out.error.setConstant(1, error);
+    out.feedforward.setConstant(1, ff);
+    out.desired_velocity.setConstant(1, ff + gain_ * error);
     out.jacobian = row;
-    out.status_message = "tracking distance=" + fixed(distance);
+    append(out.status_message, "tracking distance=", distance);
     return;
   }
 
@@ -326,8 +342,9 @@ void FacingDistanceTask::compute(
     out.desired_velocity(0) = clamp_abs(gain_ * out.error(0), max_velocity_);
     out.jacobian.row(0) = row;
   }
-  out.status_message = std::string(band_.beyond_limit(distance) ? "beyond_limit" :
-    (out.active ? "holding" : "inside_band")) + " distance=" + fixed(distance);
+  out.status_message = band_.beyond_limit(distance) ? "beyond_limit" :
+    (out.active ? "holding" : "inside_band");
+  append(out.status_message, " distance=", distance);
 }
 
 bool FacingDistanceTask::set_gain(const std::vector<double> & gain, std::string & message)

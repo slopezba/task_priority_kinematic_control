@@ -42,7 +42,10 @@ public:
 
   TaskComputation update(
     const WholeBodyState & state,
-    const KinematicsBackend & backend) override;
+    const KinematicsBackend & backend) override
+  {TaskComputation out; update_into(state, backend, out); return out;}
+  void update_into(
+    const WholeBodyState & state, const KinematicsBackend & backend, TaskComputation & out) override;
 
   bool set_facing_target(const msg::FacingTarget & target, std::string & message);
   bool set_facing_reference(
@@ -105,7 +108,8 @@ public:
 protected:
   // Reads the subclass parameters; called at the end of configure.
   virtual void configure_rows(const std::map<std::string, rclcpp::Parameter> & parameters) = 0;
-  // Fills the rows of an enabled task whose sides and jacobians are valid.
+  // Fills the rows of an enabled task whose sides and jacobians are valid. The rows in out are
+  // those of the previous cycle: write every one of them, or leave them empty with inactive().
   virtual void compute(const FrameState & left, const FrameState & right, TaskComputation & out) = 0;
   // A task that does not need a target (e.g. a distance limit) is active right away.
   virtual bool needs_target() const {return true;}
@@ -114,6 +118,12 @@ protected:
     double & distance) const;
   // Clears the set-based latches (frame unavailable, disabled, reset).
   virtual void clear_latches() {}
+  static void inactive(TaskComputation & out, const char * message)
+  {
+    out.active = false;
+    out.status_message = message;
+    out.clear_rows();
+  }
 
   Measurement measure(const FrameState & left, const FrameState & right) const;
   // Full facing rows for the current reference. The roll error is zero when the roll is
@@ -155,7 +165,7 @@ protected:
   double measured_distance_ = 0.0;
 
 private:
-  TaskComputation compute_update(const KinematicsBackend & backend);
+  void compute_update(const KinematicsBackend & backend, TaskComputation & computation);
   void clear_computation_status();
   void capture_roll_distance(const Measurement & measured);
   void restore_goal_reference();

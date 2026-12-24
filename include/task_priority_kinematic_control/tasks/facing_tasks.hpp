@@ -106,6 +106,7 @@ protected:
   void clear_latches() override {band_.clear();}
 
 private:
+  Eigen::RowVectorXd row_;  // Reused every cycle
   FacingMode mode_ = FacingMode::Equality;
   Measure measure_ = Measure::Signed;
   double gain_ = 0.5;
