@@ -375,15 +375,20 @@ bool TaskManager::reorder_tasks(const std::vector<std::string> & ordered_ids, st
 std::vector<msg::TaskStatus> TaskManager::get_task_statuses() const
 {
   std::vector<msg::TaskStatus> statuses;
-  statuses.reserve(tasks_.size());
-  for (const auto & task : tasks_) {
-    auto status = task->build_status();
-    if (status.target_type == "none" && std::dynamic_pointer_cast<PoseTaskCommon>(task)) {
+  fill_task_statuses(statuses);
+  return statuses;
+}
+
+void TaskManager::fill_task_statuses(std::vector<msg::TaskStatus> & statuses) const
+{
+  statuses.resize(tasks_.size());
+  for (size_t i = 0; i < tasks_.size(); ++i) {
+    auto & status = statuses[i];
+    tasks_[i]->fill_status(status);
+    if (status.target_type == "none" && dynamic_cast<const PoseTaskCommon *>(tasks_[i].get())) {
       status.target_type = "pose";
     }
-    statuses.push_back(status);
   }
-  return statuses;
 }
 
 const std::vector<std::shared_ptr<TaskBase>> & TaskManager::tasks() const

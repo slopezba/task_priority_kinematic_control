@@ -47,7 +47,7 @@ public:
   void reset() override;
   bool set_pose_goal(const geometry_msgs::msg::PoseStamped &) override {return false;}
   bool set_gain_scalar(double gain, std::string & message) override;
-  msg::TaskStatus build_status() const override;
+  void fill_status(msg::TaskStatus & status) const override;
   void observe_command(const WholeBodyCommand &, int64_t timestamp_ns) override;
   uint32_t marker_visibility_state() const {return marker_visibility_.load(std::memory_order_relaxed);}
   bool debug() const {return (marker_visibility_state() & 1U) != 0;}

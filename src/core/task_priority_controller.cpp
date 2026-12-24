@@ -1192,7 +1192,9 @@ void TaskPriorityController::configure_external_interfaces()
 void TaskPriorityController::start_state_publisher()
 {
   state_publisher_ = std::make_unique<BackgroundPublisher>();
-  hierarchy_state_channel_ = state_publisher_->add<msg::HierarchyState>(hierarchy_state_pub_);
+  msg::HierarchyState hierarchy;
+  hierarchy.backend_name = backend_ ? backend_->name() : backend_plugin_name_;
+  hierarchy_state_channel_ = state_publisher_->add(hierarchy_state_pub_, hierarchy);
   controller_output_channel_ = state_publisher_->add<msg::ControllerOutput>(controller_output_pub_);
   task_channels_.clear();
   for (const auto & task : task_manager_->tasks()) {
@@ -1233,7 +1235,7 @@ void TaskPriorityController::publish_state(const rclcpp::Time & time,
           assign_from_eigen(output.feedforward, message.feedforward);
           assign_from_eigen(output.error, message.error);
           assign_from_eigen(output.desired_velocity, message.velocity);
-          message.target = tasks[i]->current_target();
+          tasks[i]->fill_target(message.target);
         }
         if (channels->second.target && output.has_updated_target) {
           auto & message = channels->second.target->next();
@@ -1250,10 +1252,9 @@ void TaskPriorityController::fill_hierarchy_state(
 {
   message.header.stamp = time;
   message.header.frame_id = model_->world_frame();
-  message.backend_name = backend_ ? backend_->name() : backend_plugin_name_;
   message.solver_method = solver_method_name(solver_.method());
   message.ready = true;
-  message.tasks = task_manager_->get_task_statuses();
+  task_manager_->fill_task_statuses(message.tasks);
 }
 
 void TaskPriorityController::fill_controller_output(const rclcpp::Time & time,
@@ -1262,16 +1263,13 @@ void TaskPriorityController::fill_controller_output(const rclcpp::Time & time,
   output_msg.header.stamp = time;
   output_msg.header.frame_id = model_->world_frame();
 
-  output_msg.generalized_velocity_names.clear();
-  for (const auto dof : active_base_dofs_) {
-    output_msg.generalized_velocity_names.push_back(base_dof_name(dof));
-  }
-  for (const auto & joint : left_arm_joints_) {
-    output_msg.generalized_velocity_names.push_back(joint);
-  }
-  for (const auto & joint : right_arm_joints_) {
-    output_msg.generalized_velocity_names.push_back(joint);
-  }
+  // The names never change: assigning them again reuses their storage.
+  auto & names = output_msg.generalized_velocity_names;
+  names.resize(active_base_dofs_.size() + left_arm_joints_.size() + right_arm_joints_.size());
+  auto name = names.begin();
+  for (const auto dof : active_base_dofs_) {*name++ = base_dof_name(dof);}
+  name = std::copy(left_arm_joints_.begin(), left_arm_joints_.end(), name);
+  std::copy(right_arm_joints_.begin(), right_arm_joints_.end(), name);
   assign_from_eigen(command.generalized_velocity, output_msg.generalized_velocity);
 
   output_msg.base_velocity_names.resize(6);

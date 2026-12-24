@@ -78,8 +78,8 @@ public:
   bool set_gain_scalar(double gain, std::string & message) override;
   bool set_enabled(bool enabled) override;
   void reset() override;
-  msg::TaskStatus build_status() const override;
-  std::vector<double> current_target() const override;
+  void fill_status(msg::TaskStatus & status) const override;
+  void fill_target(std::vector<double> & target) const override;
 
   const std::array<bool, 6> & axes() const {return axes_;}
   const std::array<bool, 6> & axis_active() const {return axis_active_;}

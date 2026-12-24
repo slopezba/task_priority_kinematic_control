@@ -27,8 +27,8 @@ public:
   bool set_joint_target(const std::vector<double> & target, std::string & message) override;
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
   bool set_joint_activation(const std::vector<bool> & activation, std::string & message) override;
-  msg::TaskStatus build_status() const override;
-  std::vector<double> current_target() const override;
+  void fill_status(msg::TaskStatus & status) const override;
+  void fill_target(std::vector<double> & target) const override;
   bool set_joint_command(const sensor_msgs::msg::JointState & command, std::string & message);
   bool set_enabled(bool enabled) override;
   void reset() override;

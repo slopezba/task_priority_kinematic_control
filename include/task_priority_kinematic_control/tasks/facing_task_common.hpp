@@ -81,8 +81,8 @@ public:
   virtual bool tracks_pointing() const {return false;}
   virtual bool tracks_distance() const {return false;}
   virtual bool independent_guard() const {return false;}
-  msg::TaskStatus build_status() const override;
-  std::vector<double> current_target() const override;
+  void fill_status(msg::TaskStatus & status) const override;
+  void fill_target(std::vector<double> & target) const override;
   // Keeps the pointing axes and captures the measured roll and distance as the new target.
   void capture_measured_target(const KinematicsBackend & backend);
 

@@ -227,14 +227,13 @@ bool StabilizeLimitsTask::set_gain_scalar(double gain, std::string & message)
   return true;
 }
 
-msg::TaskStatus StabilizeLimitsTask::build_status() const
+void StabilizeLimitsTask::fill_status(msg::TaskStatus & status) const
 {
-  auto status = TaskBaseCommon::build_status();
+  TaskBaseCommon::fill_status(status);
   status.active = enabled_ && last_active_;
   status.status_message = last_status_;
   status.error.assign(last_error_.data(), last_error_.data() + last_error_.size());
   status.command.assign(last_velocity_.data(), last_velocity_.data() + last_velocity_.size());
-  return status;
 }
 
 }  // namespace task_priority_kinematic_control

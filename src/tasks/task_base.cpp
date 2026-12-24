@@ -43,7 +43,7 @@ bool TaskBase::set_joint_activation(const std::vector<bool> &, std::string & mes
 }
 bool TaskBase::set_enabled(bool) { return false; }
 void TaskBase::reset() {}
-std::vector<double> TaskBase::current_target() const { return {}; }
+void TaskBase::fill_target(std::vector<double> & target) const { target.clear(); }
 
 void TaskBaseCommon::configure_common(
   const std::string & id,
@@ -152,10 +152,12 @@ bool TaskBaseCommon::set_enabled(bool enabled)
 }
 
 void TaskBaseCommon::reset() {}
-msg::TaskStatus TaskBaseCommon::build_status() const
+void TaskBaseCommon::fill_status(msg::TaskStatus & status) const
 {
-  msg::TaskStatus status;
-  status.id = id_;
+  if (status.id != id_) {
+    status = msg::TaskStatus();
+    status.id = id_;
+  }
   status.plugin = plugin_name_;
   status.group = group_;
   status.priority = priority_;
@@ -163,7 +165,6 @@ msg::TaskStatus TaskBaseCommon::build_status() const
   status.active = enabled_;
   status.status_message = enabled_ ? "configured" : "disabled";
   status.target_type = "none";
-  return status;
 }
 std::string TaskBaseCommon::id() const { return id_; }
 std::string TaskBaseCommon::plugin_name() const { return plugin_name_; }

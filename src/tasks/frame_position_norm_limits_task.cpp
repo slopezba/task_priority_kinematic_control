@@ -329,23 +329,22 @@ void FramePositionNormLimitsTask::reset()
   last_status_ = enabled_ ? "inside_limit" : "disabled";
 }
 
-msg::TaskStatus FramePositionNormLimitsTask::build_status() const
+void FramePositionNormLimitsTask::fill_status(msg::TaskStatus & status) const
 {
-  auto status = TaskBaseCommon::build_status();
+  TaskBaseCommon::fill_status(status);
   status.active = enabled_ && last_active_;
   status.status_message = last_status_;
   status.target_type = "pose";
   status.error = {last_norm_};
   status.command = {last_velocity_};
-  return status;
 }
 
-std::vector<double> FramePositionNormLimitsTask::current_target() const
+void FramePositionNormLimitsTask::fill_target(std::vector<double> & target) const
 {
-  if (!has_target_) {return {};}
-  return {target_position_.x(), target_position_.y(), target_position_.z(),
+  if (!has_target_) {target.clear(); return;}
+  target.assign({target_position_.x(), target_position_.y(), target_position_.z(),
     target_orientation_.x(), target_orientation_.y(), target_orientation_.z(),
-    target_orientation_.w()};
+    target_orientation_.w()});
 }
 
 void FramePositionNormLimitsTask::observe_command(const WholeBodyCommand &, int64_t timestamp_ns)

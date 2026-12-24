@@ -272,25 +272,20 @@ void JointTrajectoryTask::reset()
   clear_trajectory_locked(enabled_ ? "idle" : "disabled", trajectory_active_ || canceled_);
 }
 
-msg::TaskStatus JointTrajectoryTask::build_status() const
+void JointTrajectoryTask::fill_status(msg::TaskStatus & status) const
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  auto status = TaskBaseCommon::build_status();
+  TaskBaseCommon::fill_status(status);
   status.active = enabled_ && trajectory_active_;
   status.status_message = status_message_;
   status.target_type = "joint_trajectory";
   status.joint_names = joint_names_;
-  return status;
 }
 
-std::vector<double> JointTrajectoryTask::current_target() const
+void JointTrajectoryTask::fill_target(std::vector<double> & target) const
 {
   std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<double> target(static_cast<size_t>(current_target_.size()), 0.0);
-  for (Eigen::Index i = 0; i < current_target_.size(); ++i) {
-    target[static_cast<size_t>(i)] = current_target_(i);
-  }
-  return target;
+  target.assign(current_target_.data(), current_target_.data() + current_target_.size());
 }
 
 bool JointTrajectoryTask::validate_and_map_trajectory(

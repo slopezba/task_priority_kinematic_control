@@ -324,15 +324,14 @@ void ArmManipulabilityTask::reset()
   last_velocity_ = 0.0;
 }
 
-msg::TaskStatus ArmManipulabilityTask::build_status() const
+void ArmManipulabilityTask::fill_status(msg::TaskStatus & status) const
 {
-  auto status = TaskBaseCommon::build_status();
+  TaskBaseCommon::fill_status(status);
   status.active = enabled_ && last_active_;
   status.status_message = last_status_;
   status.joint_names = joint_names_;
   status.error = {last_w_, w_min_, w_des_};
   status.command = {last_velocity_};
-  return status;
 }
 
 }  // namespace task_priority_kinematic_control

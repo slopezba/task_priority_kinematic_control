@@ -237,11 +237,11 @@ PoseVelocity PoseTaskCommon::pose_feedforward() const
   return feedforward_;
 }
 
-std::vector<double> PoseTaskCommon::current_target() const
+void PoseTaskCommon::fill_target(std::vector<double> & target) const
 {
-  if (!has_pose_goal_) {return {};}
+  if (!has_pose_goal_) {target.clear(); return;}
   const auto & p = pose_goal_.pose;
-  return {p.position.x, p.position.y, p.position.z,
-    p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w};
+  target.assign({p.position.x, p.position.y, p.position.z,
+    p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w});
 }
 }  // namespace task_priority_kinematic_control

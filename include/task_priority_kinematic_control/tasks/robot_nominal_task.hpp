@@ -47,8 +47,8 @@ public:
   bool set_joint_activation(const std::vector<bool> & activation, std::string & message) override;
   bool set_enabled(bool enabled) override;
   void reset() override;
-  msg::TaskStatus build_status() const override;
-  std::vector<double> current_target() const override;
+  void fill_status(msg::TaskStatus & status) const override;
+  void fill_target(std::vector<double> & target) const override;
 
   // Hold tasks retargeted with every reference (base FramePoseTask, JointNominalTask).
   const std::vector<std::string> & sync_tasks() const {return sync_tasks_;}

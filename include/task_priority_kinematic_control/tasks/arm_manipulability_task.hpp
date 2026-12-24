@@ -72,7 +72,7 @@ public:
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
   bool set_gain_scalar(double gain, std::string & message) override;
   void reset() override;
-  msg::TaskStatus build_status() const override;
+  void fill_status(msg::TaskStatus & status) const override;
 
   // Position manipulability of the arm columns of a full 6xN Jacobian.
   double manipulability(const Eigen::MatrixXd & jacobian) const;

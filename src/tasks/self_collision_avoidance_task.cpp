@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <cstdio>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 namespace task_priority_kinematic_control
 {
@@ -475,29 +477,51 @@ std::string SelfCollisionAvoidanceTask::collision_pair_name(size_t row) const
   return "unknown";
 }
 
-msg::TaskStatus SelfCollisionAvoidanceTask::build_status() const
+void SelfCollisionAvoidanceTask::fill_status(msg::TaskStatus & status) const
 {
-  auto status = TaskBaseCommon::build_status();
+  TaskBaseCommon::fill_status(status);
   status.active = enabled_ && (last_.active_pairs > 0 || last_.stop_arms);
-  std::ostringstream text;
-  text << "capsules=" << capsules_.size() << " checked_pairs=" << pairs_.size()
-       << " planes=" << planes_.size() << " checked_plane_pairs=" << plane_pairs_.size()
-       << " ignored_pairs=" << ignored_pair_count_ << " min_clearance=";
-  if (std::isfinite(last_.min_clearance)) {text << last_.min_clearance;} else {text << "unknown";}
-  if (last_.closest_pair < pairs_.size() + plane_pairs_.size()) {
-    text << " closest_pair=" << collision_pair_name(last_.closest_pair);
+  // Same text as an ostringstream, without its memory requests.
+  auto & text = status.status_message;
+  text.clear();
+  const auto append = [&text](const char * label, auto value) {
+      char number[32];
+      if constexpr (std::is_floating_point_v<decltype(value)>) {
+        std::snprintf(number, sizeof(number), "%g", value);
+      } else {
+        std::snprintf(number, sizeof(number), "%lld", static_cast<long long>(value));
+      }
+      text.append(label).append(number);
+    };
+  append("capsules=", capsules_.size());
+  append(" checked_pairs=", pairs_.size());
+  append(" planes=", planes_.size());
+  append(" checked_plane_pairs=", plane_pairs_.size());
+  append(" ignored_pairs=", ignored_pair_count_);
+  if (std::isfinite(last_.min_clearance)) {
+    append(" min_clearance=", last_.min_clearance);
+  } else {
+    text.append(" min_clearance=unknown");
   }
-  text << " active_pairs=" << last_.active_pairs << " degenerate_pairs=" << last_.degenerate_pairs
-       << " active_joint_count=" << last_.active_joint_count << " zero_jacobian_pairs=" << last_.zero_jacobian_pairs
-       << " stop_arms=" << last_.stop_arms << " invalid_geometry=" << last_.invalid_geometry
-       << " max_velocity_deficit=" << last_.max_velocity_deficit;
-  status.status_message = text.str();
+  if (last_.closest_pair < pairs_.size()) {
+    const auto & pair = pairs_[last_.closest_pair];
+    text.append(" closest_pair=").append(capsules_[pair[0]].name).append(",").append(capsules_[pair[1]].name);
+  } else if (last_.closest_pair < pairs_.size() + plane_pairs_.size()) {
+    const auto & pair = plane_pairs_[last_.closest_pair - pairs_.size()];
+    text.append(" closest_pair=").append(capsules_[pair[0]].name).append(",plane:").append(planes_[pair[1]].name);
+  }
+  append(" active_pairs=", last_.active_pairs);
+  append(" degenerate_pairs=", last_.degenerate_pairs);
+  append(" active_joint_count=", last_.active_joint_count);
+  append(" zero_jacobian_pairs=", last_.zero_jacobian_pairs);
+  append(" stop_arms=", last_.stop_arms);
+  append(" invalid_geometry=", last_.invalid_geometry);
+  append(" max_velocity_deficit=", last_.max_velocity_deficit);
   status.error.resize(errors_.size()); status.command.resize(desired_.size());
   for (Eigen::Index i = 0; i < errors_.size(); ++i) {
     status.error[static_cast<size_t>(i)] = errors_(i);
     status.command[static_cast<size_t>(i)] = desired_(i);
   }
-  return status;
 }
 }  // namespace task_priority_kinematic_control
 PLUGINLIB_EXPORT_CLASS(task_priority_kinematic_control::SelfCollisionAvoidanceTask, task_priority_kinematic_control::TaskBase)

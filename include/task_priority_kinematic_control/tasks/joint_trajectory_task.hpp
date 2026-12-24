@@ -31,8 +31,8 @@ public:
   bool set_enabled(bool enabled) override;
   bool enabled() const override;
   void reset() override;
-  msg::TaskStatus build_status() const override;
-  std::vector<double> current_target() const override;
+  void fill_status(msg::TaskStatus & status) const override;
+  void fill_target(std::vector<double> & target) const override;
 
 private:
   using SteadyClock = std::chrono::steady_clock;

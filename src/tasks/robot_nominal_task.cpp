@@ -342,23 +342,22 @@ void RobotNominalTask::reset()
   clear_reference();
 }
 
-msg::TaskStatus RobotNominalTask::build_status() const
+void RobotNominalTask::fill_status(msg::TaskStatus & status) const
 {
-  auto status = TaskBaseCommon::build_status();
+  TaskBaseCommon::fill_status(status);
   status.active = enabled_ && live();
   status.status_message = message_;
   status.target_type = "robot_nominal";
-  status.joint_names.assign(std::begin(kBaseNames), std::end(kBaseNames));
-  status.joint_names.insert(status.joint_names.end(), joint_names_.begin(), joint_names_.end());
+  status.joint_names.resize(std::size(kBaseNames) + joint_names_.size());
+  std::copy(joint_names_.begin(), joint_names_.end(),
+    std::copy(std::begin(kBaseNames), std::end(kBaseNames), status.joint_names.begin()));
   status.joint_activation = activation_;
-  return status;
 }
 
-std::vector<double> RobotNominalTask::current_target() const
+void RobotNominalTask::fill_target(std::vector<double> & target) const
 {
-  std::vector<double> out(base_target_.data(), base_target_.data() + 6);
-  out.insert(out.end(), joint_target_.data(), joint_target_.data() + joint_target_.size());
-  return out;
+  target.assign(base_target_.data(), base_target_.data() + 6);
+  target.insert(target.end(), joint_target_.data(), joint_target_.data() + joint_target_.size());
 }
 
 std::shared_ptr<RobotNominalTask> find_robot_nominal_task(

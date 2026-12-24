@@ -483,9 +483,9 @@ void FacingTaskCommon::capture_roll_distance(const Measurement & measured)
   }
 }
 
-msg::TaskStatus FacingTaskCommon::build_status() const
+void FacingTaskCommon::fill_status(msg::TaskStatus & status) const
 {
-  auto status = TaskBaseCommon::build_status();
+  TaskBaseCommon::fill_status(status);
   status.target_type = "facing";
   status.active = last_active_;
   if (!last_status_message_.empty()) {
@@ -493,7 +493,6 @@ msg::TaskStatus FacingTaskCommon::build_status() const
   }
   status.error = last_error_;
   status.command = last_command_;
-  return status;
 }
 
 void FacingTaskCommon::clear_computation_status()
@@ -504,12 +503,12 @@ void FacingTaskCommon::clear_computation_status()
   last_command_.clear();
 }
 
-std::vector<double> FacingTaskCommon::current_target() const
+void FacingTaskCommon::fill_target(std::vector<double> & target) const
 {
-  return {
+  target.assign({
     left_reference_axis_.x(), left_reference_axis_.y(), left_reference_axis_.z(),
     right_reference_axis_.x(), right_reference_axis_.y(), right_reference_axis_.z(),
-    target_roll_, target_distance_};
+    target_roll_, target_distance_});
 }
 
 void FacingTaskCommon::append_state(std::ostream & out, bool streamed) const

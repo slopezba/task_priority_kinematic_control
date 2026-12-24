@@ -402,23 +402,22 @@ void FramePoseLimitsTask::reset()
   last_status_ = enabled_ ? "inside_bounds" : "disabled";
 }
 
-msg::TaskStatus FramePoseLimitsTask::build_status() const
+void FramePoseLimitsTask::fill_status(msg::TaskStatus & status) const
 {
-  auto status = TaskBaseCommon::build_status();
+  TaskBaseCommon::fill_status(status);
   status.active = enabled_ && last_active_;
   status.status_message = last_status_;
   status.target_type = "pose";
   status.error.assign(last_error_.data(), last_error_.data() + last_error_.size());
   status.command.assign(last_velocity_.data(), last_velocity_.data() + last_velocity_.size());
-  return status;
 }
 
-std::vector<double> FramePoseLimitsTask::current_target() const
+void FramePoseLimitsTask::fill_target(std::vector<double> & target) const
 {
-  if (!has_target_) {return {};}
-  return {target_position_.x(), target_position_.y(), target_position_.z(),
+  if (!has_target_) {target.clear(); return;}
+  target.assign({target_position_.x(), target_position_.y(), target_position_.z(),
     target_orientation_.x(), target_orientation_.y(), target_orientation_.z(),
-    target_orientation_.w()};
+    target_orientation_.w()});
 }
 
 }  // namespace task_priority_kinematic_control

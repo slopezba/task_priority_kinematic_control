@@ -79,7 +79,7 @@ public:
   bool set_enabled(bool enabled) override;
   void reset() override;
   bool set_gain_scalar(double gain, std::string & message) override;
-  msg::TaskStatus build_status() const override;
+  void fill_status(msg::TaskStatus & status) const override;
   bool disturbance_safe() const
   {
     return !last_.invalid_geometry && !last_.degenerate_pairs && !last_.stop_arms &&

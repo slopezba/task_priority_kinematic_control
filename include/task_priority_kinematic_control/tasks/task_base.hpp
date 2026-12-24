@@ -68,8 +68,22 @@ public:
   virtual bool set_joint_activation(const std::vector<bool> & activation, std::string & message);
   virtual bool set_enabled(bool enabled);
   virtual void reset();
-  virtual msg::TaskStatus build_status() const = 0;
-  virtual std::vector<double> current_target() const;
+  // The control cycle reports through these. They write over the message of an earlier cycle
+  // of the same task, so that its strings and vectors do not request memory again.
+  virtual void fill_status(msg::TaskStatus & status) const = 0;
+  virtual void fill_target(std::vector<double> & target) const;
+  msg::TaskStatus build_status() const
+  {
+    msg::TaskStatus status;
+    fill_status(status);
+    return status;
+  }
+  std::vector<double> current_target() const
+  {
+    std::vector<double> target;
+    fill_target(target);
+    return target;
+  }
 
   virtual std::string id() const = 0;
   virtual std::string plugin_name() const = 0;
@@ -95,7 +109,7 @@ public:
   bool set_joint_activation(const std::vector<bool> & activation, std::string & message) override;
   bool set_enabled(bool enabled) override;
   void reset() override;
-  msg::TaskStatus build_status() const override;
+  void fill_status(msg::TaskStatus & status) const override;
 
   std::string id() const override;
   std::string plugin_name() const override;

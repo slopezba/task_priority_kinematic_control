@@ -217,22 +217,17 @@ bool JointNominalTask::set_joint_activation(
   return true;
 }
 
-msg::TaskStatus JointNominalTask::build_status() const
+void JointNominalTask::fill_status(msg::TaskStatus & status) const
 {
-  auto status = TaskBaseCommon::build_status();
+  TaskBaseCommon::fill_status(status);
   status.target_type = "joint_array";
   status.joint_names = joint_names_;
   status.joint_activation = joint_activation_;
-  return status;
 }
 
-std::vector<double> JointNominalTask::current_target() const
+void JointNominalTask::fill_target(std::vector<double> & target) const
 {
-  std::vector<double> target(target_.size(), 0.0);
-  for (Eigen::Index i = 0; i < target_.size(); ++i) {
-    target[static_cast<size_t>(i)] = target_(i);
-  }
-  return target;
+  target.assign(target_.data(), target_.data() + target_.size());
 }
 
 }  // namespace task_priority_kinematic_control

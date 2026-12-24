@@ -45,7 +45,7 @@ public:
     std::string & message);
   bool set_enabled(bool enabled) override;
   void reset() override;
-  std::vector<double> current_target() const override;
+  void fill_target(std::vector<double> & target) const override;
 
   // Controlled-point offset: the task frame shifted by T_frame_offset (e.g. the tip of a zip tie held
   // by the tool). `use_offset` is explicit and changeable at runtime; it never turns on by itself

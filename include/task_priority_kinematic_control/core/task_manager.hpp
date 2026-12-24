@@ -96,6 +96,8 @@ public:
   bool reorder_tasks(const std::vector<std::string> & ordered_ids, std::string & message);
 
   std::vector<msg::TaskStatus> get_task_statuses() const;
+  // Writes over the statuses of an earlier cycle, without requesting memory again.
+  void fill_task_statuses(std::vector<msg::TaskStatus> & statuses) const;
   const std::vector<std::shared_ptr<TaskBase>> & tasks() const;
   void reset();
 
