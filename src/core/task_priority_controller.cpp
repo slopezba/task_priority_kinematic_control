@@ -93,13 +93,9 @@ geometry_msgs::msg::Pose pose_msg_from_isometry(const Eigen::Isometry3d & pose)
   return msg;
 }
 
-std::vector<double> vector_from_eigen(const Eigen::VectorXd & vector)
+void assign_from_eigen(const Eigen::VectorXd & values, std::vector<double> & out)
 {
-  std::vector<double> out(static_cast<size_t>(vector.size()), 0.0);
-  for (Eigen::Index i = 0; i < vector.size(); ++i) {
-    out[static_cast<size_t>(i)] = vector(i);
-  }
-  return out;
+  out.assign(values.data(), values.data() + values.size());
 }
 
 bool split_task_parameter_name(
@@ -1193,76 +1189,80 @@ void TaskPriorityController::configure_external_interfaces()
     std::chrono::milliseconds(20), [this]() {poll_task_trajectory_goals();});
 }
 
-void TaskPriorityController::publish_hierarchy_state(const rclcpp::Time & time)
+void TaskPriorityController::start_state_publisher()
 {
-  if (!hierarchy_state_pub_) {
-    return;
+  state_publisher_ = std::make_unique<BackgroundPublisher>();
+  hierarchy_state_channel_ = state_publisher_->add<msg::HierarchyState>(hierarchy_state_pub_);
+  controller_output_channel_ = state_publisher_->add<msg::ControllerOutput>(controller_output_pub_);
+  task_channels_.clear();
+  for (const auto & task : task_manager_->tasks()) {
+    auto & channels = task_channels_[task.get()];
+    if (const auto publisher = task_state_pubs_.find(task->id()); publisher != task_state_pubs_.end()) {
+      msg::TaskState initial;
+      initial.id = task->id();
+      initial.type = task->plugin_name();
+      channels.state = state_publisher_->add(publisher->second, initial);
+    }
+    if (const auto publisher = pose_task_io_.target_publisher(task->id())) {
+      channels.target = state_publisher_->add<geometry_msgs::msg::PoseStamped>(publisher);
+    }
   }
-
-  msg::HierarchyState state_msg;
-  state_msg.header.stamp = time;
-  state_msg.header.frame_id = model_->world_frame();
-  state_msg.backend_name = backend_ ? backend_->name() : backend_plugin_name_;
-  state_msg.solver_method = solver_method_name(solver_.method());
-  state_msg.ready = true;
-  state_msg.tasks = task_manager_->get_task_statuses();
-  hierarchy_state_pub_->publish(state_msg);
+  state_publisher_->start();
 }
 
-void TaskPriorityController::publish_task_states(const std::vector<TaskComputation> & task_outputs)
+void TaskPriorityController::publish_state(const rclcpp::Time & time,
+  const std::vector<TaskComputation> & task_outputs, const WholeBodyCommand & command)
 {
-  const auto tasks = task_manager_->tasks();
-  const auto count = std::min(tasks.size(), task_outputs.size());
-  for (size_t i = 0; i < count; ++i) {
-    const auto pub_it = task_state_pubs_.find(tasks[i]->id());
-    if (pub_it == task_state_pubs_.end()) {
-      continue;
-    }
-
-    msg::TaskState state_msg;
-    state_msg.id = tasks[i]->id();
-    state_msg.type = tasks[i]->plugin_name();
-    state_msg.enabled = tasks[i]->enabled();
-    state_msg.active = task_outputs[i].active;
-    state_msg.has_frame_pose = task_outputs[i].has_frame_pose;
-    state_msg.frame_id = task_outputs[i].frame_id;
-    if (task_outputs[i].has_frame_pose) {
-      state_msg.frame_pose = pose_msg_from_isometry(task_outputs[i].frame_pose);
-    }
-    const auto & feedforward = task_outputs[i].feedforward;
-    if (feedforward.size() > 0) {
-      state_msg.feedforward.assign(feedforward.data(), feedforward.data() + feedforward.size());
-    }
-
-    const auto & error = task_outputs[i].error;
-    state_msg.error.resize(static_cast<size_t>(error.size()), 0.0);
-    for (Eigen::Index j = 0; j < error.size(); ++j) {
-      state_msg.error[static_cast<size_t>(j)] = error(j);
-    }
-
-    const auto & velocity = task_outputs[i].desired_velocity;
-    state_msg.velocity.resize(static_cast<size_t>(velocity.size()), 0.0);
-    for (Eigen::Index j = 0; j < velocity.size(); ++j) {
-      state_msg.velocity[static_cast<size_t>(j)] = velocity(j);
-    }
-
-    state_msg.target = tasks[i]->current_target();
-    pub_it->second->publish(state_msg);
-  }
+  if (!state_publisher_) {return;}
+  state_publisher_->write([&] {
+      fill_hierarchy_state(time, hierarchy_state_channel_->next());
+      fill_controller_output(time, command, controller_output_channel_->next());
+      const auto & tasks = task_manager_->tasks();
+      for (size_t i = 0; i < tasks.size() && i < task_outputs.size(); ++i) {
+        const auto channels = task_channels_.find(tasks[i].get());
+        if (channels == task_channels_.end()) {continue;}
+        const auto & output = task_outputs[i];
+        if (channels->second.state) {
+          auto & message = channels->second.state->next();
+          message.enabled = tasks[i]->enabled();
+          message.active = output.active;
+          message.has_frame_pose = output.has_frame_pose;
+          message.frame_id = output.frame_id;
+          message.frame_pose = output.has_frame_pose ?
+            pose_msg_from_isometry(output.frame_pose) : geometry_msgs::msg::Pose();
+          assign_from_eigen(output.feedforward, message.feedforward);
+          assign_from_eigen(output.error, message.error);
+          assign_from_eigen(output.desired_velocity, message.velocity);
+          message.target = tasks[i]->current_target();
+        }
+        if (channels->second.target && output.has_updated_target) {
+          auto & message = channels->second.target->next();
+          message.header.stamp = time;
+          message.header.frame_id = model_->world_frame();
+          message.pose = output.updated_target;
+        }
+      }
+    });
 }
 
-void TaskPriorityController::publish_controller_output(
-  const rclcpp::Time & time,
-  const WholeBodyCommand & command)
+void TaskPriorityController::fill_hierarchy_state(
+  const rclcpp::Time & time, msg::HierarchyState & message) const
 {
-  if (!controller_output_pub_) {
-    return;
-  }
+  message.header.stamp = time;
+  message.header.frame_id = model_->world_frame();
+  message.backend_name = backend_ ? backend_->name() : backend_plugin_name_;
+  message.solver_method = solver_method_name(solver_.method());
+  message.ready = true;
+  message.tasks = task_manager_->get_task_statuses();
+}
 
-  msg::ControllerOutput output_msg;
+void TaskPriorityController::fill_controller_output(const rclcpp::Time & time,
+  const WholeBodyCommand & command, msg::ControllerOutput & output_msg) const
+{
   output_msg.header.stamp = time;
   output_msg.header.frame_id = model_->world_frame();
 
+  output_msg.generalized_velocity_names.clear();
   for (const auto dof : active_base_dofs_) {
     output_msg.generalized_velocity_names.push_back(base_dof_name(dof));
   }
@@ -1272,16 +1272,12 @@ void TaskPriorityController::publish_controller_output(
   for (const auto & joint : right_arm_joints_) {
     output_msg.generalized_velocity_names.push_back(joint);
   }
-  output_msg.generalized_velocity = vector_from_eigen(command.generalized_velocity);
+  assign_from_eigen(command.generalized_velocity, output_msg.generalized_velocity);
 
-  output_msg.base_velocity_names = {
-    "base.linear.x",
-    "base.linear.y",
-    "base.linear.z",
-    "base.angular.x",
-    "base.angular.y",
-    "base.angular.z"
-  };
+  output_msg.base_velocity_names.resize(6);
+  for (int dof = 0; dof < 6; ++dof) {
+    output_msg.base_velocity_names[static_cast<size_t>(dof)] = base_dof_name(dof);
+  }
   output_msg.base_velocity.assign(6, 0.0);
   for (Eigen::Index i = 0; i < static_cast<Eigen::Index>(active_base_dofs_.size()) &&
        i < command.generalized_velocity.size(); ++i) {
@@ -1308,8 +1304,6 @@ void TaskPriorityController::publish_controller_output(
     output_msg.right_arm_velocity[static_cast<size_t>(i)] =
       command.generalized_velocity(right_offset + i);
   }
-
-  controller_output_pub_->publish(output_msg);
 }
 
 controller_interface::CallbackReturn TaskPriorityController::on_activate(
@@ -1327,6 +1321,7 @@ controller_interface::CallbackReturn TaskPriorityController::on_activate(
   }
   reset_commands();
   publish_zero_controller_output(get_node()->now());
+  if (!state_publisher_) {start_state_publisher();}
   std_msgs::msg::Bool active;
   active.data = true;
   active_pub_->publish(active);
@@ -1351,9 +1346,10 @@ controller_interface::CallbackReturn TaskPriorityController::on_deactivate(
   }
   if (active_pub_) {active_pub_->publish(std_msgs::msg::Bool{});}
   reset_commands();
-  // Join the publishing thread before the final zero, so a queued command
+  // Join the publishing threads before the final zeros, so a queued command
   // cannot be delivered after the lifecycle transition.
   base_command_rt_pub_.reset();
+  state_publisher_.reset();
   if (base_command_pub_) {base_command_pub_->publish(geometry_msgs::msg::Twist{});}
   publish_zero_controller_output(get_node()->now());
   return controller_interface::CallbackReturn::SUCCESS;
@@ -1373,9 +1369,10 @@ controller_interface::CallbackReturn TaskPriorityController::on_cleanup(
   }
   if (active_pub_) {active_pub_->publish(std_msgs::msg::Bool{});}
   reset_commands();
-  // Join the publishing thread before the final zero, so a queued command
+  // Join the publishing threads before the final zeros, so a queued command
   // cannot be delivered after the lifecycle transition.
   base_command_rt_pub_.reset();
+  state_publisher_.reset();
   if (base_command_pub_) {base_command_pub_->publish(geometry_msgs::msg::Twist{});}
   publish_zero_controller_output(get_node()->now());
   capsule_observer_.reset();
@@ -1396,9 +1393,10 @@ controller_interface::CallbackReturn TaskPriorityController::on_shutdown(
   }
   if (active_pub_) {active_pub_->publish(std_msgs::msg::Bool{});}
   reset_commands();
-  // Join the publishing thread before the final zero, so a queued command
+  // Join the publishing threads before the final zeros, so a queued command
   // cannot be delivered after the lifecycle transition.
   base_command_rt_pub_.reset();
+  state_publisher_.reset();
   if (base_command_pub_) {base_command_pub_->publish(geometry_msgs::msg::Twist{});}
   publish_zero_controller_output(get_node()->now());
   capsule_observer_.reset();
@@ -1429,13 +1427,15 @@ void TaskPriorityController::publish_base_command(const Eigen::Matrix<double, 6,
 
 void TaskPriorityController::publish_zero_controller_output(const rclcpp::Time & time)
 {
-  if (!model_) {
+  if (!model_ || !controller_output_pub_) {
     return;
   }
 
   WholeBodyCommand command;
   command.generalized_velocity = Eigen::VectorXd::Zero(model_->total_dofs());
-  publish_controller_output(time, command);
+  msg::ControllerOutput message;
+  fill_controller_output(time, command, message);
+  controller_output_pub_->publish(message);
 }
 
 bool TaskPriorityController::trajectory_task_enabled_locked(const std::string & task_id) const
@@ -1598,7 +1598,7 @@ controller_interface::return_type TaskPriorityController::update(
   state_.base_rpy = base_rpy;
   state_.navigation_valid = true;
 
-  const auto all_joints = model_->all_joint_names();
+  const auto & all_joints = model_->all_joint_names();
   const Eigen::Index joint_count = static_cast<Eigen::Index>(all_joints.size());
   const size_t expected_state_interface_count = all_joints.size() * 2U;
   if (state_interfaces_.size() != expected_state_interface_count) {
@@ -1611,9 +1611,9 @@ controller_interface::return_type TaskPriorityController::update(
     return controller_interface::return_type::ERROR;
   }
 
-  const Eigen::VectorXd last_valid_joint_positions = state_.joint_positions;
-  state_.joint_positions = Eigen::VectorXd::Zero(joint_count);
-  state_.joint_velocities = Eigen::VectorXd::Zero(joint_count);
+  last_valid_joint_positions_ = state_.joint_positions;
+  state_.joint_positions.setZero(joint_count);
+  state_.joint_velocities.setZero(joint_count);
   for (size_t i = 0; i < all_joints.size(); ++i) {
     const double position = state_interfaces_[i].get_value();
     const double velocity = state_interfaces_[all_joints.size() + i].get_value();
@@ -1623,7 +1623,7 @@ controller_interface::return_type TaskPriorityController::update(
         "State interface has non-finite value for joint '%s'",
         all_joints[i].c_str());
       state_.joints_valid = false;
-      state_.joint_positions = last_valid_joint_positions;
+      state_.joint_positions = last_valid_joint_positions_;
       reset_commands();
       return controller_interface::return_type::OK;
     }
@@ -1632,21 +1632,15 @@ controller_interface::return_type TaskPriorityController::update(
   }
   state_.joints_valid = true;
 
-  WholeBodyCommand command;
-  {
-    state_.ros_time_ns = time.nanoseconds();
-    state_.ros_time_valid = true;
-    backend_->update(state_);
-    const auto & task_outputs = task_manager_->update_all_into(state_, *backend_);
-    command = solver_.solve(task_outputs);
-    disturbance_io_.command(state_, *task_manager_, command.generalized_velocity);
-    task_manager_->finalize_command(command, time.nanoseconds());
-    publish_hierarchy_state(time);
-    publish_task_states(task_outputs);
-    pose_task_io_.publish_targets(task_manager_->tasks(), task_outputs, time, model_->world_frame());
-  }
+  auto & command = command_;
+  state_.ros_time_ns = time.nanoseconds();
+  state_.ros_time_valid = true;
+  backend_->update(state_);
+  const auto & task_outputs = task_manager_->update_all_into(state_, *backend_);
+  solver_.solve_into(task_outputs, command);
+  disturbance_io_.command(state_, *task_manager_, command.generalized_velocity);
+  task_manager_->finalize_command(command, time.nanoseconds());
 
-  state_lock.unlock();
   Eigen::Matrix<double, 6, 1> base_command_world = Eigen::Matrix<double, 6, 1>::Zero();
   for (Eigen::Index i = 0; i < static_cast<Eigen::Index>(active_base_dofs_.size()) &&
        i < command.generalized_velocity.size(); ++i) {
@@ -1688,7 +1682,9 @@ controller_interface::return_type TaskPriorityController::update(
     ++command_interface_index;
   }
 
-  publish_controller_output(time, command);
+  // Everything above decides the command; the rest only reports it.
+  pose_task_io_.publish_offset_states();
+  publish_state(time, task_outputs, command);
 
   return controller_interface::return_type::OK;
 }

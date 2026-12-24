@@ -40,7 +40,7 @@ public:
   size_t right_offset() const;
 
   int joint_index(const std::string & joint_name) const;
-  std::vector<std::string> all_joint_names() const;
+  const std::vector<std::string> & all_joint_names() const;
 
 private:
   std::string world_frame_;

@@ -4,6 +4,7 @@
 #include "task_priority_kinematic_control/core/stpik_check_io.hpp"
 #include "task_priority_kinematic_control/core/disturbance_io.hpp"
 
+#include "task_priority_kinematic_control/core/background_publisher.hpp"
 #include "task_priority_kinematic_control/core/pose_task_io.hpp"
 #include "task_priority_kinematic_control/core/task_reservation.hpp"
 #include "task_priority_kinematic_control/core/facing_reference_io.hpp"
@@ -130,9 +131,12 @@ private:
   void configure_model();
   void configure_solver();
   void configure_external_interfaces();
-  void publish_hierarchy_state(const rclcpp::Time & time);
-  void publish_task_states(const std::vector<TaskComputation> & task_outputs);
-  void publish_controller_output(const rclcpp::Time & time, const WholeBodyCommand & command);
+  void start_state_publisher();
+  void publish_state(const rclcpp::Time & time, const std::vector<TaskComputation> & task_outputs,
+    const WholeBodyCommand & command);
+  void fill_hierarchy_state(const rclcpp::Time & time, msg::HierarchyState & message) const;
+  void fill_controller_output(const rclcpp::Time & time, const WholeBodyCommand & command,
+    msg::ControllerOutput & message) const;
   void refresh_task_manager();
   bool apply_runtime_tuning_command(RuntimeTuningCommand & command, std::string & message);
   void process_pending_runtime_tuning();
@@ -160,6 +164,9 @@ private:
   std::mutex task_mutex_;
   std::shared_ptr<WholeBodyModel> model_;
   WholeBodyState state_;
+  // Kept between cycles for their memory.
+  Eigen::VectorXd last_valid_joint_positions_;
+  WholeBodyCommand command_;
   std::unique_ptr<TaskManager> task_manager_;
   HierarchySolver solver_;
   PoseTaskIO pose_task_io_;
@@ -182,6 +189,15 @@ private:
   rclcpp::Publisher<msg::HierarchyState>::SharedPtr hierarchy_state_pub_;
   rclcpp::Publisher<msg::ControllerOutput>::SharedPtr controller_output_pub_;
   std::map<std::string, rclcpp::Publisher<msg::TaskState>::SharedPtr> task_state_pubs_;
+  struct TaskChannels
+  {
+    BackgroundPublisher::Channel<msg::TaskState> * state{nullptr};
+    BackgroundPublisher::Channel<geometry_msgs::msg::PoseStamped> * target{nullptr};
+  };
+  std::map<const TaskBase *, TaskChannels> task_channels_;
+  BackgroundPublisher::Channel<msg::HierarchyState> * hierarchy_state_channel_{nullptr};
+  BackgroundPublisher::Channel<msg::ControllerOutput> * controller_output_channel_{nullptr};
+  std::unique_ptr<BackgroundPublisher> state_publisher_;
   rclcpp::Service<srv::ListTasks>::SharedPtr list_tasks_srv_;
   rclcpp::Service<srv::SetTaskEnabled>::SharedPtr set_task_enabled_srv_;
   rclcpp::Service<srv::SetTaskDisabled>::SharedPtr set_task_disabled_srv_;

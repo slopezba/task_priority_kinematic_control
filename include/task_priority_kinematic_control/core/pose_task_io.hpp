@@ -130,9 +130,15 @@ public:
       *publisher->second == info.get_rmw_message_info().publisher_gid;
   }
 
-  void publish_targets(const std::vector<std::shared_ptr<TaskBase>> & tasks,
-    const std::vector<TaskComputation> & outputs, const rclcpp::Time & time,
-    const std::string & world_frame)
+  // Null for the tasks that do not follow a pose.
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr target_publisher(
+    const std::string & task_id) const
+  {
+    const auto publisher = publishers_.find(task_id);
+    return publisher != publishers_.end() ? publisher->second : nullptr;
+  }
+
+  void publish_offset_states()
   {
     // Latched state of each task's controlled point (true = offset point), published on change so
     // the target markers can draw a frame instead of the gripper.
@@ -146,6 +152,13 @@ public:
       entry.publisher->publish(state);
       entry.published = use;
     }
+  }
+
+  void publish_targets(const std::vector<std::shared_ptr<TaskBase>> & tasks,
+    const std::vector<TaskComputation> & outputs, const rclcpp::Time & time,
+    const std::string & world_frame)
+  {
+    publish_offset_states();
     for (size_t i = 0; i < tasks.size() && i < outputs.size(); ++i) {
       const auto publisher = publishers_.find(tasks[i]->id());
       if (publisher == publishers_.end() || !outputs[i].has_updated_target) {continue;}

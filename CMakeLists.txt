@@ -267,6 +267,12 @@ if(BUILD_TESTING)
     ament_target_dependencies(test_controller_interfaces rclcpp)
   endif()
 
+  ament_add_gtest(test_background_publisher test/test_background_publisher.cpp)
+  if(TARGET test_background_publisher)
+    target_link_libraries(test_background_publisher ${core_target})
+    ament_target_dependencies(test_background_publisher rclcpp)
+  endif()
+
   ament_add_gtest(test_hierarchy_solver test/test_hierarchy_solver.cpp)
   if(TARGET test_hierarchy_solver)
     target_link_libraries(test_hierarchy_solver ${core_target})

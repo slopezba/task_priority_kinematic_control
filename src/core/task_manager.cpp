@@ -386,7 +386,7 @@ std::vector<msg::TaskStatus> TaskManager::get_task_statuses() const
   return statuses;
 }
 
-std::vector<std::shared_ptr<TaskBase>> TaskManager::tasks() const
+const std::vector<std::shared_ptr<TaskBase>> & TaskManager::tasks() const
 {
   return tasks_;
 }

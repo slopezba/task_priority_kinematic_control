@@ -48,7 +48,7 @@ int WholeBodyModel::joint_index(const std::string & joint_name) const
   return static_cast<int>(std::distance(all_joint_names_.begin(), it));
 }
 
-std::vector<std::string> WholeBodyModel::all_joint_names() const
+const std::vector<std::string> & WholeBodyModel::all_joint_names() const
 {
   return all_joint_names_;
 }
