@@ -12,6 +12,12 @@
 using task_priority_kinematic_control::HierarchySolver;
 using task_priority_kinematic_control::SolverMethod;
 using task_priority_kinematic_control::TaskComputation;
+using task_priority_kinematic_control::NullSpaceMethod;
+using task_priority_kinematic_control::null_space_method_name;
+using task_priority_kinematic_control::parse_null_space_method;
+
+constexpr NullSpaceMethod kNullSpaceMethods[]{
+  NullSpaceMethod::kGramSchmidt, NullSpaceMethod::kQr, NullSpaceMethod::kSvd, NullSpaceMethod::kBasis};
 
 TEST(HierarchySolver, ConfiguresAndSolvesWithOneArm)
 {
@@ -177,7 +183,80 @@ TEST(HierarchySolver, MatchesTheEquationsNextToSingularities)
       solver.set_weights(weights);
       solver.set_velocity_limits(Eigen::VectorXd::Constant(dofs, 1e6));
       const auto expected = textbook_hierarchy(tasks, weights, damping);
-      ASSERT_LT((solver.solve(tasks).generalized_velocity - expected).cwiseAbs().maxCoeff(), 1e-8);
+      for (const auto method : kNullSpaceMethods) {
+        SCOPED_TRACE(null_space_method_name(method));
+        solver.set_null_space_method(method);
+        ASSERT_LT((solver.solve(tasks).generalized_velocity - expected).cwiseAbs().maxCoeff(), 1e-8);
+      }
+    }
+  }
+}
+
+TEST(HierarchySolver, NullSpaceMethodNames)
+{
+  for (const auto method : kNullSpaceMethods) {
+    NullSpaceMethod parsed{};
+    EXPECT_TRUE(parse_null_space_method(null_space_method_name(method), parsed));
+    EXPECT_EQ(parsed, method);
+  }
+  auto kept = NullSpaceMethod::kBasis;
+  EXPECT_FALSE(parse_null_space_method("unknown", kept));
+  EXPECT_EQ(kept, NullSpaceMethod::kBasis);
+}
+
+// Every method has to give the same projector and the same diagnosis at every point of the
+// hierarchy, also with locked degrees of freedom and once no freedom is left.
+TEST(HierarchySolver, NullSpaceMethodsAgree)
+{
+  constexpr Eigen::Index dofs = 10;
+  std::mt19937 random(3);
+  std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+  const auto matrix = [&](Eigen::Index rows, Eigen::Index cols) {
+      return Eigen::MatrixXd::NullaryExpr(rows, cols, [&]() {return uniform(random);}).eval();
+    };
+  std::vector<TaskComputation> tasks(5);
+  const Eigen::Index sizes[]{3, 4, 3, 6, 2};
+  for (size_t i = 0; i < tasks.size(); ++i) {
+    tasks[i].active = true;
+    tasks[i].jacobian = matrix(sizes[i], dofs);
+    tasks[i].desired_velocity = matrix(sizes[i], 1);
+  }
+  tasks[1].jacobian.row(2).setZero();
+  tasks[1].structural_zero_rows = true;
+  tasks[2].jacobian.row(1) = tasks[0].jacobian.row(0);
+  // Not kPinv: it inverts the rounding left by a task without freedom, which differs by method.
+  for (const auto solver_method : {SolverMethod::kDls, SolverMethod::kSvd}) {
+    for (const size_t locked : {0, 2}) {
+      for (size_t before = 0; before <= tasks.size(); ++before) {
+        SCOPED_TRACE(testing::Message() << "solver " << static_cast<int>(solver_method) << ", locked " << locked << ", before task " << before);
+        HierarchySolver solver;
+        solver.configure(dofs);
+        solver.set_method(solver_method);
+        solver.set_velocity_limits(Eigen::VectorXd::Constant(dofs, 1e6));
+        HierarchySolver::Prefix expected;
+        HierarchySolver::Diagnostic diagnosis;
+        expected.before_task = before;
+        expected.locked_leading_dofs = locked;
+        const auto command = solver.solve(tasks, &diagnosis, 1e-6, &expected);
+        for (const auto method : kNullSpaceMethods) {
+          SCOPED_TRACE(null_space_method_name(method));
+          solver.set_null_space_method(method);
+          HierarchySolver::Prefix prefix;
+          HierarchySolver::Diagnostic diagnostic;
+          prefix.before_task = before;
+          prefix.locked_leading_dofs = locked;
+          const auto other = solver.solve(tasks, &diagnostic, 1e-6, &prefix);
+          EXPECT_LT((other.generalized_velocity - command.generalized_velocity).norm(), 1e-8);
+          EXPECT_LT((prefix.projector - expected.projector).norm(), 1e-10);
+          EXPECT_LT((prefix.particular - expected.particular).norm(), 1e-8);
+          EXPECT_EQ(diagnostic.valid, diagnosis.valid);
+          EXPECT_EQ(diagnostic.rank_deficient, diagnosis.rank_deficient);
+
+          prefix.scales = Eigen::VectorXd::Constant(dofs, 0.5);
+          solver.solve(tasks, nullptr, 1e-6, &prefix);
+          EXPECT_LT((prefix.basis * prefix.basis.transpose() - expected.projector).norm(), 1e-10);
+        }
+      }
     }
   }
 }

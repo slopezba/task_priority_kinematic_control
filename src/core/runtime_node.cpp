@@ -147,6 +147,7 @@ void RuntimeNode::declare_parameters()
   declare_if_missing<std::vector<std::string>>(*this, "right_arm_joints", {});
   declare_if_missing<std::vector<int64_t>>(*this, "active_base_dofs", {0, 1, 2, 3, 4, 5});
   declare_if_missing<std::string>(*this, "solver_method", "dls");
+  declare_if_missing<std::string>(*this, "null_space_method", "gram_schmidt");
   declare_if_missing<double>(*this, "dls_lambda", 0.05);
   declare_if_missing<std::vector<double>>(*this, "dof_weights", {});
   declare_if_missing<std::vector<double>>(*this, "velocity_limits", {});
@@ -314,6 +315,8 @@ void RuntimeNode::configure_solver()
 {
   solver_.configure(model_->total_dofs());
   solver_.set_method(parse_solver_method(this->get_parameter("solver_method").as_string()));
+  solver_.set_null_space_method(
+    checked_null_space_method(this->get_parameter("null_space_method").as_string()));
   solver_.set_damping(this->get_parameter("dls_lambda").as_double());
 
   const auto weights = this->get_parameter("dof_weights").as_double_array();
@@ -907,6 +910,14 @@ rcl_interfaces::msg::SetParametersResult RuntimeNode::on_parameters_set(
         return result;
       }
       solver_.set_damping(parameter.as_double());
+    } else if (parameter.get_name() == "null_space_method") {
+      auto method = solver_.null_space_method();
+      if (!parse_null_space_method(parameter.as_string(), method)) {
+        result.successful = false;
+        result.reason = "null_space_method must be gram_schmidt, qr, svd or basis";
+        return result;
+      }
+      solver_.set_null_space_method(method);
     } else if (parameter.get_name() == "solver_method") {
       solver_.set_method(parse_solver_method(parameter.as_string()));
     } else if (parameter.get_name() == "dof_weights") {

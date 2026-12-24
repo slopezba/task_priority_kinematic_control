@@ -285,6 +285,7 @@ controller_interface::CallbackReturn TaskPriorityController::on_init()
     auto_declare_if_missing(this, "right_arm_joints", std::vector<std::string>{});
     auto_declare_if_missing(this, "active_base_dofs", std::vector<int64_t>{0, 1, 2, 3, 4, 5});
     auto_declare_if_missing(this, "solver_method", std::string("dls"));
+    auto_declare_if_missing(this, "null_space_method", std::string("gram_schmidt"));
     auto_declare_if_missing(this, "dls_lambda", 0.05);
     auto_declare_if_missing(this, "dof_weights", std::vector<double>{});
     auto_declare_if_missing(this, "velocity_limits", std::vector<double>{});
@@ -595,6 +596,8 @@ void TaskPriorityController::configure_solver()
 {
   solver_.configure(model_->total_dofs());
   solver_.set_method(parse_solver_method(get_node()->get_parameter("solver_method").as_string()));
+  solver_.set_null_space_method(
+    checked_null_space_method(get_node()->get_parameter("null_space_method").as_string()));
   solver_.set_damping(get_node()->get_parameter("dls_lambda").as_double());
 
   const auto weights = get_node()->get_parameter("dof_weights").as_double_array();
@@ -796,6 +799,14 @@ rcl_interfaces::msg::SetParametersResult TaskPriorityController::on_parameters_s
         return result;
       }
       solver_.set_damping(parameter.as_double());
+    } else if (parameter.get_name() == "null_space_method") {
+      auto method = solver_.null_space_method();
+      if (!parse_null_space_method(parameter.as_string(), method)) {
+        result.successful = false;
+        result.reason = "null_space_method must be gram_schmidt, qr, svd or basis";
+        return result;
+      }
+      solver_.set_null_space_method(method);
     } else if (parameter.get_name() == "solver_method") {
       solver_.set_method(parse_solver_method(parameter.as_string()));
     } else if (parameter.get_name() == "dof_weights") {

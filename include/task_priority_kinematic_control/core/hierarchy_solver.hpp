@@ -17,6 +17,7 @@ class HierarchySolver
 public:
   void configure(size_t dofs);
   void set_method(SolverMethod method);
+  void set_null_space_method(NullSpaceMethod method) {null_space_method_ = method;}
   void set_damping(double damping);
   void set_weights(const Eigen::VectorXd & weights);
   void set_velocity_limits(const Eigen::VectorXd & limits);
@@ -50,6 +51,7 @@ public:
     Diagnostic * diagnostic = nullptr, double singular_value_tolerance = 1e-6,
     Prefix * prefix = nullptr) const;
   SolverMethod method() const {return method_;}
+  NullSpaceMethod null_space_method() const {return null_space_method_;}
   const Eigen::VectorXd & velocity_limits() const {return velocity_limits_;}
   std::string configuration_key() const;
   double last_condition_estimate() const;
@@ -70,6 +72,7 @@ private:
 
   size_t dofs_ = 0;
   SolverMethod method_ = SolverMethod::kDls;
+  NullSpaceMethod null_space_method_ = NullSpaceMethod::kGramSchmidt;
   double damping_ = 0.05;
   Eigen::VectorXd weights_;
   Eigen::VectorXd velocity_limits_;
@@ -79,5 +82,11 @@ private:
   mutable bool last_metric_singular_ = false;
   mutable double last_condition_estimate_ = 0.0;
 };
+
+// gram_schmidt, qr, svd or basis. Returns false and keeps method if the name is unknown.
+bool parse_null_space_method(const std::string & name, NullSpaceMethod & method);
+// Same, for a start-up parameter: throws std::invalid_argument if the name is unknown.
+NullSpaceMethod checked_null_space_method(const std::string & name);
+const char * null_space_method_name(NullSpaceMethod method);
 
 }  // namespace task_priority_kinematic_control

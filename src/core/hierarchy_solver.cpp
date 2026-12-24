@@ -46,7 +46,85 @@ Eigen::Index orthonormalize(Matrix & matrix, double tolerance)
   return limit;
 }
 
+// Same result as orthonormalize() with other decompositions of the same matrix.
+template<class Matrix>
+Eigen::Index orthonormalize_qr(Matrix & matrix, double tolerance)
+{
+  const Eigen::ColPivHouseholderQR<Matrix> qr(matrix);
+  const Eigen::Index limit = std::min(matrix.rows(), matrix.cols());
+  Eigen::Index rank = 0;
+  while (rank < limit && std::abs(qr.matrixQR()(rank, rank)) > tolerance) {++rank;}
+  matrix.setIdentity(matrix.rows(), rank);
+  matrix.applyOnTheLeft(qr.householderQ().setLength(rank));
+  return rank;
+}
+
+template<class Matrix>
+Eigen::Index orthonormalize_svd(Matrix & matrix, double tolerance)
+{
+  const Eigen::JacobiSVD<Matrix> svd(matrix, Eigen::ComputeThinU);
+  const Eigen::Index rank = (svd.singularValues().array() > tolerance).count();
+  matrix = svd.matrixU().leftCols(rank);
+  return rank;
+}
+
+// Removes from an orthonormal basis, one direction per row, those that a task uses. reduced is
+// the transposed task Jacobian in that basis and is overwritten. A pivoted Householder QR of it,
+// applied to the basis at the same time, moves the used directions to the first rows.
+template<class Matrix>
+void shrink_basis(Matrix & basis_t, Matrix & reduced, double tolerance)
+{
+  const Eigen::Index free = basis_t.rows();
+  const Eigen::Index limit = std::min(free, reduced.cols());
+  Eigen::Index rank = 0;
+  for (; rank < limit; ++rank) {
+    const Eigen::Index left = free - rank;
+    Eigen::Index pivot = 0;
+    const double largest =
+      reduced.bottomRightCorner(left, reduced.cols() - rank).colwise().squaredNorm().maxCoeff(&pivot);
+    if (!(std::sqrt(largest) > tolerance)) {break;}
+    if (pivot) {reduced.col(rank).swap(reduced.col(rank + pivot));}
+    auto reflector = reduced.col(rank).tail(left);
+    double tau, beta;
+    reflector.makeHouseholderInPlace(tau, beta);
+    reflector(0) = 1.0;
+    const auto reflect = [&](auto && column) {column -= tau * reflector.dot(column) * reflector;};
+    for (Eigen::Index col = rank + 1; col < reduced.cols(); ++col) {reflect(reduced.col(col).tail(left));}
+    for (Eigen::Index dof = 0; dof < basis_t.cols(); ++dof) {reflect(basis_t.col(dof).tail(left));}
+  }
+  if (rank) {basis_t = basis_t.bottomRows(free - rank).eval();}
+}
+
 }  // namespace
+
+bool parse_null_space_method(const std::string & name, NullSpaceMethod & method)
+{
+  for (const auto known : {NullSpaceMethod::kGramSchmidt, NullSpaceMethod::kQr,
+      NullSpaceMethod::kSvd, NullSpaceMethod::kBasis})
+  {
+    if (name == null_space_method_name(known)) {method = known; return true;}
+  }
+  return false;
+}
+
+NullSpaceMethod checked_null_space_method(const std::string & name)
+{
+  NullSpaceMethod method;
+  if (!parse_null_space_method(name, method)) {
+    throw std::invalid_argument("null_space_method must be gram_schmidt, qr, svd or basis");
+  }
+  return method;
+}
+
+const char * null_space_method_name(NullSpaceMethod method)
+{
+  switch (method) {
+    case NullSpaceMethod::kQr: return "qr";
+    case NullSpaceMethod::kSvd: return "svd";
+    case NullSpaceMethod::kBasis: return "basis";
+    default: return "gram_schmidt";
+  }
+}
 
 void HierarchySolver::configure(size_t dofs)
 {
@@ -64,7 +142,8 @@ std::string HierarchySolver::configuration_key() const
 {
   std::ostringstream out;
   out << std::setprecision(17) << dofs_ << ':' << static_cast<int>(method_) << ':' << damping_
-      << ':' << weights_.transpose() << ':' << velocity_limits_.transpose();
+      << ':' << weights_.transpose() << ':' << velocity_limits_.transpose()
+      << ':' << null_space_method_name(null_space_method_);
   return out.str();
 }
 
@@ -95,6 +174,8 @@ void HierarchySolver::solve_into(const std::vector<TaskComputation> & tasks, Who
 // N is kept transposed for the same reason. It must not be read as if it were symmetric:
 // close to a singularity it is so only to about 1e-12, enough for a later task to take that
 // difference for a direction it can use.
+// With an orthonormal basis Z of the null space, N = Z Z^T, and projector_t holds Z^T instead:
+// fewer rows after every task, and none when no freedom is left.
 template<int Size>
 void HierarchySolver::solve_sized(const std::vector<TaskComputation> & tasks, WholeBodyCommand & out,
   Diagnostic * diagnostic, double singular_value_tolerance, Prefix * prefix) const
@@ -104,11 +185,20 @@ void HierarchySolver::solve_sized(const std::vector<TaskComputation> & tasks, Wh
   const auto dofs = static_cast<Eigen::Index>(dofs_);
   auto & velocity = out.generalized_velocity;
   velocity.setZero(dofs);
+  const bool basis = null_space_method_ == NullSpaceMethod::kBasis;
   Matrix projector_t = Matrix::Identity(dofs, dofs);
+  const auto full_projector = [&]() -> Eigen::MatrixXd {
+      if (basis) {return projector_t.transpose() * projector_t;}
+      return projector_t.transpose();
+    };
 
   if (prefix && prefix->locked_leading_dofs) {
     if (prefix->locked_leading_dofs > dofs_) {throw std::invalid_argument("Invalid locked DOFs");}
-    projector_t.diagonal().head(prefix->locked_leading_dofs).setZero();
+    if (basis) {
+      projector_t = projector_t.bottomRows(dofs - prefix->locked_leading_dofs).eval();
+    } else {
+      projector_t.diagonal().head(prefix->locked_leading_dofs).setZero();
+    }
   }
   if (diagnostic) {
     *diagnostic = Diagnostic{};
@@ -120,23 +210,23 @@ void HierarchySolver::solve_sized(const std::vector<TaskComputation> & tasks, Wh
     };
   const auto capture_prefix = [&] {
       prefix->particular = velocity;
-      if (!prefix->scales.size()) {prefix->projector = projector_t.transpose(); return;}
-      if (prefix->scales.size() != projector_t.rows() || !prefix->scales.allFinite() ||
+      if (!prefix->scales.size()) {prefix->projector = full_projector(); return;}
+      if (prefix->scales.size() != dofs || !prefix->scales.allFinite() ||
         (prefix->scales.array() <= 0).any()) {throw std::invalid_argument("Invalid tangent coordinate scales");}
-      Eigen::JacobiSVD<Eigen::MatrixXd> svd(projector_t.transpose(), Eigen::ComputeFullU);
+      Eigen::JacobiSVD<Eigen::MatrixXd> svd(full_projector(), Eigen::ComputeFullU);
       const Eigen::Index free = (svd.singularValues().array() > 0.5).count();
       prefix->rank = dofs_ - prefix->locked_leading_dofs - free;
       const Eigen::MatrixXd scaled = prefix->scales.cwiseInverse().asDiagonal() * svd.matrixU().leftCols(free);
-      prefix->basis.resize(projector_t.rows(), free);
+      prefix->basis.resize(dofs, free);
       if (free) {
-        prefix->basis = scaled.householderQr().householderQ() * Eigen::MatrixXd::Identity(projector_t.rows(), free);
+        prefix->basis = scaled.householderQr().householderQ() * Eigen::MatrixXd::Identity(dofs, free);
       }
     };
 
   const bool damped = method_ == SolverMethod::kDls;
   Vector inverse_weights = Vector::Ones(dofs);
   if (weights_.size() == dofs) {inverse_weights = weights_.cwiseMax(1e-6).cwiseInverse();}
-  Matrix projected(dofs, 0), weighted(dofs, 0), metric, image;
+  Matrix projected(dofs, 0), weighted(dofs, 0), metric, image, reduced;
   Vector residual, delta(dofs);
   // True once the previous tasks use every degree of freedom.
   bool exhausted = false;
@@ -153,7 +243,7 @@ void HierarchySolver::solve_sized(const std::vector<TaskComputation> & tasks, Wh
     }
     if (rows == 0 || dofs == 0) {continue;}
     if (diagnostic) {
-      const Eigen::MatrixXd augmented = task.jacobian * projector_t.transpose();
+      const Eigen::MatrixXd augmented = task.jacobian * full_projector();
       if (!augmented.allFinite()) {fail(index, "Nonfinite projected Jacobian"); continue;}
       diagnose(task, augmented, index, singular_value_tolerance, *diagnostic);
     } else if (exhausted && damped) {
@@ -165,7 +255,7 @@ void HierarchySolver::solve_sized(const std::vector<TaskComputation> & tasks, Wh
 
     // Rows without any entry (inactive set-based constraints) neither move nor restrict the robot.
     Eigen::Index count = 0;
-    projected.resize(dofs, rows);
+    projected.resize(projector_t.rows(), rows);
     residual.resize(rows);
     for (Eigen::Index row = 0; row < rows; ++row) {
       auto column = projected.col(count);
@@ -187,8 +277,12 @@ void HierarchySolver::solve_sized(const std::vector<TaskComputation> & tasks, Wh
       last_condition_estimate_ = 0.0;
       continue;
     }
-    projected.conservativeResize(dofs, count);
+    projected.conservativeResize(Eigen::NoChange, count);
     residual.conservativeResize(count);
+    if (basis) {
+      reduced = projected;
+      projected = projector_t.transpose().lazyProduct(reduced);
+    }
 
     if (damped) {
       weighted.resize(dofs, count);
@@ -213,31 +307,39 @@ void HierarchySolver::solve_sized(const std::vector<TaskComputation> & tasks, Wh
       if (!inverse.allFinite()) {fail(index, "Task inverse failed"); continue;}
       delta = inverse * residual;
     }
+    if (basis) {delta = projector_t.lazyProduct(delta).eval();}
     delta = projector_t.transpose().lazyProduct(delta).eval();
     if (!delta.allFinite()) {fail(index, "Nonfinite solver increment"); continue;}
     velocity += delta;
     if (!velocity.allFinite()) {
       fail(index, "Nonfinite solution");
       velocity.setZero();
-      projector_t.setIdentity();
+      projector_t.setIdentity(dofs, dofs);
       exhausted = false;
       continue;
     }
 
     const double tolerance = static_cast<double>(std::max(rows, dofs)) *
       std::numeric_limits<double>::epsilon() * task.jacobian.norm();
-    const Eigen::Index rank = orthonormalize(projected, tolerance);
-    image.noalias() = projector_t.transpose().lazyProduct(projected.leftCols(rank));
-    for (Eigen::Index col = 0; col < rank; ++col) {
-      for (Eigen::Index dof = 0; dof < dofs; ++dof) {
-        projector_t.col(dof) -= image(dof, col) * projected.col(col);
+    if (basis) {
+      shrink_basis(projector_t, reduced, tolerance);
+    } else {
+      const Eigen::Index rank =
+        null_space_method_ == NullSpaceMethod::kQr ? orthonormalize_qr(projected, tolerance) :
+        null_space_method_ == NullSpaceMethod::kSvd ? orthonormalize_svd(projected, tolerance) :
+        orthonormalize(projected, tolerance);
+      image.noalias() = projector_t.transpose().lazyProduct(projected.leftCols(rank));
+      for (Eigen::Index col = 0; col < rank; ++col) {
+        for (Eigen::Index dof = 0; dof < dofs; ++dof) {
+          projector_t.col(dof) -= image(dof, col) * projected.col(col);
+        }
       }
     }
     if (!projector_t.allFinite()) {
       fail(index, "Nonfinite nullspace");
-      projector_t.setIdentity();
+      projector_t.setIdentity(dofs, dofs);
     }
-    exhausted = projector_t.cwiseAbs().maxCoeff() < 1e-10;
+    exhausted = projector_t.rows() == 0 || projector_t.cwiseAbs().maxCoeff() < 1e-10;
   }
 
   if (prefix && prefix->before_task == tasks.size()) {capture_prefix();}

@@ -12,6 +12,16 @@
 namespace task_priority_kinematic_control
 {
 
+// How the hierarchy solver keeps the null space of the previous tasks. All of them span the same
+// space and use the same rank tolerance.
+enum class NullSpaceMethod
+{
+  kGramSchmidt,  // Projector, updated with a pivoted Gram-Schmidt of the projected Jacobian
+  kQr,           // Projector, updated with a column-pivoted Householder QR
+  kSvd,          // Projector, updated with a Jacobi SVD
+  kBasis         // Orthonormal basis, which loses the directions that each task uses
+};
+
 enum class SolverMethod
 {
   kDls,
