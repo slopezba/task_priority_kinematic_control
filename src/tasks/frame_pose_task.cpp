@@ -22,6 +22,7 @@ void FramePoseTask::configure(
   frame_id_ = get_string_param(parameters, "frame_id", context.model->base_frame());
   if (frame_id_.empty()) {frame_id_ = context.model->base_frame();}
   validate_single_arm_frame(frame_id_);
+  base_jacobian_ = base_jacobian_for_model(*context.model);
   configure_offset(parameters, frame_id_, frame_id_ != context.model->base_frame());
   activation_.setOnes();
   const auto mask = parameters.find("activation");
@@ -51,38 +52,40 @@ void FramePoseTask::configure(
   }
 }
 
-TaskComputation FramePoseTask::update(
+void FramePoseTask::update_into(
   const WholeBodyState & state,
-  const KinematicsBackend & backend)
+  const KinematicsBackend & backend, TaskComputation & computation)
 {
-  TaskComputation computation;
+  computation.restart();
   computation.active = enabled_;
   if (!enabled_) {
     computation.status_message = "disabled";
-    return computation;
+    computation.clear_rows();
+    return;
   }
 
-  Eigen::Isometry3d current_pose = Eigen::Isometry3d::Identity();
-  Eigen::MatrixXd jacobian;
-
+  auto & current_pose = frame_.pose;
+  auto & jacobian = frame_.jacobian;
   if (frame_id_ == context_.model->base_frame()) {
     current_pose = base_pose_from_state(state);
-    jacobian = base_jacobian_for_model(*context_.model);
+    jacobian = base_jacobian_;
   } else {
-    FrameState frame = backend.get_frame_state(frame_id_);
+    if (!backend.read_frame_state(frame_id_, frame_)) {
+      throw std::runtime_error("Requested frame is not available: " + frame_id_);
+    }
     std::string offset_message;
-    if (!apply_controlled_offset(frame, offset_message)) {
+    if (!apply_controlled_offset(frame_, offset_message)) {
       computation.active = false;
       computation.status_message = offset_message;
-      return computation;
+      computation.clear_rows();
+      return;
     }
-    current_pose = frame.pose;
-    jacobian = frame.jacobian;
   }
   if (!current_pose.matrix().allFinite()) {
     computation.active = false;
     computation.status_message = "frame pose unavailable";
-    return computation;
+    computation.clear_rows();
+    return;
   }
   computation.has_frame_pose = true;
   computation.frame_id = frame_id_;
@@ -95,7 +98,8 @@ TaskComputation FramePoseTask::update(
     if (std::abs(cp) < 1e-4) {
       computation.active = false;
       computation.status_message = "roll/pitch singularity";
-      return computation;
+      computation.clear_rows();
+      return;
     }
     Eigen::Matrix<double, 2, 3> tilt_map;
     tilt_map << std::cos(yaw) / cp, std::sin(yaw) / cp, 0,
@@ -133,9 +137,9 @@ TaskComputation FramePoseTask::update(
       computation.error(i) = std::atan2(std::sin(computation.error(i)), std::cos(computation.error(i)));
     }
     computation.desired_velocity = velocity + gains_.segment<2>(3).cwiseProduct(computation.error);
-    computation.jacobian = tilt_map * jacobian.bottomRows(3);
+    computation.jacobian.noalias() = tilt_map * jacobian.bottomRows<3>();
     computation.status_message = allow_roll_pitch_ ? "tilt permitted" : "leveling";
-    return computation;
+    return;
   }
   update_pose_target(current_pose, computation, activation_);
 
@@ -162,7 +166,10 @@ TaskComputation FramePoseTask::update(
   if (rows == 0) {
     computation.active = false;
     computation.status_message = "no active axes";
-    return computation;
+    computation.jacobian.resize(0, 0);
+    computation.desired_velocity.resize(0);
+    computation.error.resize(0);
+    return;
   }
   // Remove inactive rows so they leave degrees of freedom to lower priorities.
   computation.error.resize(rows);
@@ -177,7 +184,6 @@ TaskComputation FramePoseTask::update(
     ++row;
   }
   computation.status_message = "tracking";
-  return computation;
 }
 
 bool FramePoseTask::set_gain(const std::vector<double> & gain, std::string & message)

@@ -126,6 +126,7 @@ void KDLKinematicsBackend::configure(
       continue;
     }
   }
+  build_tree();
   const auto log_arm_chain = [this](const char * arm, const std::string & tip) {
       const auto chain = chains_.find(tip);
       if (chain == chains_.end()) {
@@ -143,27 +144,123 @@ void KDLKinematicsBackend::configure(
   }
 }
 
+void KDLKinematicsBackend::build_tree()
+{
+  updated_ = false;
+  tree_joints_.clear();
+  std::vector<const std::string *> names(chains_.size());
+  std::vector<const ChainData *> chains(chains_.size());
+  for (const auto & [name, chain] : chains_) {
+    names[chain.cache_index - 1] = &name;
+    chains[chain.cache_index - 1] = &chain;
+  }
+  // Shortest chains first, so that every frame comes after the one it extends.
+  std::vector<size_t> order(chains.size());
+  for (size_t i = 0; i < order.size(); ++i) {order[i] = i;}
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      const auto na = chains[a]->chain.getNrOfSegments(), nb = chains[b]->chain.getNrOfSegments();
+      return na != nb ? na < nb : a < b;
+    });
+  tree_frames_.clear();
+  tree_frames_.reserve(chains.size());
+  std::unordered_map<std::string, int> position;
+  const auto segments = tree_.getSegments();
+  for (const size_t index : order) {
+    TreeFrame frame;
+    const auto & chain = chains[index]->chain;
+    const auto count = chain.getNrOfSegments();
+    const auto element = segments.find(*names[index]);
+    const std::string parent = element == segments.end() || element->second.parent == segments.end() ?
+      std::string{} : GetTreeElementParent(element->second)->first;
+    const auto found = position.find(parent);
+    const bool extends_base = parent == model_.base_frame() && count == 1;
+    const bool extends_frame = found != position.end() && !tree_frames_[found->second].standalone &&
+      chains_.at(parent).chain.getNrOfSegments() + 1 == count;
+    if (count > 0 && chain.getSegment(count - 1).getName() == *names[index] && (extends_base || extends_frame)) {
+      if (extends_frame) {
+        frame.parent = found->second;
+        frame.joints = tree_frames_[found->second].joints;
+      }
+      frame.segment = chain.getSegment(count - 1);
+      const auto & joint = frame.segment.getJoint();
+      if (joint.getType() != KDL::Joint::None) {
+        TreeJoint added;
+        added.position = chains[index]->joint_indices.back();
+        added.revolute = is_revolute(joint.getType());
+        added.prismatic = is_prismatic(joint.getType());
+        frame.joint = static_cast<int>(tree_joints_.size());
+        tree_joints_.push_back(added);
+        frame.joints.push_back(frame.joint);
+      }
+    } else {
+      frame.standalone = true;
+    }
+    position.emplace(*names[index], static_cast<int>(tree_frames_.size()));
+    tree_frames_.push_back(std::move(frame));
+  }
+  // From here on a chain names its frame by position in this order.
+  for (auto & [name, chain] : chains_) {chain.cache_index = static_cast<size_t>(position.at(name)) + 1;}
+}
+
 void KDLKinematicsBackend::update(const WholeBodyState & state)
 {
   planning_ = false;
   last_state_ = state;
-  cached_frames_.clear();
-  FrameState base_state;
-  base_state.pose = base_pose_from_state(state);
-  base_state.jacobian = Eigen::MatrixXd::Zero(6, model_.total_dofs());
-  Eigen::Matrix<double, 6, 6> base_jacobian = Eigen::Matrix<double, 6, 6>::Zero();
-  base_jacobian.topLeftCorner<3, 3>() = Eigen::Matrix3d::Identity();
-  base_jacobian.bottomRightCorner<3, 3>() = Eigen::Matrix3d::Identity();
-  for (size_t i = 0; i < model_.active_base_dofs().size(); ++i) {
-    const int dof = model_.active_base_dofs()[i];
-    if (dof >= 0 && dof < 6) {
-      base_state.jacobian.col(static_cast<Eigen::Index>(i)) = base_jacobian.col(dof);
+  base_pose_ = base_pose_from_state(state);
+  for (auto & frame : tree_frames_) {
+    if (frame.standalone) {continue;}
+    const KDL::Frame root = frame.parent < 0 ? KDL::Frame::Identity() :
+      tree_frames_[static_cast<size_t>(frame.parent)].from_base;
+    const auto & segment = frame.segment;
+    double value = 0.0;
+    if (frame.joint >= 0) {
+      auto & joint = tree_joints_[static_cast<size_t>(frame.joint)];
+      if (joint.position >= 0 && joint.position < state.joint_positions.size()) {
+        value = state.joint_positions(joint.position);
+      }
+      const Eigen::Isometry3d base_to_root = to_isometry(root);
+      joint.origin = state.base_position + base_pose_.linear() *
+        (base_to_root * to_eigen(segment.getJoint().JointOrigin()));
+      joint.axis = base_pose_.linear() *
+        (base_to_root.linear() * to_eigen(segment.getJoint().JointAxis())).normalized();
     }
+    frame.from_base = root * segment.pose(value);
+    frame.pose = base_pose_ * to_isometry(frame.from_base);
   }
-  cached_frames_.emplace(model_.base_frame(), base_state);
-  for (const auto & entry : chains_) {
-    const std::string & frame_id = entry.first;
-    cached_frames_.emplace(frame_id, compute_chain_frame_state(frame_id, entry.second, state));
+  updated_ = true;
+}
+
+// Jacobians are only built for the frames somebody asks for, straight into the output.
+void KDLKinematicsBackend::write_frame_state(const ChainData * chain, FrameState & out) const
+{
+  const TreeFrame * frame = chain ? &tree_frames_[chain->cache_index - 1] : nullptr;
+  if (frame && frame->standalone) {
+    out = compute_chain_frame_state({}, *chain, last_state_);
+    return;
+  }
+  out.pose = frame ? frame->pose : base_pose_;
+  out.jacobian.setZero(6, static_cast<Eigen::Index>(model_.total_dofs()));
+  const Eigen::Vector3d tip = out.pose.translation();
+  const Eigen::Vector3d arm = tip - last_state_.base_position;
+  const auto & axes = model_.active_base_dofs();
+  for (size_t i = 0; i < axes.size(); ++i) {
+    const int dof = axes[i];
+    if (dof < 0 || dof > 5) {continue;}
+    auto column = out.jacobian.col(static_cast<Eigen::Index>(i));
+    column(dof) = 1.0;
+    if (frame && dof >= 3) {column.head<3>() = Eigen::Vector3d::Unit(dof - 3).cross(arm);}
+  }
+  if (!frame) {return;}
+  for (const int index : frame->joints) {
+    const auto & joint = tree_joints_[static_cast<size_t>(index)];
+    if (joint.position < 0) {continue;}
+    auto column = out.jacobian.col(static_cast<Eigen::Index>(model_.base_dofs()) + joint.position);
+    if (joint.revolute) {
+      column.head<3>() = joint.axis.cross(tip - joint.origin);
+      column.tail<3>() = joint.axis;
+    } else if (joint.prismatic) {
+      column.head<3>() = joint.axis;
+    }
   }
 }
 
@@ -276,11 +373,11 @@ FrameState KDLKinematicsBackend::get_frame_state(const std::string & frame_id) c
     if (read_frame_state(frame_id, out)) {return out;}
     throw std::runtime_error("Requested frame is not available in the KDL model: " + frame_id);
   }
-  const auto it = cached_frames_.find(frame_id);
-  if (it == cached_frames_.end()) {
+  FrameState out;
+  if (!read_frame_state(frame_id, out)) {
     throw std::runtime_error("Requested frame is not available in the KDL backend cache: " + frame_id);
   }
-  return it->second;
+  return out;
 }
 
 bool KDLKinematicsBackend::read_frame_state(const std::string & frame_id, FrameState & out) const
@@ -292,10 +389,11 @@ bool KDLKinematicsBackend::read_frame_state(const std::string & frame_id, FrameS
     out.jacobian = planning_linearize_ ? frame->jacobian : planning_zero_;
     return true;
   }
-  const auto it = cached_frames_.find(frame_id);
-  if (it == cached_frames_.end()) {return false;}
-  out.pose = it->second.pose;
-  out.jacobian = it->second.jacobian;
+  if (!updated_) {return false;}
+  if (frame_id == model_.base_frame()) {write_frame_state(nullptr, out); return true;}
+  const auto it = chains_.find(frame_id);
+  if (it == chains_.end()) {return false;}
+  write_frame_state(&it->second, out);
   return true;
 }
 

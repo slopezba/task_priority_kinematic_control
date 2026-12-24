@@ -19,7 +19,10 @@ public:
 
   TaskComputation update(
     const WholeBodyState & state,
-    const KinematicsBackend & backend) override;
+    const KinematicsBackend & backend) override
+  {TaskComputation out; update_into(state, backend, out); return out;}
+  void update_into(
+    const WholeBodyState & state, const KinematicsBackend & backend, TaskComputation & out) override;
 
   bool set_joint_target(const std::vector<double> & target, std::string & message) override;
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
@@ -33,6 +36,7 @@ public:
 
 private:
   std::vector<std::string> joint_names_;
+  std::vector<int> joint_indices_;  // Of joint_names_ in the model; -1 when unknown
   Eigen::VectorXd target_;
   Eigen::VectorXd gains_;
   std::vector<bool> joint_activation_;

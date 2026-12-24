@@ -258,7 +258,8 @@ TaskComputation FacingTaskCommon::compute_update(const KinematicsBackend & backe
     return computation;
   }
 
-  FrameState left, right;
+  auto & left = left_state_;
+  auto & right = right_state_;
   if (!side_state(backend, Side::Left, left, computation.status_message) ||
     !side_state(backend, Side::Right, right, computation.status_message))
   {

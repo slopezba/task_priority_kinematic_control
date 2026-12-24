@@ -16,7 +16,7 @@ void apply_tool_offset(FrameState & frame, const Eigen::Isometry3d & offset)
     p.z(), 0.0, -p.x(),
     -p.y(), p.x(), 0.0;
   if (frame.jacobian.rows() >= 6) {
-    frame.jacobian.topRows(3) -= skew * frame.jacobian.bottomRows(3);
+    frame.jacobian.topRows<3>().noalias() -= skew * frame.jacobian.middleRows<3>(3);
   }
   frame.pose = frame.pose * offset;
 }

@@ -62,6 +62,25 @@ struct TaskComputation
   bool has_frame_pose = false;
   std::string frame_id;
   std::string status_message;
+
+  // Default values for everything but the rows, whose storage is reused by the next ones.
+  void restart()
+  {
+    structural_zero_rows = false;
+    has_updated_target = false;
+    updated_target = geometry_msgs::msg::Pose();
+    frame_pose.setIdentity();
+    active = stop_arm_motion = has_frame_pose = false;
+    frame_id.clear();
+    status_message.clear();
+  }
+  void clear_rows()
+  {
+    jacobian.resize(0, 0);
+    desired_velocity.resize(0);
+    error.resize(0);
+    feedforward.resize(0);
+  }
 };
 
 struct JointTrajectoryTaskStatus

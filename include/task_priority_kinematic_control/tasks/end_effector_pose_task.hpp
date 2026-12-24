@@ -20,12 +20,16 @@ public:
 
   TaskComputation update(
     const WholeBodyState & state,
-    const KinematicsBackend & backend) override;
+    const KinematicsBackend & backend) override
+  {TaskComputation out; update_into(state, backend, out); return out;}
+  void update_into(
+    const WholeBodyState & state, const KinematicsBackend & backend, TaskComputation & out) override;
 
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
 
 private:
   std::string frame_id_;
+  FrameState frame_;  // Reused every cycle
   Eigen::Matrix<double, 6, 1> gains_ = Eigen::Matrix<double, 6, 1>::Ones();
 };
 

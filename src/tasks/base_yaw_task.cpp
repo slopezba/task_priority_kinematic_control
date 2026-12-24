@@ -43,18 +43,19 @@ void BaseYawTask::configure(
   gain_ = get_double_param(parameters, "gain_scalar", 1.0);
 }
 
-TaskComputation BaseYawTask::update(
+void BaseYawTask::update_into(
   const WholeBodyState & state,
-  const KinematicsBackend &)
+  const KinematicsBackend &, TaskComputation & computation)
 {
-  TaskComputation computation;
+  computation.restart();
   computation.active = enabled_ && state.navigation_valid && context_.model->base_dofs() > 0;
   if (!computation.active) {
     computation.status_message = enabled_ ? "waiting_for_navigation" : "disabled";
-    return computation;
+    computation.clear_rows();
+    return;
   }
 
-  computation.jacobian = Eigen::MatrixXd::Zero(1, context_.model->total_dofs());
+  computation.jacobian.setZero(1, static_cast<Eigen::Index>(context_.model->total_dofs()));
   computation.has_frame_pose = true;
   computation.frame_id = context_.model->base_frame();
   computation.frame_pose = base_pose_from_state(state);
@@ -64,10 +65,9 @@ TaskComputation BaseYawTask::update(
       computation.jacobian(0, i) = 1.0;
     }
   }
-  computation.error = Eigen::VectorXd::Constant(1, wrap_angle(target_yaw_ - state.base_rpy.z()));
-  computation.desired_velocity = Eigen::VectorXd::Constant(1, gain_ * computation.error(0));
+  computation.error.setConstant(1, wrap_angle(target_yaw_ - state.base_rpy.z()));
+  computation.desired_velocity.setConstant(1, gain_ * computation.error(0));
   computation.status_message = "tracking";
-  return computation;
 }
 
 bool BaseYawTask::set_gain_scalar(double gain, std::string & message)

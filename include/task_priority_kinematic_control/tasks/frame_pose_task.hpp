@@ -19,7 +19,10 @@ public:
 
   TaskComputation update(
     const WholeBodyState & state,
-    const KinematicsBackend & backend) override;
+    const KinematicsBackend & backend) override
+  {TaskComputation out; update_into(state, backend, out); return out;}
+  void update_into(
+    const WholeBodyState & state, const KinematicsBackend & backend, TaskComputation & out) override;
 
   bool set_gain(const std::vector<double> & gain, std::string & message) override;
   bool roll_pitch_control() const {return roll_pitch_control_;}
@@ -31,6 +34,8 @@ public:
 
 private:
   std::string frame_id_;
+  FrameState frame_;  // Reused every cycle
+  Eigen::MatrixXd base_jacobian_;
   PoseVelocity activation_ = PoseVelocity::Ones();
   bool roll_pitch_control_ = false;
   bool allow_roll_pitch_ = false;

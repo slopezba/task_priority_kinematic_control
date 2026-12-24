@@ -4,7 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <sstream>
+#include <cstdio>
 #include <stdexcept>
 
 namespace task_priority_kinematic_control
@@ -55,11 +55,9 @@ bool check_gain(const std::vector<double> & gain, size_t size, std::string & mes
 
 std::string fixed(double value)
 {
-  std::ostringstream out;
-  out.setf(std::ios::fixed);
-  out.precision(3);
-  out << value;
-  return out.str();
+  char text[32];
+  const int length = std::snprintf(text, sizeof(text), "%.3f", value);
+  return length > 0 && length < static_cast<int>(sizeof(text)) ? std::string(text) : std::to_string(value);
 }
 
 // Sizes the rows of a set-based task: fixed, zero while inactive.

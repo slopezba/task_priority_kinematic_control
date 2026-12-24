@@ -88,6 +88,30 @@ private:
     const ChainData & chain,
     const WholeBodyState & state) const;
 
+  // The chain of most frames is the chain of another frame plus one segment, so a single
+  // pass over the tree places them all.
+  struct TreeFrame
+  {
+    int parent = -1;  // -1: starts at the base frame
+    KDL::Segment segment;  // The added segment
+    int joint = -1;  // Moving joint of the added segment, index in tree_joints_
+    std::vector<int> joints;  // Moving joints between the base and the frame
+    bool standalone = false;  // Not an extension of another frame: evaluated on its own
+    KDL::Frame from_base;
+    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+  };
+  struct TreeJoint
+  {
+    int position = -1;  // Index in WholeBodyState::joint_positions
+    bool revolute = false;
+    bool prismatic = false;
+    Eigen::Vector3d origin = Eigen::Vector3d::Zero();  // World
+    Eigen::Vector3d axis = Eigen::Vector3d::Zero();    // World
+  };
+  void build_tree();
+  // A null chain is the base frame.
+  void write_frame_state(const ChainData * chain, FrameState & out) const;
+
   WholeBodyModel model_;
   rclcpp::Logger logger_ = rclcpp::get_logger("KDLKinematicsBackend");
   WholeBodyState last_state_;
@@ -95,7 +119,10 @@ private:
   std::vector<JointMetadata> joint_metadata_;
   std::unordered_map<std::string, ChainData> chains_;
   std::unordered_map<std::string, std::string> joint_child_frames_;
-  std::unordered_map<std::string, FrameState> cached_frames_;
+  std::vector<TreeFrame> tree_frames_;
+  std::vector<TreeJoint> tree_joints_;
+  Eigen::Isometry3d base_pose_ = Eigen::Isometry3d::Identity();
+  bool updated_ = false;
   std::vector<CollisionCapsule> collision_capsules_;
   mutable std::vector<PlanningKnot> planning_knots_;
   size_t planning_index_ = 0;

@@ -159,6 +159,7 @@ private:
   void clear_computation_status();
   void capture_roll_distance(const Measurement & measured);
   void restore_goal_reference();
+  FrameState left_state_, right_state_;  // Reused every cycle
   bool last_active_ = false;
   std::string last_status_message_;
   std::vector<double> last_error_;

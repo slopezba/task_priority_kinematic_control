@@ -17,7 +17,10 @@ public:
 
   TaskComputation update(
     const WholeBodyState & state,
-    const KinematicsBackend & backend) override;
+    const KinematicsBackend & backend) override
+  {TaskComputation out; update_into(state, backend, out); return out;}
+  void update_into(
+    const WholeBodyState & state, const KinematicsBackend & backend, TaskComputation & out) override;
 
   bool set_gain_scalar(double gain, std::string & message) override;
 

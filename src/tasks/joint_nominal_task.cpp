@@ -55,6 +55,8 @@ void JointNominalTask::configure(
   configure_common(id, plugin_name, parameters, context);
   joint_names_ = get_string_array_param(parameters, "joint_names", context.model->all_joint_names());
   validate_single_arm_joints(joint_names_);
+  joint_indices_.clear();
+  for (const auto & name : joint_names_) {joint_indices_.push_back(context.model->joint_index(name));}
   const auto target = get_double_array_param(parameters, "target", std::vector<double>(joint_names_.size(), 0.0));
   const auto gains = get_double_array_param(parameters, "gain", std::vector<double>(joint_names_.size(), 0.3));
   joint_activation_ = activation_values_from_parameters(parameters, joint_names_.size());
@@ -75,54 +77,50 @@ void JointNominalTask::configure(
   }
 }
 
-TaskComputation JointNominalTask::update(
+void JointNominalTask::update_into(
   const WholeBodyState & state,
-  const KinematicsBackend &)
+  const KinematicsBackend &, TaskComputation & computation)
 {
-  TaskComputation computation;
+  computation.restart();
   computation.active = enabled_ && state.joint_positions.size() > 0;
   if (!computation.active) {
     computation.status_message = enabled_ ? "waiting_for_joints" : "disabled";
-    return computation;
+    computation.clear_rows();
+    return;
   }
 
-  std::vector<size_t> active_rows;
-  active_rows.reserve(joint_names_.size());
-  for (size_t i = 0; i < joint_activation_.size(); ++i) {
-    if (joint_activation_[i]) {
-      active_rows.push_back(i);
-    }
-  }
-
-  if (active_rows.empty()) {
+  const auto active_rows = std::count(joint_activation_.begin(), joint_activation_.end(), true);
+  if (active_rows == 0) {
     computation.active = false;
     computation.status_message = "no_active_joints";
-    return computation;
+    computation.clear_rows();
+    return;
   }
 
-  computation.jacobian = Eigen::MatrixXd::Zero(active_rows.size(), context_.model->total_dofs());
+  computation.jacobian.setZero(active_rows, static_cast<Eigen::Index>(context_.model->total_dofs()));
   if (std::chrono::duration<double>(steady_now() - command_time_).count() > command_timeout_) {
     clear_velocity();
   }
   computation.feedforward = feedforward_;
-  computation.error = Eigen::VectorXd::Zero(active_rows.size());
-  computation.desired_velocity = Eigen::VectorXd::Zero(active_rows.size());
-  for (size_t row = 0; row < active_rows.size(); ++row) {
-    const size_t joint_row = active_rows[row];
-    const int joint_idx = context_.model->joint_index(joint_names_[joint_row]);
+  computation.error.setZero(active_rows);
+  computation.desired_velocity.setZero(active_rows);
+  Eigen::Index next_row = 0;
+  for (size_t joint_row = 0; joint_row < joint_activation_.size(); ++joint_row) {
+    if (!joint_activation_[joint_row]) {continue;}
+    const Eigen::Index row = next_row++;
+    const int joint_idx = joint_indices_[joint_row];
     if (joint_idx < 0 || joint_idx >= state.joint_positions.size()) {
       continue;
     }
     const Eigen::Index col = static_cast<Eigen::Index>(context_.model->base_dofs() + joint_idx);
-    computation.jacobian(static_cast<Eigen::Index>(row), col) = 1.0;
-    computation.error(static_cast<Eigen::Index>(row)) =
+    computation.jacobian(row, col) = 1.0;
+    computation.error(row) =
       target_(static_cast<Eigen::Index>(joint_row)) - state.joint_positions(joint_idx);
-    computation.desired_velocity(static_cast<Eigen::Index>(row)) =
+    computation.desired_velocity(row) =
       feedforward_(static_cast<Eigen::Index>(joint_row)) +
-      gains_(static_cast<Eigen::Index>(joint_row)) * computation.error(static_cast<Eigen::Index>(row));
+      gains_(static_cast<Eigen::Index>(joint_row)) * computation.error(row);
   }
   computation.status_message = "tracking";
-  return computation;
 }
 
 bool JointNominalTask::set_joint_target(const std::vector<double> & target, std::string & message)
