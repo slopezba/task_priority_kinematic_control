@@ -1,5 +1,6 @@
 #pragma once
 
+#include "task_priority_kinematic_control/core/priority_inheritance_mutex.hpp"
 #include "task_priority_kinematic_control/tasks/task_base.hpp"
 
 #include <chrono>
@@ -63,7 +64,7 @@ private:
   bool hold_last_point_{true};
   std::string interpolation_method_{"linear"};
 
-  mutable std::mutex mutex_;
+  mutable PriorityInheritanceMutex mutex_;
   std::vector<Sample> samples_;
   SteadyClock::time_point start_time_;
   int64_t start_time_ros_ns_{0};

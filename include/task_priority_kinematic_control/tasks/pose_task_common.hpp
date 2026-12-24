@@ -1,5 +1,6 @@
 #pragma once
 
+#include "task_priority_kinematic_control/core/priority_inheritance_mutex.hpp"
 #include "task_priority_kinematic_control/tasks/task_base.hpp"
 #include "task_priority_kinematic_control/tasks/controlled_offset.hpp"
 #include <cstdint>
@@ -76,7 +77,7 @@ protected:
     const PoseVelocity & activation = PoseVelocity::Ones());
 
 private:
-  mutable std::mutex feedforward_mutex_;
+  mutable PriorityInheritanceMutex feedforward_mutex_;
   PoseVelocity feedforward_ = PoseVelocity::Zero();
   uint64_t feedforward_epoch_ = 0;
   bool accept_feedforward_ = false;

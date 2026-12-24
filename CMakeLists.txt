@@ -273,6 +273,11 @@ if(BUILD_TESTING)
     ament_target_dependencies(test_background_publisher rclcpp)
   endif()
 
+  ament_add_gtest(test_priority_inheritance_mutex test/test_priority_inheritance_mutex.cpp)
+  if(TARGET test_priority_inheritance_mutex)
+    target_include_directories(test_priority_inheritance_mutex PRIVATE include)
+  endif()
+
   ament_add_gtest(test_hierarchy_solver test/test_hierarchy_solver.cpp)
   if(TARGET test_hierarchy_solver)
     target_link_libraries(test_hierarchy_solver ${core_target})

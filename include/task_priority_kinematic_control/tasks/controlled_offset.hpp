@@ -1,5 +1,6 @@
 #pragma once
 
+#include "task_priority_kinematic_control/core/priority_inheritance_mutex.hpp"
 #include "task_priority_kinematic_control/core/common.hpp"
 
 #include <chrono>
@@ -42,7 +43,7 @@ private:
   void freeze_from(const ControlledOffset & other, std::optional<Clock::time_point> reference);
   bool fresh_locked(std::optional<Clock::time_point> reference = std::nullopt) const;
   Clock::time_point now() const {return clock_ ? clock_() : Clock::now();}
-  mutable std::mutex mutex_;
+  mutable PriorityInheritanceMutex mutex_;
   std::function<Clock::time_point()> clock_;
   bool supported_ = false;
   bool use_ = false;

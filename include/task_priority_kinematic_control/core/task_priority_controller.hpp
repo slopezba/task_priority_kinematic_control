@@ -1,4 +1,5 @@
 #pragma once
+#include "task_priority_kinematic_control/core/priority_inheritance_mutex.hpp"
 #include "task_priority_kinematic_control/core/posture_action.hpp"
 
 #include "task_priority_kinematic_control/core/stpik_check_io.hpp"
@@ -161,7 +162,7 @@ private:
   rcl_interfaces::msg::SetParametersResult on_parameters_set(
     const std::vector<rclcpp::Parameter> & parameters);
 
-  std::mutex task_mutex_;
+  PriorityInheritanceMutex task_mutex_;
   std::shared_ptr<WholeBodyModel> model_;
   WholeBodyState state_;
   // Kept between cycles for their memory.
@@ -222,7 +223,7 @@ private:
   std::vector<std::string> right_arm_joints_;
   std::vector<std::string> task_ids_;
   std::vector<int> active_base_dofs_;
-  std::mutex runtime_tuning_mutex_;
+  PriorityInheritanceMutex runtime_tuning_mutex_;
   std::deque<std::shared_ptr<RuntimeTuningCommand>> pending_runtime_tuning_;
   std::atomic_bool parameter_update_pending_{false};
   bool trajectory_execution_ready_{false};

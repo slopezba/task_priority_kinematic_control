@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include "pluginlib/class_list_macros.hpp"
 #include "task_priority_kinematic_control/tasks/joint_trajectory_task.hpp"
@@ -698,15 +699,11 @@ bool TaskPriorityController::apply_runtime_tuning_command(
 
 void TaskPriorityController::process_pending_runtime_tuning()
 {
-  std::deque<std::shared_ptr<RuntimeTuningCommand>> commands;
-  {
-    std::scoped_lock lock(runtime_tuning_mutex_);
-    commands.swap(pending_runtime_tuning_);
-  }
-
-  if (commands.empty()) {
-    return;
-  }
+  // An empty std::deque already requests memory, so the cycle has to leave before creating it.
+  std::unique_lock lock(runtime_tuning_mutex_);
+  if (pending_runtime_tuning_.empty()) {return;}
+  const auto commands = std::exchange(pending_runtime_tuning_, {});
+  lock.unlock();
 
   std::scoped_lock task_lock(task_mutex_);
   for (const auto & command : commands) {
