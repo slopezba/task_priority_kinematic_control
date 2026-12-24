@@ -4,7 +4,7 @@
 //   --mode library     kinematics, tasks and solver called one by one, timed separately
 //   --mode controller  the real TaskPriorityController::update(), including publishing
 //   --scenario pose    configuration file as it is
-//   --scenario facing  the facing tasks and the whole-body nominal are active too
+//   --scenario facing  the facing tasks and the whole-body nominal replace the tool poses
 //
 // It uses only interfaces that exist in every version, so versions can be compared.
 #include "task_priority_kinematic_control/core/hierarchy_solver.hpp"
@@ -163,6 +163,9 @@ tp::msg::FacingTarget facing_target()
 const std::vector<std::string> kFacing{
   "Facing_max_distance", "Facing_pointing", "Facing_roll", "Facing_distance"};
 
+// As in a bimanual approach: the facing tasks replace the tool poses and arm postures.
+const std::vector<std::string> kReplaced{"left_pose", "right_pose", "left_arm_nominal", "right_arm_nominal", "base_yaw"};
+
 int run_library(const Options & o, const std::string & urdf)
 {
   auto node = std::make_shared<rclcpp::Node>("task_priority_controller", rclcpp::NodeOptions()
@@ -212,6 +215,9 @@ int run_library(const Options & o, const std::string & urdf)
       if (!manager.set_task_enabled(id, true, message) ||
         !manager.set_task_facing_target(id, facing_target(), message))
       {throw std::runtime_error(id + ": " + message);}
+    }
+    for (const auto & id : kReplaced) {
+      if (!manager.set_task_enabled(id, false, message)) {throw std::runtime_error(id + ": " + message);}
     }
     nominal = tp::find_robot_nominal_task(manager.tasks());
   }
@@ -266,6 +272,7 @@ int run_controller(const Options & o, const std::string & urdf)
   const bool facing = o.scenario == "facing";
   if (facing) {
     for (const auto & id : kFacing) {node->set_parameter({"tasks." + id + ".enabled", true});}
+    for (const auto & id : kReplaced) {node->set_parameter({"tasks." + id + ".enabled", false});}
   }
   const auto require = [](bool ok, const char * what) {if (!ok) {throw std::runtime_error(what);}};
   require(controller->configure().label() == "inactive", "configure failed");
