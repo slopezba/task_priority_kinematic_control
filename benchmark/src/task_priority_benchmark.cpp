@@ -5,15 +5,22 @@
 //   --mode controller  the real TaskPriorityController::update(), including publishing
 //   --scenario pose    configuration file as it is
 //   --scenario facing  the facing tasks and the whole-body nominal replace the tool poses
+//   --scenario switching  goes from one to the other and back while running
+//   --arms 1           only the left arm
+//   --null-space M     gram_schmidt, qr, svd or basis, in the versions that offer them
+//   --closed-loop      (library) the commands move the robot, which follows a tool path
+//   --check            (library) also checks that no task disturbs the ones above it
 //
 // It uses only interfaces that exist in every version, so versions can be compared.
 #include "task_priority_kinematic_control/core/hierarchy_solver.hpp"
+#include "task_priority_kinematic_control/core/stpik_check.hpp"
 #include "task_priority_kinematic_control/core/task_manager.hpp"
 #include "task_priority_kinematic_control/kinematics/kdl_kinematics_backend.hpp"
 #include "task_priority_kinematic_control/msg/controller_output.hpp"
 #include "task_priority_kinematic_control/msg/facing_target.hpp"
 #include "task_priority_kinematic_control/msg/hierarchy_state.hpp"
 #include "task_priority_kinematic_control/msg/task_state.hpp"
+#include "task_priority_kinematic_control/srv/set_task_enabled.hpp"
 #include "task_priority_kinematic_control/tasks/robot_nominal_task.hpp"
 
 #include <controller_interface/controller_interface.hpp>
@@ -21,6 +28,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sura_msgs/msg/navigator.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -35,6 +43,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 // Count the memory requests of the measured thread, whoever makes them (Eigen, std, DDS).
 static thread_local uint64_t allocations = 0;
@@ -59,7 +68,9 @@ struct Options
   std::string mode = "library", scenario = "pose", urdf, config, output;
   int cycles = 5000, warmup = 500, cpu = -1, fifo = 0;
   double rate = 0.0;  // Hz; 0 runs the cycles back to back
-  bool subscribers = false;
+  bool subscribers = false, closed_loop = false, check = false;
+  int arms = 2;
+  std::string null_space;
 };
 
 Options parse(int argc, char ** argv)
@@ -69,6 +80,8 @@ Options parse(int argc, char ** argv)
     const std::string key = argv[i];
     if (key == "--ros-args") {break;}
     if (key == "--subscribers") {o.subscribers = true; continue;}
+    if (key == "--closed-loop") {o.closed_loop = true; continue;}
+    if (key == "--check") {o.check = true; continue;}
     if (i + 1 >= argc) {throw std::invalid_argument("missing value for " + key);}
     const std::string value = argv[++i];
     if (key == "--mode") {o.mode = value;}
@@ -81,9 +94,62 @@ Options parse(int argc, char ** argv)
     else if (key == "--cpu") {o.cpu = std::stoi(value);}
     else if (key == "--fifo") {o.fifo = std::stoi(value);}
     else if (key == "--rate") {o.rate = std::stod(value);}
+    else if (key == "--arms") {o.arms = std::stoi(value);}
+    else if (key == "--null-space") {o.null_space = value;}
     else {throw std::invalid_argument("unknown option " + key);}
   }
+  if (o.arms != 1 && o.arms != 2) {throw std::invalid_argument("--arms is 1 or 2");}
+  if (o.arms == 1 && o.scenario == "facing") {throw std::invalid_argument("facing needs two arms");}
   return o;
+}
+
+// The older versions have a single method.
+template<class Solver>
+auto set_null_space(Solver & solver, const std::string & name, int) -> decltype(solver.null_space_method(), void())
+{
+  auto method = solver.null_space_method();
+  if (!parse_null_space_method(name, method)) {throw std::invalid_argument("unknown null space method " + name);}
+  solver.set_null_space_method(method);
+}
+template<class Solver>
+void set_null_space(Solver &, const std::string &, long)
+{throw std::invalid_argument("this version has a single null space method");}
+
+// Leaves out the right arm: its joints and, in the values given per degree of freedom, its part.
+// The tasks and collision capsules that need it go too, as in a robot without it.
+template<class Node>
+void keep_left_arm(Node & node)
+{
+  const auto left = node.get_parameter("left_arm_joints").as_string_array().size();
+  const auto shorten = [&](const std::string & name, size_t size) {
+      auto values = node.get_parameter(name).as_double_array();
+      values.resize(size);
+      node.set_parameter({name, values});
+    };
+  const auto dofs = node.get_parameter("active_base_dofs").as_integer_array().size() + left;
+  shorten("dof_weights", dofs);
+  shorten("velocity_limits", dofs);
+  shorten("tasks.joint_limits.lower_limits", left);
+  shorten("tasks.joint_limits.upper_limits", left);
+  node.set_parameter({"right_arm_joints", std::vector<std::string>{}});
+  for (const auto & id : {"right_pose", "right_arm_nominal"}) {
+    node.set_parameter({"tasks." + std::string(id) + ".enabled", false});
+  }
+  shorten("tasks.robot_nominal.gain", 6 + left);
+  auto activation = node.get_parameter("tasks.robot_nominal.activation").as_integer_array();
+  activation.resize(6 + left);
+  node.set_parameter({"tasks.robot_nominal.activation", activation});
+  node.set_parameter({"tasks.robot_nominal.sync_tasks", std::vector<std::string>{"left_arm_nominal"}});
+  const std::string collision = "tasks.self_collision_avoidance.";
+  using Names = std::vector<std::string>;
+  for (const auto & capsule : {"alpha_right_proximal", "alpha_right_distal"}) {
+    for (const auto & field : {"start_frame", "end_frame", "radius"}) {
+      node.undeclare_parameter(collision + "capsules." + capsule + "." + field);
+    }
+  }
+  node.set_parameter({collision + "capsule_names", Names{"alpha_left_proximal", "alpha_left_distal"}});
+  node.set_parameter({collision + "ignored_collision_pairs", Names{"alpha_left_proximal,alpha_left_distal"}});
+  node.set_parameter({collision + "planes.body_guard.checked_capsules", Names{"alpha_left_distal"}});
 }
 
 // Smooth motion that also visits joint limits and arm-to-arm proximity.
@@ -118,8 +184,39 @@ struct Recorder
   std::vector<double> commands;
   size_t width = 0;
 
+  rusage begin{}, end{};
+  timespec thread_begin{}, thread_end{};
+  SteadyClock::time_point wall_begin, wall_end;
+
+  void start()
+  {
+    wall_begin = SteadyClock::now();
+    getrusage(RUSAGE_SELF, &begin);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread_begin);
+  }
+  void finish()
+  {
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread_end);
+    getrusage(RUSAGE_SELF, &end);
+    wall_end = SteadyClock::now();
+  }
+  // CPU of the measured thread and of the whole process, and its largest memory.
+  void write_usage(const std::string & prefix) const
+  {
+    const auto seconds = [](const auto & t) {return static_cast<double>(t.tv_sec) + 1e-6 * static_cast<double>(t.tv_usec);};
+    const double wall = std::chrono::duration<double>(wall_end - wall_begin).count();
+    std::ofstream(prefix + "_usage.json") << "{\"wall_s\": " << wall
+      << ", \"thread_cpu_percent\": " << 100.0 / wall * (static_cast<double>(thread_end.tv_sec - thread_begin.tv_sec) +
+      1e-9 * static_cast<double>(thread_end.tv_nsec - thread_begin.tv_nsec))
+      << ", \"process_cpu_percent\": " << 100.0 / wall * (seconds(end.ru_utime) + seconds(end.ru_stime) -
+      seconds(begin.ru_utime) - seconds(begin.ru_stime))
+      << ", \"page_faults\": " << end.ru_minflt + end.ru_majflt - begin.ru_minflt - begin.ru_majflt
+      << ", \"max_memory_kb\": " << end.ru_maxrss << "}\n";
+  }
+
   void write(const std::string & prefix) const
   {
+    write_usage(prefix);
     std::ofstream csv(prefix + "_cycles.csv");
     for (const auto & name : names) {csv << name << "_us," << name << "_allocs,";}
     csv << "cycle\n";
@@ -166,11 +263,53 @@ const std::vector<std::string> kFacing{
 // As in a bimanual approach: the facing tasks replace the tool poses and arm postures.
 const std::vector<std::string> kReplaced{"left_pose", "right_pose", "left_arm_nominal", "right_arm_nominal", "base_yaw"};
 
+// Cycles between two changes of the active tasks in the switching scenario.
+constexpr int kSwitchCycles = 100;
+bool facing_phase(const Options & o, int cycle)
+{return o.scenario == "facing" || (o.scenario == "switching" && cycle / kSwitchCycles % 2 == 1);}
+
+void activate_tasks(tp::TaskManager & manager, bool facing, int arms)
+{
+  std::string message;
+  const auto enable = [&](const std::string & id, bool value) {
+      if (!manager.set_task_enabled(id, value, message)) {throw std::runtime_error(id + ": " + message);}
+    };
+  if (arms == 1) {
+    for (const auto & id : {"left_pose", "base_yaw"}) {enable(id, !facing);}
+    return;
+  }
+  for (const auto & id : kFacing) {
+    enable(id, facing);
+    if (facing && !manager.set_task_facing_target(id, facing_target(), message)) {
+      throw std::runtime_error(id + ": " + message);
+    }
+  }
+  for (const auto & id : kReplaced) {enable(id, !facing);}
+}
+
+// Largest change that the tasks of lower priority make to the velocity of a task, in its own
+// units, before the velocity limits. Zero means a strict hierarchy.
+double interference(tp::HierarchySolver solver, const std::vector<tp::TaskComputation> & tasks)
+{
+  solver.set_velocity_limits(Eigen::VectorXd::Constant(solver.velocity_limits().size(), 1e9));
+  const Eigen::VectorXd all = solver.solve(tasks).generalized_velocity;
+  std::vector<tp::TaskComputation> above;
+  double largest = 0.0;
+  for (const auto & task : tasks) {
+    above.push_back(task);
+    if (!task.active || !task.jacobian.rows()) {continue;}
+    const Eigen::VectorXd own = solver.solve(above).generalized_velocity;
+    largest = std::max(largest, (task.jacobian * (all - own)).cwiseAbs().maxCoeff());
+  }
+  return largest;
+}
+
 int run_library(const Options & o, const std::string & urdf)
 {
   auto node = std::make_shared<rclcpp::Node>("task_priority_controller", rclcpp::NodeOptions()
     .allow_undeclared_parameters(true).automatically_declare_parameters_from_overrides(true));
   const auto strings = [&](const char * n) -> std::vector<std::string> {return node->get_parameter(n).as_string_array();};
+  if (o.arms == 1) {keep_left_arm(*node);}
   std::vector<int> axes;
   const std::vector<int64_t> axis_values = node->get_parameter("active_base_dofs").as_integer_array();
   for (auto v : axis_values) {axes.push_back(static_cast<int>(v));}
@@ -196,6 +335,7 @@ int run_library(const Options & o, const std::string & urdf)
     };
   solver.set_weights(vec("dof_weights"));
   solver.set_velocity_limits(vec("velocity_limits"));
+  if (!o.null_space.empty()) {set_null_space(solver, o.null_space, 0);}
 
   // Simulated clock: timeouts depend on the cycle, not on the speed of the computer.
   const auto start = SteadyClock::now();
@@ -204,23 +344,46 @@ int run_library(const Options & o, const std::string & urdf)
   context.model = model;
   context.backend = backend;
   context.clock = node->get_clock();
-  context.steady_now = [&] {return start + std::chrono::milliseconds(10) * cycle;};
+  const double step = o.rate > 0 ? 1.0 / o.rate : 0.01;
+  const auto step_ns = std::chrono::nanoseconds(static_cast<int64_t>(std::llround(1e9 * step)));
+  context.steady_now = [&] {return start + step_ns * cycle;};
   tp::TaskManager manager(node->get_node_parameters_interface(), node->get_logger());
   manager.configure(context);
   std::string message;
-  const bool facing = o.scenario == "facing";
   std::shared_ptr<tp::RobotNominalTask> nominal;
-  if (facing) {
-    for (const auto & id : kFacing) {
-      if (!manager.set_task_enabled(id, true, message) ||
-        !manager.set_task_facing_target(id, facing_target(), message))
-      {throw std::runtime_error(id + ": " + message);}
+  if (o.arms == 2) {nominal = tp::find_robot_nominal_task(manager.tasks());}
+  bool facing = facing_phase(o, 0);
+  if (facing) {activate_tasks(manager, true, o.arms);}
+
+  // Closed loop: each tool draws a smooth 5 cm path around its first pose, seen from a robot that
+  // moves as commanded. The path is fixed in time, so the rate only changes how often it is sampled.
+  std::vector<std::pair<std::string, Eigen::Isometry3d>> tools;
+  std::vector<double> tracking;
+  if (o.closed_loop) {
+    state.base_position = {0.0, 0.0, 1.0};
+    state.base_rpy.setZero();
+    for (Eigen::Index i = 0; i < state.joint_positions.size(); ++i) {
+      state.joint_positions(i) = std::array<double, 4>{1.2, 1.2, 1.0, 3.0}[static_cast<size_t>(i % 4)];
     }
-    for (const auto & id : kReplaced) {
-      if (!manager.set_task_enabled(id, false, message)) {throw std::runtime_error(id + ": " + message);}
+    state.joint_velocities.setZero();
+    backend->update(state);
+    for (const auto & side : o.arms == 2 ? std::vector<std::string>{"left", "right"} : std::vector<std::string>{"left"}) {
+      tp::FrameState tool;
+      if (!backend->read_frame_state(node->get_parameter(side + "_tip_frame").as_string(), tool)) {
+        throw std::runtime_error("no tool frame");
+      }
+      tools.emplace_back(side + "_pose", tool.pose);
+      if (!manager.set_task_tracking_option(side + "_pose", "auto_update_target_pose",
+        rclcpp::Parameter("auto_update_target_pose", false), message)) {throw std::runtime_error(message);}
     }
-    nominal = tp::find_robot_nominal_task(manager.tasks());
   }
+  const auto path = [&](size_t tool, double t) {
+      Eigen::Isometry3d pose = tools[tool].second;
+      const double side = tool ? -1.0 : 1.0, ramp = 1.0 - std::exp(-t * t);
+      pose.translation() += 0.05 * ramp * Eigen::Vector3d(
+        std::sin(0.6 * t), side * (1.0 - std::cos(0.6 * t)), 0.5 * std::sin(1.2 * t));
+      return pose;
+    };
 
   Recorder record;
   record.names = {"kinematics", "tasks", "solver", "total"};
@@ -229,9 +392,32 @@ int run_library(const Options & o, const std::string & urdf)
   record.commands.reserve(record.width * o.cycles);
   configure_thread(o);
   const auto us = [](auto a, auto b) {return std::chrono::duration<double, std::micro>(b - a).count();};
+  std::vector<double> disturbance;
+  record.start();
   for (; cycle < o.warmup + o.cycles; ++cycle) {
-    motion(cycle, backend->joint_metadata(), true, state);
-    if (nominal) {
+    const double t = step * cycle;
+    if (o.closed_loop) {
+      state.ros_time_ns = 1'000'000'000LL + cycle * step_ns.count();
+      for (size_t i = 0; i < tools.size(); ++i) {
+        const auto pose = path(i, t);
+        const Eigen::Quaterniond q(pose.rotation());
+        geometry_msgs::msg::PoseStamped goal;
+        goal.header.frame_id = model->world_frame();
+        goal.pose.position.x = pose.translation().x();
+        goal.pose.position.y = pose.translation().y();
+        goal.pose.position.z = pose.translation().z();
+        goal.pose.orientation.x = q.x(); goal.pose.orientation.y = q.y();
+        goal.pose.orientation.z = q.z(); goal.pose.orientation.w = q.w();
+        if (!manager.set_task_pose_goal(tools[i].first, goal, message)) {throw std::runtime_error(message);}
+      }
+    } else {
+      motion(cycle, backend->joint_metadata(), true, state);
+    }
+    if (facing_phase(o, cycle) != facing) {
+      facing = !facing;
+      activate_tasks(manager, facing, o.arms);
+    }
+    if (nominal && facing) {
       tp::RobotNominalTask::Coordinates base, rates;
       base << state.base_position + Eigen::Vector3d(0.05, -0.03, 0.02), 0.0, 0.0, state.base_rpy.z() + 0.1;
       rates.setZero();
@@ -248,13 +434,39 @@ int run_library(const Options & o, const std::string & urdf)
     auto command = solver.solve(tasks);
     const auto t3 = SteadyClock::now(); const auto c3 = allocations;
     manager.finalize_command(command, state.ros_time_ns);
+    std::array<double, 4> errors{};
+    for (size_t i = 0; i < tools.size(); ++i) {
+      tp::FrameState tool;
+      backend->read_frame_state(node->get_parameter(i ? "right_tip_frame" : "left_tip_frame").as_string(), tool);
+      const auto goal = path(i, t);
+      errors[2 * i] = 1e3 * (goal.translation() - tool.pose.translation()).norm();
+      errors[2 * i + 1] = Eigen::AngleAxisd(goal.rotation().transpose() * tool.pose.rotation()).angle();
+    }
+    if (o.closed_loop && !tp::integrate_kinematic_state(*model, command.generalized_velocity, step, state)) {
+      throw std::runtime_error("the simulated robot diverged");
+    }
     if (cycle < o.warmup) {continue;}
+    tracking.insert(tracking.end(), errors.begin(), errors.end());
+    if (o.check) {disturbance.push_back(interference(solver, tasks));}
     for (double t : {us(t0, t1), us(t1, t2), us(t2, t3), us(t0, t3)}) {record.times.push_back(t);}
     for (uint64_t c : {c1 - c0, c2 - c1, c3 - c2, c3 - c0}) {record.counts.push_back(c);}
     record.commands.insert(record.commands.end(), command.generalized_velocity.data(),
       command.generalized_velocity.data() + command.generalized_velocity.size());
   }
+  record.finish();
   record.write(o.output);
+  if (o.closed_loop) {
+    std::ofstream csv(o.output + "_tracking.csv");
+    csv << "left_mm,left_rad,right_mm,right_rad\n";
+    for (size_t i = 0; i < tracking.size(); i += 4) {
+      csv << tracking[i] << ',' << tracking[i + 1] << ',' << tracking[i + 2] << ',' << tracking[i + 3] << '\n';
+    }
+  }
+  if (o.check) {
+    std::ofstream csv(o.output + "_priority.csv");
+    csv << "interference\n";
+    for (double value : disturbance) {csv << value << '\n';}
+  }
   return 0;
 }
 
@@ -269,7 +481,10 @@ int run_controller(const Options & o, const std::string & urdf)
   auto node = controller->get_node();
   node->set_parameter({"robot_description", urdf});
   node->set_parameter({"base_command_mode", std::string("interfaces")});
+  if (o.arms == 1) {keep_left_arm(*node);}
+  if (!o.null_space.empty()) {node->set_parameter({"null_space_method", o.null_space});}
   const bool facing = o.scenario == "facing";
+  const bool switching = o.scenario == "switching";
   if (facing) {
     for (const auto & id : kFacing) {node->set_parameter({"tasks." + id + ".enabled", true});}
     for (const auto & id : kReplaced) {node->set_parameter({"tasks." + id + ".enabled", false});}
@@ -314,12 +529,25 @@ int run_controller(const Options & o, const std::string & urdf)
   auto navigator = peer->create_publisher<sura_msgs::msg::Navigator>(
     node->get_parameter("navigator_topic").as_string(), rclcpp::SystemDefaultsQoS());
   std::vector<rclcpp::Publisher<tp::msg::FacingTarget>::SharedPtr> facing_pubs;
-  if (facing) {
+  if (facing || (switching && o.arms == 2)) {
     for (const auto & id : kFacing) {
       facing_pubs.push_back(peer->create_publisher<tp::msg::FacingTarget>(
         "task_priority/tasks/" + id + "/facing_target", rclcpp::SystemDefaultsQoS()));
     }
   }
+  // The switching scenario changes the tasks as a user does, with the services of the controller.
+  std::string services = node->get_parameter("services_namespace").as_string();
+  while (!services.empty() && services.back() == '/') {services.pop_back();}
+  auto enable_client = peer->create_client<tp::srv::SetTaskEnabled>(services + "/set_task_enabled");
+  std::atomic<uint64_t> changes{0}, refused{0};
+  const auto enable = [&](const std::string & id, bool value) {
+      auto request = std::make_shared<tp::srv::SetTaskEnabled::Request>();
+      request->task_id = id;
+      request->enabled = value;
+      enable_client->async_send_request(request, [&](rclcpp::Client<tp::srv::SetTaskEnabled>::SharedFuture reply) {
+        ++(reply.get()->success ? changes : refused);
+      });
+    };
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions;
   std::atomic<uint64_t> hierarchy_count{0}, output_count{0}, task_count{0};
   if (o.subscribers) {
@@ -374,6 +602,9 @@ int run_controller(const Options & o, const std::string & urdf)
   configure_thread(o);
   const auto us = [](auto a, auto b) {return std::chrono::duration<double, std::micro>(b - a).count();};
   const rclcpp::Duration period = rclcpp::Duration::from_seconds(o.rate > 0 ? 1.0 / o.rate : 0.01);
+  // Half a second between changes; the targets follow, as each new task waits for one.
+  const int switch_cycles = std::max(2, static_cast<int>((o.rate > 0 ? o.rate : 100.0) / 2.0));
+  record.start();
   const auto step = std::chrono::nanoseconds(o.rate > 0 ? static_cast<int64_t>(1e9 / o.rate) : 0);
   auto release = SteadyClock::now() + std::chrono::milliseconds(10);
   for (int cycle = 0; cycle < o.warmup + o.cycles; ++cycle) {
@@ -389,6 +620,17 @@ int run_controller(const Options & o, const std::string & urdf)
     const auto c0 = allocations; const auto t0 = SteadyClock::now();
     const auto result = controller->update(stamp, period);
     const auto t1 = SteadyClock::now(); const auto c1 = allocations;
+    if (switching && cycle % switch_cycles == 0) {
+      const bool second = cycle / switch_cycles % 2 == 1;
+      if (o.arms == 2) {
+        for (const auto & id : kFacing) {enable(id, second);}
+        for (const auto & id : kReplaced) {enable(id, !second);}
+      } else {
+        for (const auto & id : {"left_pose", "base_yaw"}) {enable(id, !second);}
+      }
+    } else if (switching && cycle % switch_cycles == switch_cycles / 5) {
+      for (const auto & p : facing_pubs) {p->publish(facing_target());}
+    }
     if (cycle < o.warmup) {continue;}
     require(result == controller_interface::return_type::OK, "update failed");
     record.times.push_back(us(t0, t1)); record.counts.push_back(c1 - c0);
@@ -398,7 +640,9 @@ int run_controller(const Options & o, const std::string & urdf)
     }
     record.commands.insert(record.commands.end(), command_values.begin(), command_values.end());
   }
+  record.finish();
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  if (switching) {std::cout << "task changes=" << changes << " refused=" << refused << '\n';}
   std::cout << "received hierarchy=" << hierarchy_count << " output=" << output_count << " tasks=" << task_count << '\n';
   record.write(o.output);
   node->deactivate();

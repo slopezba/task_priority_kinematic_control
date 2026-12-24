@@ -6,7 +6,14 @@ Alpha, 14 grados de libertad), sin robot ni simulador. No mueve ningún motor.
 - `--mode library`: cinemática, tareas y solver por separado, uno detrás de otro sin pausas.
 - `--mode controller`: el `TaskPriorityController::update()` real, con sus mensajes.
 - `--scenario pose`: seguimiento de poses. `--scenario facing`: tareas de facing con la
-  postura nominal por debajo.
+  postura nominal por debajo. `--scenario switching`: pasa de unas a otras durante la prueba,
+  en `controller` con los servicios del propio controlador.
+- `--arms 1`: solo el brazo izquierdo (vehículo y un brazo, 10 grados de libertad).
+- `--closed-loop`: en `library`, los comandos mueven un robot simulado sin dinámica que sigue
+  un camino con cada herramienta. Mide el error de seguimiento.
+- `--check`: comprueba en cada ciclo que ninguna tarea altera la velocidad de las que tienen
+  más prioridad.
+- `--null-space gram_schmidt|qr|svd|basis`: cómo se calcula el espacio nulo.
 
 ## Comparar dos versiones en la Raspberry Pi 5
 
@@ -29,15 +36,35 @@ python3 scripts/campaign.py --output ~/campaign_pi5 \
   --build "accelerated=bash scripts/run_in_workspace.sh ~/ws_accelerated"
 ```
 
-Tarda unos 5 minutos. Compila el banco solo la primera vez y deja:
+Tarda unos 5 minutos. Compila el banco cuando hace falta y deja:
 
 - `summary.csv`: medianas de las repeticiones y cambio en % respecto a la primera versión.
 - `runs.csv`: una fila por ejecución. `*_cycles.csv`: los datos crudos de cada ciclo.
 - `equivalence.csv`: cuánto cambian los comandos respecto a la primera versión.
 - `machine.json`: placa, kernel, governor y opciones usadas.
 
+Más pruebas, con las mismas opciones `--output`, `--urdf`, `--config` y `--build`:
+
+```bash
+# De 100 a 1000 Hz, con uno y dos brazos, activando y desactivando tareas (unos 25 minutos)
+python3 scripts/campaign.py ... --modes controller --rate 100 200 500 1000 --arms 1 2 \
+  --scenarios pose facing switching --repetitions 5 --seconds 5
+
+# Seguimiento en lazo cerrado y respeto de las prioridades
+python3 scripts/campaign.py ... --modes tracking --rate 100 200 500 1000 --arms 1 2 \
+  --scenarios pose --seconds 30 --repetitions 1
+
+# Formas de calcular el espacio nulo, todas con la misma compilación
+R="bash scripts/run_in_workspace.sh $HOME/ws_accelerated"
+python3 scripts/campaign.py --output ~/null_space_pi5 --urdf ... --config ... --modes library \
+  --build "gram_schmidt=$R --null-space gram_schmidt" --build "qr=$R --null-space qr" \
+  --build "svd=$R --null-space svd" --build "basis=$R --null-space basis"
+```
+
 Para medir con prioridad de tiempo real en un núcleo concreto, como en `ros2_control_node`,
 añadir `--extra "--cpu 3 --fifo 50"`. Requiere permiso de tiempo real (`ulimit -r`).
 
 En `controller`, `update` es la duración de `update()`, `wakeup` el retraso con el que
-despierta el ciclo y `response` la suma de los dos.
+despierta el ciclo y `response` la suma de los dos. Un plazo se pierde
+(`missed_deadline_percent`) cuando `response` supera el periodo. El máximo es el mayor valor
+observado, no una cota del peor caso.
